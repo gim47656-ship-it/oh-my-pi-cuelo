@@ -442,14 +442,18 @@ export function normalizeEmptySchemas(node: unknown): void {
 	if (!node || typeof node !== "object") return;
 	const obj = node as Record<string, unknown>;
 
+	// CUELO: recurse only into schema positions, never map containers or instance data.
 	for (const key of SCHEMA_VALUE_KEYS) {
-		if (Object.hasOwn(obj, key) && isEmptyObject(obj[key])) obj[key] = true;
+		if (!Object.hasOwn(obj, key)) continue;
+		if (isEmptyObject(obj[key])) obj[key] = true;
+		else normalizeEmptySchemas(obj[key]);
 	}
 	for (const mapKey of SCHEMA_MAP_KEYS) {
 		const map = obj[mapKey];
 		if (map !== null && typeof map === "object" && !Array.isArray(map)) {
 			for (const k in map as Record<string, unknown>) {
 				if (isEmptyObject((map as Record<string, unknown>)[k])) (map as Record<string, unknown>)[k] = true;
+				else normalizeEmptySchemas((map as Record<string, unknown>)[k]);
 			}
 		}
 	}
@@ -458,11 +462,10 @@ export function normalizeEmptySchemas(node: unknown): void {
 		if (Array.isArray(arr)) {
 			for (let i = 0; i < arr.length; i++) {
 				if (isEmptyObject(arr[i])) arr[i] = true;
+				else normalizeEmptySchemas(arr[i]);
 			}
 		}
 	}
-
-	for (const k in obj) normalizeEmptySchemas(obj[k]);
 }
 
 /**

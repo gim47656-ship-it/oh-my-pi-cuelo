@@ -872,7 +872,10 @@ export function classify(error: unknown, api?: Api): number {
 		} else if (
 			typeof link === "object" &&
 			"name" in link &&
-			(link as { name: string }).name === "CodexWebSocketTransportError"
+			((link as { name: string }).name === "CodexWebSocketTransportError" ||
+				// CUELO: the Codex whitespace-only tool-call argument breaker. The degenerate call is dropped and
+				// never runs; a fresh sample usually breaks the loop, so session recovery may retry it.
+				(link as { name: string }).name === "CodexWhitespaceToolCallLoopError")
 		) {
 			kinds |= Flag.Transient;
 		} else if (

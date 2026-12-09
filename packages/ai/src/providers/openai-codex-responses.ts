@@ -1473,6 +1473,7 @@ function applyCodexStableEffort(
 	// Compaction requests skip the planner (V1 `/responses/compact` rejects the
 	// items) unless they re-issue the turn and fork its controls (V2).
 	if (!model.compat.supportsConfigurationUpdate || (options?.codexCompaction && !options.forkEffortControls)) return;
+	if (options?.providerSessionState && Reflect.get(options.providerSessionState, Symbol.for("cuelo.localEffortRejected"))?.(model)) return;
 	const effort = body.reasoning?.effort;
 	if (effort === undefined || effort === "none" || !body.input) return;
 	const providerState = getCodexProviderSessionState(options?.providerSessionState);
@@ -1488,7 +1489,10 @@ function applyCodexStableEffort(
 	const lowest = options?.minimizeEffort ? lowestCodexWireEffort(model) : undefined;
 	body.reasoning = {
 		...body.reasoning,
-		effort: planStableOpenAIEffort(state, body.input, effort, lowest === "none" ? undefined : lowest),
+		effort: planStableOpenAIEffort(state, body.input, effort, lowest === "none" ? undefined : lowest,
+			options?.providerSessionState && (!options.parentSessionId || options.parentSessionId === options.sessionId)
+				? Reflect.get(options.providerSessionState, Symbol.for("cuelo.localEffortJournal"))?.(model)
+				: undefined),
 	};
 }
 

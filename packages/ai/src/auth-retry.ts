@@ -272,6 +272,35 @@ export function preferAuthRetryError(reported: unknown, next: unknown): unknown 
 		: next;
 }
 
+/** CUELO: the key KeyCascade last read from the Anthropic fallback key file (process memory only, never logged). */
+let cueloFallbackKey: string | undefined;
+
+/** CUELO: KeyCascade read apiKey from its Anthropic fallback key file. */
+export function cueloNoteFallbackKey(apiKey: string): void {
+	cueloFallbackKey = apiKey;
+}
+
+// CUELO: Anthropic billing rejections (platform.claude.com/docs/en/api/errors, /docs/en/api/rate-limits): 400 "Your
+// credit balance is too low", 400 "You have reached your specified (workspace) API usage limits", the tier cap's 429
+// "You have reached your API usage limits" with error_code enforced_spend_limit_reached, and 402 billing_error.
+const CUELO_ANTHROPIC_BILLING_PATTERN =
+	/\bcredit balance is too low\b|\bexceed\w* your available credits\b|\breached your (?:specified )?(?:workspace )?api usage limits\b|\benforced_spend_limit_reached\b|\bbilling_error\b/i;
+
+/**
+ * CUELO: whether a failure is Anthropic rejecting the fallback key file's key for billing (credits used up, spend
+ * limit or cap reached). Only that exact bearer qualifies, so every other credential keeps its classification.
+ */
+export function cueloIsFallbackKeyBillingRejection(
+	apiKey: string | undefined,
+	status: number | undefined,
+	message: string | undefined,
+): boolean {
+	if (apiKey === undefined || apiKey !== cueloFallbackKey) return false;
+	if (status === 402) return true;
+	// The wording counts only on the statuses Anthropic sends it with: 400 (credits, spend limit) and 429 (tier cap).
+	return (status === 400 || status === 429) && message !== undefined && CUELO_ANTHROPIC_BILLING_PATTERN.test(message);
+}
+
 /** Resolve a single retry step, swallowing resolver failures into `undefined`. */
 export async function resolveRetryKey(
 	resolver: ApiKeyResolver,

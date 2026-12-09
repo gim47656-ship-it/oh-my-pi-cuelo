@@ -149,6 +149,8 @@ export class UsageService implements UsageApi {
 	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageReport | null> }> = new Map();
 	#usageHeaderIngestAt: Map<string, number> = new Map();
 	#usageReportsInFlight: Map<string, Promise<UsageReport[] | null>> = new Map();
+	/** Stored row behind each collected usage request, for report attribution. */
+	#requestCredentialIds = new WeakMap<UsageRequestDescriptor, number>();
 	/** Background Copilot billing-mode probes, one per token hash for the life of the process. */
 	#billingModeProbes: Map<string, Promise<void>> = new Map();
 	/** Resolved failure-cache key for each stored row in the latest poll, including cache hits. */
@@ -710,12 +712,24 @@ export class UsageService implements UsageApi {
 	ingestHeaders(
 		provider: Provider,
 		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
+		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number; credentialId?: number },
 	): boolean {
 		const parseHeaders = this.providerFor(provider)?.parseRateLimitHeaders;
 		if (!parseHeaders) return false;
 
-		const credential = this.#deps.affinity.activeOAuth(provider, options?.sessionId);
+		// The row that sent the request owns its headers. Session affinity is only
+		// the fallback for callers that cannot name one: re-resolving it here books
+		// an in-flight response onto whichever account a pin switch just selected.
+		const sentBy =
+			options?.credentialId === undefined
+				? undefined
+				: this.#deps.pool.entries(provider).find(entry => entry.id === options.credentialId)?.credential;
+		const credential =
+			options?.credentialId === undefined
+				? this.#deps.affinity.activeOAuth(provider, options?.sessionId)
+				: sentBy?.type === "oauth"
+					? sentBy
+					: undefined;
 		if (!credential) return false;
 
 		const cacheKey = this.#deps.cache.reportKey(oauthUsageRequest(provider, credential, options?.baseUrl));
@@ -887,6 +901,8 @@ export class UsageService implements UsageApi {
 					if (entry.credential.type !== "oauth") continue;
 					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
 					if (providerImpl.supports && !providerImpl.supports(request)) continue;
+					// Stored OAuth row behind this env-policy probe.
+					this.#requestCredentialIds.set(request, entry.id);
 					// Same stored-row attribution contract as the generic loop
 					// below (e.g. xai-oauth probes take this path).
 					request.credentialId = entry.id;
@@ -917,6 +933,8 @@ export class UsageService implements UsageApi {
 					request = oauthUsageRequest(provider, credential, baseUrl);
 				}
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				// Stored row behind this probe (key references already resolved above).
+				this.#requestCredentialIds.set(request, entry.id);
 				request.credentialId = entry.id;
 				requests.push(request);
 			}
@@ -1150,6 +1168,16 @@ export class UsageService implements UsageApi {
 			}
 
 			const results = await this.#fetchUsageRequests(requests, forcedRefresh.providers);
+			// Attribute cached and fresh quota reports to their stored row before
+			// identity deduplication. Env/runtime-key probes have no row and stay unset.
+			for (let index = 0; index < results.length; index++) {
+				const report = results[index];
+				if (!report) continue;
+				const metadata = report.metadata ?? (report.metadata = {});
+				delete metadata.localCredentialId;
+				const localId = this.#requestCredentialIds.get(requests[index]!);
+				if (localId !== undefined) metadata.localCredentialId = localId;
+			}
 			const reports = results.filter((report): report is UsageReport => report !== null);
 			const deduped = dedupeUsageReports(reports, this.logger);
 			// no outer cache write — see comment above.

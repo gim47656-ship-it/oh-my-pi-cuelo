@@ -227,6 +227,8 @@ export type Provider = string;
 export type ThinkingBudgets = { [key in Effort]?: number };
 
 export interface Usage {
+	/** Actual provider-request credential class; absent means unknown. Never an identifier. */
+	credentialKind?: "oauth" | "api-key";
 	/** Non-cached conversation input tokens (matches the bucket the provider bills as new input). */
 	input: number;
 	/** Total conversation output tokens for the turn, including thinking, assistant text, and tool-call argument tokens. */
