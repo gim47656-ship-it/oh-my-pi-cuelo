@@ -30,6 +30,10 @@ export class LiveSteeringChannel implements LiveSteering {
 	readonly accepted: AgentMessage[] = [];
 	/** Steering taken from the queue but not delivered; always queued after {@link accepted}. */
 	readonly deferred: AgentMessage[] = [];
+	/** CUELO P55: a provider pump pulls from this channel (set on its first wait). */
+	attached = false;
+	/** CUELO P55: notified after a claim settles: input accepted live, rejected, or deferred to the boundary. */
+	onClaimSettled: (() => void) | undefined;
 	readonly #queue: LiveSteeringQueue;
 
 	constructor(queue: LiveSteeringQueue) {
@@ -37,6 +41,7 @@ export class LiveSteeringChannel implements LiveSteering {
 	}
 
 	wait(signal: AbortSignal): Promise<void> {
+		this.attached = true;
 		// Once input is deferred, later input must follow it at the boundary;
 		// delivering it live would reorder the user's messages.
 		if (this.deferred.length === 0) return this.#queue.wait(signal);
@@ -69,6 +74,7 @@ export class LiveSteeringChannel implements LiveSteering {
 		}
 		if (!providerMessages) {
 			this.deferred.push(...messages);
+			this.onClaimSettled?.();
 			return undefined;
 		}
 		let settled = false;
@@ -78,11 +84,13 @@ export class LiveSteeringChannel implements LiveSteering {
 				if (settled) return;
 				settled = true;
 				this.accepted.push(...messages);
+				this.onClaimSettled?.();
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
 				this.deferred.push(...messages);
+				this.onClaimSettled?.();
 			},
 		};
 	}

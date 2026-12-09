@@ -618,9 +618,22 @@ export function emptyAgentRunCoverage(): AgentRunCoverage {
  */
 export class ToolCallBlockedError extends Error {
 	override readonly name = "ToolCallBlockedError";
-	constructor(reason?: string) {
+	constructor(reason?: string, readonly refusedBy?: string) {
 		super(reason ?? "Tool execution was blocked");
 	}
+}
+
+export function formatToolRefusal<T extends object>(by: string, reason: string, details?: T) {
+	return {
+		content: [{ type: "text" as const, text: "[refused by " + by + "] Not executed.\n" + reason }],
+		details: { ...details, refused: { by } },
+		isError: false,
+	};
+}
+
+export function toolResultDidNotSucceed(result: { isError?: boolean; details?: unknown }): boolean {
+	const details = result.details as { refused?: { by?: unknown }; scriptError?: unknown } | undefined;
+	return result.isError === true || typeof details?.refused?.by === "string" || details?.scriptError === true;
 }
 
 /** Return a new object whose own keys are listed in ascending order. */
