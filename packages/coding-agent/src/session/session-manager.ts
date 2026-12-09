@@ -4412,13 +4412,14 @@ export class SessionManager {
 	 * @param role Optional role (default: "default")
 	 * @param options.fallback Why a retry fallback selected this model; it marks the entry `resolvedModelIsFallback`
 	 */
-	appendModelChange(model: string, role?: string, options?: { fallback?: ModelFallbackCause }): string {
+	appendModelChange(model: string, role?: string, options?: { fallback?: ModelFallbackCause; resolvedModelIsFallback?: true; requestedModel?: string }): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),
 			model,
 			role,
-			resolvedModelIsFallback: options?.fallback !== undefined,
+			...(options?.fallback || options?.resolvedModelIsFallback ? { resolvedModelIsFallback: true } : {}),
+			...(options?.requestedModel === undefined ? {} : { requestedModel: options.requestedModel }),
 			fallback: options?.fallback,
 		};
 		this.#recordEntry(entry);
@@ -4473,6 +4474,19 @@ export class SessionManager {
 		const entry: ResetBoundaryEntry = { type: "reset_boundary", ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	getCueloToolSelection(): string[] | undefined {
+		const latest = this.getEntriesView().findLast(entry => entry.type === "custom" && entry.customType === "cuelo-core-tool-selection");
+		if (latest?.type !== "custom") return undefined;
+		const names: unknown = latest.data;
+		return Array.isArray(names) ? names.filter((name): name is string => typeof name === "string") : [];
+	}
+
+	async setCueloToolSelection(names: readonly string[]): Promise<void> {
+		const previous = this.getCueloToolSelection();
+		if (previous?.length === names.length && previous.every((name, i) => name === names[i])) return;
+		await this.appendEntriesAtomically(() => this.appendCustomEntry("cuelo-core-tool-selection", [...names]));
 	}
 
 	appendCustomEntry(customType: string, data?: unknown): string {
@@ -5320,6 +5334,7 @@ export class SessionManager {
 		filePath: string,
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<{
+		id: string;
 		cwd: string;
 		init: PersistedSessionInit | null;
 	} | null> {
@@ -5341,6 +5356,7 @@ export class SessionManager {
 		// A missing, empty, or invalid file has no usable session.
 		if (!header) return null;
 		return {
+			id: header.id,
 			cwd: header.cwd ?? getProjectDir(),
 			init: extractSessionInit(initEntries),
 		};

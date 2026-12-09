@@ -946,6 +946,15 @@ export const cfgRetryFallbackOn = register({
 	},
 });
 
+// CUELO: opt-in exception to retry.fallbackOn for the Codex whitespace-only tool-call argument loop only. A
+// boolean key, not a new fallbackOn value: an unpatched core reads an unknown fallbackOn value as invalid and
+// uses its default "any", while it ignores an unknown key, so this config never widens fallback without the patch.
+export const cfgRetryCodexWhitespaceLoopFallback = register({
+	id: "retry.codexWhitespaceLoopFallback",
+	type: "boolean",
+	default: false,
+});
+
 export const cfgRetryRateLimitWalksChain = register({
 	id: "retry.rateLimitWalksChain",
 	type: "boolean",
@@ -1067,6 +1076,7 @@ export const cfgRetry = combine({
 	waitForUsageReset: cfgRetryWaitForUsageReset,
 	modelFallback: cfgRetryModelFallback,
 	fallbackOn: cfgRetryFallbackOn,
+	codexWhitespaceLoopFallback: cfgRetryCodexWhitespaceLoopFallback,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
 	usageReservePct: cfgRetryUsageReservePct,
@@ -1241,6 +1251,26 @@ export const cfgProvidersAutoThinkingMaxEffort = register({
 		options: [
 			{ value: "xhigh", label: "xhigh", description: "Classifier stops at xhigh (default)" },
 			{ value: "max", label: "max", description: "Classifier may resolve max where the model supports it" },
+		],
+	},
+});
+
+export const cfgProvidersAutoThinkingMinEffort = register({
+	id: "providers.autoThinkingMinEffort",
+	type: "enum",
+	values: ["low", "medium", "high"] as const,
+	default: "low",
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Auto Thinking Floor",
+		description:
+			"Lowest effort `auto` applies to a new user turn, including the fallback when classification fails. Raises to the lowest supported effort at or above the floor within the auto ceiling; the session effort ceiling still wins. Explicit thinking levels are unaffected.",
+		condition: "autoThinkingActive",
+		options: [
+			{ value: "low", label: "low", description: "Classifier may resolve low (default)" },
+			{ value: "medium", label: "medium", description: "Auto never resolves below medium" },
+			{ value: "high", label: "high", description: "Auto never resolves below high" },
 		],
 	},
 });

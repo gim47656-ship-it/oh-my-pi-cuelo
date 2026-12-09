@@ -123,6 +123,7 @@ import {
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
+import type { MCPManager } from "../mcp/manager";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
 	expandUnwrappedPastes,
@@ -373,6 +374,7 @@ import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
 	AsyncJobSnapshot,
+	AsyncJobSnapshotOptions,
 	AsyncJobTree,
 	CommandMetadataChangedListener,
 	ContextUsageBreakdown,
@@ -412,6 +414,7 @@ import {
 	ASYNC_RESULT_MESSAGE_TYPE,
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
+	formatAsyncSuccessPreview,
 	buildTanResultMessages,
 } from "./async-job-delivery";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
@@ -470,7 +473,7 @@ import {
 	type ToolExecutionStartData,
 } from "./exit-diagnostics";
 import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
-import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
+import { IrcBridge, type IrcBridgeHost, type ParentSteerRelay } from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -1002,7 +1005,7 @@ type PromptDispatchOutcome = { sessionClaimed: boolean };
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
-	finish: (error?: unknown) => void | Promise<void>;
+	finish: (error?: unknown, suppressRelay?: boolean, adoptedRecords?: AgentMessage[]) => void | Promise<void>;
 	/** The observed turn returned; the observation only waits for owned async work. */
 	turnEnded: boolean;
 	closed: boolean;
@@ -1172,6 +1175,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#samplingOverrides: SamplingOverrides | undefined;
 	/** Tools are exactly the explicit list (`--no-tools`, structured children): no goal or plan mode. */
 	readonly restrictToolNames: boolean;
+	#pickerSelection?: { id: string; names: ReadonlySet<string> };
+	get explicitToolSelection(): ReadonlySet<string> | undefined {
+		const selection = this.#pickerSelection;
+		return selection && selection.id === this.sessionId ? selection.names : undefined;
+	}
+	set explicitToolSelection(names: ReadonlySet<string> | undefined) {
+		this.#pickerSelection = names && { id: this.sessionId, names };
+	}
 	/** Restricted session that admits its bound extensions' tools; revived restricted subagents inherit it. */
 	readonly allowRestrictedExtensionTools: boolean;
 	/** Session-start policy, independent of the selected project memory backend. */
@@ -1274,6 +1285,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Last observed auto-QA gate; the system prompt advertises `report_issue` only while it holds. */
 	#autoQaEnabled = false;
 	/** Teardowns registered via {@link addDisposer} (including settings listeners bound to this session); drained on dispose. */
+	finishRevivedScope?: () => Promise<void>;
 	#disposers: Array<() => void> = [];
 	/** Releases registered via {@link addRetainedMemoryRelease}; every post-dispose memory release runs them all. */
 	#retainedMemoryReleases: Array<() => void> = [];
@@ -1459,7 +1471,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
-		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
+		| ((
+				records: AgentMessage[],
+				bracket?: { runningTurn?: boolean },
+		  ) =>
+				| ((error?: unknown, suppressRelay?: boolean, adoptedRecords?: AgentMessage[]) => void | Promise<void>)
+				| undefined)
 		| undefined;
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
@@ -1502,6 +1519,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#adoptedResetMarkers = new Map<string, number>();
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
+	/** Owned MCP manager whose deferred servers are selected per request (`mcp.selection: per-request`). */
+	#mcpSelectionManager: MCPManager | undefined = undefined;
 	#getEvalPreludes: (() => readonly EvalPreludeDefinition[]) | undefined;
 	#reconcileBrowserMcpFilter: AgentSessionConfig["reconcileBrowserMcpFilter"];
 	#setMcpServerInstructionsSource: AgentSessionConfig["setMcpServerInstructionsSource"];
@@ -1916,6 +1935,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Runs whenever the session settles; the guard makes it a no-op when the
 	 *  queue was consumed normally or a new turn already started. */
 	#drainStrandedQueuedMessages(): void {
+		// Settle reconciliation for a parked parent steer. The authority is the
+		// steering queue's own content: a steer this turn consumed is gone from
+		// it, and that turn's owner (spawn job or wake monitor) already answers
+		// for the output, so the relay obligation retires with it. One that is
+		// still queued genuinely stranded and the next continuation owes it.
+		// Identity, never a queue-non-empty boolean: advisor cards and follow-ups
+		// share this queue. Runs before the abort/disconnect guards - an aborted
+		// or torn-down turn drops the queue, and the obligation must not outlive it.
+		this.#irc.reconcileParentSteerRelays(this.agent.peekSteeringQueue());
 		if (this.#abortInProgress) return;
 		// Session transitions (newSession/`/new`, compact, model-switch, session-switch,
 		// dispose) call #disconnectFromAgent() BEFORE `await abort()`, so abort's own
@@ -1941,6 +1969,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.#scheduleQueuedMessageDrain();
+		if (this.#yieldTerminationPending) {
+			// Terminal yield owns the stop boundary; keep passive asides pending
+			// until the next explicit prompt instead of opening another provider turn.
+			return;
+		}
 		this.#resumeStrandedIrcAsides();
 	}
 
@@ -2291,6 +2324,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
+				if (this.#awaitingFreshInputAfterRefusal()) {
+					this.#recordWithoutTurn(records);
+					return;
+				}
 				observation = this.#startTurnObservation(records);
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
@@ -2360,7 +2397,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const open = this.#openTurnObservation;
 		if (open) {
 			if (!open.turnEnded) return undefined;
+			// A parent steer still parked in the relay ledger rides this open observation's one finalization: the continuation that
+			// resumes it is part of the bracket, so superseding now would close it with that steer unadopted.
+			if (this.#irc.peekParentSteerRelays().length > 0) return undefined;
 			void this.#closeTurnObservation(open);
+		} else if (this.#ircTurnBracketOpen) {
+			// A parent-steer bracket (#adoptParentSteerForRunningTurn, or the
+			// continuation that resumes a stranded steer) already owns the running
+			// turn. One monitor per turn, as for an open observation whose turn runs.
+			return undefined;
 		}
 		let finish: TurnObservation["finish"] | undefined;
 		try {
@@ -2377,6 +2422,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settled: Promise.withResolvers<void>(),
 		};
 		this.#openTurnObservation = observation;
+		// Preserve the observation as the single parent-steer bracket for this turn.
+		this.#ircTurnBracketOpen = true;
 		this.#unsettledTurnObservations.add(observation.settled.promise);
 		return observation;
 	}
@@ -2405,6 +2452,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("Turn observation run-end wait failed", { error: String(error) });
 		}
+		// The settle waits for agent streaming only. A turn still in flight past it
+		// (a continuation between #beginInFlight and agent.continue that resumes a
+		// stranded parent steer) runs inside this bracket, so close at its own
+		// settle: the adopted steers it consumes then ride this one finalization.
+		if (this.#promptInFlightCount > 0) {
+			this.#inFlightSettledCallbacks.push(() => this.#closeTurnObservation(observation));
+			return;
+		}
 		await this.#closeTurnObservation(observation);
 	}
 
@@ -2413,8 +2468,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (observation.closed) return;
 		observation.closed = true;
 		if (this.#openTurnObservation === observation) this.#openTurnObservation = undefined;
+		// The bracket ledger closes with the observation; parent steers that landed
+		// after it opened and that its turn consumed ride this finalization.
+		this.#ircTurnBracketOpen = false;
+		const adoptedRecords = this.#takeAdoptedParentSteerRecords();
 		try {
-			await observation.finish(observation.turnError);
+			await observation.finish(observation.turnError, undefined, adoptedRecords);
 		} catch (error) {
 			logger.warn("Turn observer failed to finish", { error: String(error) });
 		}
@@ -2656,6 +2715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
+			adoptParentSteerForRunningTurn: () => this.#adoptParentSteerForRunningTurn(),
 		};
 		this.#irc = new IrcBridge(ircHost);
 		const prewalkHost: PrewalkCoordinatorHost = {
@@ -2859,7 +2919,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
-			modelFallbackDisabled: () => this.#disableModelFallback,
+			modelFallbackDisabled: () => this.#disableModelFallback || this.#models.answerRouteActive,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -3002,10 +3062,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.agent.setProviderResponseInterceptor(this.#onResponse);
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
+		this.agent.setBeforeReasoning((messages, model, signal) => this.#models.consumeLocalEffortStep(messages, model, signal));
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
 			// Detached: a memory release must never hold up the loop.
 			void this.#pythonMemory.onTurnEnd();
 			if (signal?.aborted) return;
+			if (messages.some(message => message.role === "assistant" && this.#recovery.isClassifierRefusal(message))) return;
+			if (context?.willContinue && context.toolResults.length) this.#models.startLocalEffortStep(messages, context);
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
 				this.#pendingRewindReport = undefined;
@@ -3026,7 +3089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const first = delivered[0];
 				if (!first) return;
 				const messages = this.#withPreludeGuide(delivered);
-				if (this.#clientBridge?.deferAgentInitiatedTurns) {
+				if (this.#clientBridge?.deferAgentInitiatedTurns || this.#awaitingFreshInputAfterRefusal()) {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
@@ -3142,6 +3205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
 		const sessionToolsHost: SessionToolsHost = {
+			allowsDiscoveredTool: name => this.explicitToolSelection?.has(name) ?? true,
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
@@ -3474,7 +3538,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
-			modelFallbackDisabled: () => this.#disableModelFallback,
+			modelFallbackDisabled: () => this.#disableModelFallback || this.#models.answerRouteActive,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,
@@ -4158,9 +4222,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planInternalAbortPending = false;
 	}
 
-	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
+	getAsyncJobSnapshot(options?: AsyncJobSnapshotOptions): AsyncJobSnapshot | null {
 		const manager = this.#asyncJobManager;
-		return manager ? asyncJobSnapshot(manager, this.#agentId, options) : null;
+		if (!manager) return null;
+		const snapshot = asyncJobSnapshot(manager, this.#agentId, options);
+		if (!options?.jobIds) return snapshot;
+		// CUELO #10: exact lookup independent of the display-sized recent window, with the same owner and foreground rules.
+		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
+		const jobs = options.jobIds.flatMap(id => {
+			const job = manager.getJob(id);
+			if (!job || job.foreground || (ownerFilter && job.ownerId !== ownerFilter.ownerId)) return [];
+			return [
+				{
+					id: job.id,
+					type: job.type,
+					status: job.status,
+					label: job.label,
+					startTime: job.startTime,
+					endTime: job.endTime,
+					agentId: job.agentId,
+				},
+			];
+		});
+		return { ...snapshot, jobs };
 	}
 
 	/**
@@ -4335,6 +4419,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on its own), folds every delivery into context instead.
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
+		if (this.#awaitingFreshInputAfterRefusal()) return true;
 		if (this.#clientBridge?.deferAgentInitiatedTurns) return true;
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
@@ -4552,7 +4637,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
+		const successPreview = await formatAsyncSuccessPreview(text, job, result => this.sessionManager.saveArtifact(result));
+		const formatted = successPreview ?? await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta, job?.type === "bash" && job.status === "completed" ? job.latestDetails?.exitCode : undefined);
 		if (this.#isDisposed) return;
 		if (epoch !== this.#asyncDeliveryEpoch) return;
 		if (manager.isDeliverySuppressed(jobId)) return;
@@ -4633,15 +4719,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta): Promise<string> {
+	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta, bashExitCode?: number): Promise<string> {
 		if (result.length <= ASYNC_INLINE_RESULT_MAX_CHARS) {
 			return result;
 		}
 		// Strip the already-rendered source notice before taking the smaller preview,
 		// then retain its capture warning once even when the original footer is elided.
 		const body = meta?.artifactError ? stripOutputNotice(result, meta).trimEnd() : result;
+		const exitNotice = bashExitCode === undefined ? "" : `\nCommand exited with code ${bashExitCode}`;
 		const preview = `${body.slice(0, ASYNC_PREVIEW_MAX_CHARS)}\n\n[Output truncated. Showing first ${ASYNC_PREVIEW_MAX_CHARS.toLocaleString()} characters.]`;
-		if (meta?.artifactError) return `${preview}\n[${formatArtifactErrorNotice(meta.artifactError)}]`;
+		if (meta?.artifactError) return `${preview}\n[${formatArtifactErrorNotice(meta.artifactError)}]${exitNotice}`;
 		// The producing tool's output sink already mirrored the raw stream to an
 		// artifact; `result` is its elided inline body, so link the raw capture.
 		// The capture lacks notices the tool appended after the stream (exit code,
@@ -4659,14 +4746,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath();
 			if (artifactPath && artifactId) {
 				await writeArtifact(artifactPath, result);
-				return `${preview}\nFull output: ${spillUrl(artifactId)}`;
+				return `${preview}\nFull output: ${spillUrl(artifactId)}${exitNotice}`;
 			}
 		} catch (error) {
 			logger.warn("Failed to persist async follow-up artifact", {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return preview;
+		return preview + exitNotice;
 	}
 
 	// =========================================================================
@@ -4969,6 +5056,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#prunedTerminalFailure: AssistantMessage | undefined = undefined;
 
+	#awaitingFreshInputAfterRefusal(): boolean {
+		// The persisted refusal is excluded from model context but still controls
+		// resumption after a process restart. Only a later human message clears it.
+		const last = this.sessionManager.getBranch().findLast(entry =>
+			(entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) ||
+			(entry.type === "custom_message" && entry.customType === "cuelo-provider-safety-stop") ||
+			(entry.type === "message" && entry.message.role === "user" && entry.message.attribution === "user"),
+		);
+		return last?.type === "custom" || last?.type === "custom_message";
+	}
+
 	/**
 	 * In-flight {@link #dispatchAgentEvent} promises. agent-core invokes the
 	 * event subscriber fire-and-forget, so a `message_end`/`agent_end` handler
@@ -5046,6 +5144,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the recovery wait always sees the in-flight handler and blocks until it — and
 	 * everything it schedules — settles. */
 	#dispatchAgentEvent = async (event: AgentEvent): Promise<void> => {
+		if (event.type === "message_end") this.#models.recordLocalEffortResponse(event.message);
+		// CUELO: agent-origin effort holds and load accounting.
+		if (event.type === "message_start" && "attribution" in event.message && event.message.attribution === "agent" &&
+			event.message.role === "user" && this.isAutoThinking) {
+			void this.#models.applyAutoThinkingLevel("", this.#promptGeneration, undefined, { agentOrigin: true });
+		}
+		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+			this.#models.recordAutoThinkingToolEvent(event, this.#promptGeneration);
+		}
 		// Revoke before the first await: delayed end-of-turn maintenance must
 		// never revoke a foreground-control grant acquired by a later prompt.
 		const computerControlRevocation =
@@ -5966,6 +6073,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// repeatedly on provider errors otherwise leaves no actionable trace
 			// outside the session transcript (issue #6177).
 			logProviderTurnError(msg);
+			if (this.#recovery.isClassifierRefusal(msg)) {
+				this.#prunedTerminalFailure = msg;
+				this.#recovery.removeAssistantMessageFromActiveContext(msg);
+				await this.#recovery.onErrorSettledWithoutRetry(msg, COMPACTION_CHECK_NONE);
+				this.#recovery.resolveRetry();
+				maintenanceRoute("provider-safety-refusal");
+				this.#recordWithoutTurn([{
+					role: "custom", customType: "cuelo-provider-safety-stop", content: "Provider safety refusal. Send a new message to continue.", display: true,
+					excludeFromContext: true, attribution: "agent", timestamp: Date.now(),
+				}]);
+				endLoop();
+				return;
+			}
 
 			// Invalidate GitHub Copilot credentials on a hard auth failure (401, or an
 			// expired/revoked token) so stale tokens aren't reused on the next request.
@@ -6374,6 +6494,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		coalescedSources: Set<string>,
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
+		if (this.#awaitingFreshInputAfterRefusal()) return { status: "skipped", reason: "should-continue-false" };
 		try {
 			// During an automatic-retry saga the primary model's selector cooldown
 			// can expire while a chain-tail fallback is still mid-backoff. Restoring
@@ -6381,6 +6502,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// that just failed — an unbounded loop. Skip the cooldown-expiry revert
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
+			/* scope: continued wake */ const admitScope=Reflect.get(globalThis,Symbol.for("@cuelo/scope-worker/resume")); if(admitScope)await admitScope(this.sessionManager.getSessionId());
 			const isAutomaticRetry = request.options.source === "automatic-retry";
 			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
@@ -6512,6 +6634,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 					const inFlightEpoch = this.#beginInFlight();
 					releasePending(false);
+					// A parent IRC steer that missed the running turn's final queue poll
+					// strands in the agent-core queue, and this drain is what resumes it.
+					// For a kept-alive subagent that continuation is a full autonomous
+					// turn whose `yield` republishes agent://<id>, yet it was the one
+					// turn with no monitor bracket — the wake observer is installed only
+					// by #wakeForIrc and the spawn job settled long ago — so its terminal
+					// result notified nobody. Bracket it with the same observer: the
+					// steering parent gets exactly one <task-result>, and
+					// relayWakeTurnOutput still suppresses it when the agent already
+					// answered them itself.
+					const steerObservation = this.#beginIrcSteerContinuationObservation();
 					const coalescedSources = new Set([options.source]);
 					let observation: TurnObservation | undefined;
 					const onStart = this.#ircWakeTurnObserver
@@ -6529,8 +6662,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					};
 					this.#activeAgentContinue = attempt;
 					let outcome: AgentContinueOutcome | undefined;
+					let steerObservationError: unknown;
 					try {
 						outcome = await promise;
+						if (steerObservation) {
+							// The turn never ran: re-arm the obligation so the next
+							// continuation still owes the parent its answer.
+							if (outcome.status === "skipped") this.#irc.queueParentSteerRelay(...steerObservation.entries);
+							else if (outcome.status === "failed") steerObservationError = outcome.error;
+						}
 						this.#handleAgentContinueOutcome(outcome, request);
 					} finally {
 						// Clear the active attempt BEFORE #endInFlight(): the settle drain it
@@ -6541,7 +6681,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.#activeAgentContinue = undefined;
 						}
 						this.#usagePreflightReadyForNextModelCall = false;
-						this.#endInFlight(inFlightEpoch);
+						const finishSteerObservation = steerObservation?.finish
+							? async () => {
+									this.#ircTurnBracketOpen = false;
+									try {
+										await steerObservation.finish?.(
+											steerObservationError,
+											undefined,
+											this.#takeAdoptedParentSteerRecords(),
+										);
+									} catch (error) {
+										logger.warn("IRC steer continuation observer failed to finish", {
+											error: String(error),
+										});
+									}
+								}
+							: undefined;
+						// An abort (#resetInFlight) already released this bracket and #endInFlight drops a stale settle
+						// callback, yet the steering parent is still owed its one answer: close the observer here then.
+						if (finishSteerObservation && inFlightEpoch !== this.#inFlightEpoch) void finishSteerObservation();
+						else this.#endInFlight(inFlightEpoch, finishSteerObservation);
 						void this.#finishTurnObservation(
 							observation,
 							outcome?.status === "failed" ? outcome.error : undefined,
@@ -6741,6 +6900,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					type: "tool_call",
 					toolName: ctx.tool.name,
 					toolCallId: ctx.toolCall.id,
+					assistantMessage: ctx.assistantMessage, // HANSE: steering gate
 					input: normalizeToolEventInput(ctx.tool.name, resolveToolEventInput(ctx.tool, eventArgs)),
 				},
 				signal,
@@ -6751,11 +6911,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (callResult?.block) {
 			runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
-			return {
-				block: true,
-				reason:
-					this.#providerBoundary.obfuscateText(callResult.reason) || "Tool execution was blocked by an extension",
-			};
+			const reason = this.#providerBoundary.obfuscateText(callResult.reason) || "Tool execution was blocked by an extension";
+			if (callResult.refusedBy === undefined) throw new Error(reason);
+			return { block: true, reason, refusedBy: callResult.refusedBy };
 		}
 		// A computer call's event input is a synthetic {actions, pendingSafetyChecks}
 		// view, not the execution params — a revision cannot map back onto them.
@@ -8049,6 +8207,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// already durable, and close() (scheduled post-seal) still flushes and
 		// closes the writer.
 		this.sessionManager.seal();
+		try { await this.finishRevivedScope?.(); }
+		catch (error) { logger.warn("Revived scope disposal failed", { error: String(error) }); }
 		await this.sessionManager.close();
 
 		// Release retained conversation memory. dispose() is terminal, and every
@@ -8575,6 +8735,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.baseSystemPrompt;
 	}
 
+	/** Restore hook-produced prompt blocks for wake turns without replaying their messages. */
+	async replayRevivedSystemPrompt(): Promise<void> {
+		// HANSE: revived subagent restores its delivered recall
+		await this.#tools.restoreRevivedMemoryRecall();
+		const base = this.baseSystemPrompt;
+		const result = await this.extensionRunner?.emitBeforeAgentStart("", undefined, base, "revive");
+		if (result?.systemPrompt) this.#tools.setTurnSystemPromptOverride(result.systemPrompt, base);
+	}
+
 	/**
 	 * Keeps a subagent transcript's latest `session_init` on the base prompt and work-pool yield items
 	 * its model calls are built from, appending a newer one when either changes: signed thinking is
@@ -8812,8 +8981,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */
-	setActiveToolsByName(toolNames: string[]): Promise<void> {
-		return this.#tools.setActiveToolsByName(toolNames);
+	#cueloToolBaseline: string[] = [];
+	#cueloToolCeiling?: ReadonlySet<string>;
+
+	initializeCueloToolSelection(baseline: string[], selection: ReadonlySet<string> | undefined, ceiling: ReadonlySet<string> | undefined): void {
+		this.#cueloToolBaseline = baseline;
+		this.#cueloToolCeiling = ceiling;
+		this.explicitToolSelection = selection;
+	}
+
+	setActiveToolsByName(toolNames: string[], options?: { persist?: boolean }): Promise<void> {
+		if (!options?.persist || this.restrictToolNames || this.#agentKind !== "main") {
+			return this.#tools.setActiveToolsByName(toolNames, options?.persist ? this.#cueloToolCeiling : undefined);
+		}
+		return this.runToolRegistryMutation(async () => {
+			const previousTools = this.getEnabledToolNames();
+			const previousMounts = this.getMountedToolCommandNames();
+			await this.#tools.setActiveToolsByName(toolNames, this.#cueloToolCeiling);
+			const names = this.getEnabledToolNames();
+			try {
+				await this.sessionManager.setCueloToolSelection(names);
+			} catch (error) {
+				await this.#tools.setActiveToolPresentation(previousTools, previousMounts);
+				throw error;
+			}
+			this.explicitToolSelection = new Set(names);
+		});
 	}
 
 	/** Restores an exact top-level versus tool command partition. */
@@ -9005,6 +9198,127 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#deferredExtensionLoad = pending;
 		}
 		return this.#deferredExtensionLoad ?? Promise.resolve();
+	}
+
+	/** Enables per-request MCP selection for the session that owns `manager`. */
+	setMCPSelectionManager(manager: MCPManager | undefined): void {
+		this.#mcpSelectionManager = manager;
+	}
+
+	/**
+	 * Per-request MCP selection before the system prompt is built: extensions pick deferred servers
+	 * to connect (core connects only those) and which connected servers stay active. No handler, a
+	 * failing handler, or an empty answer connects nothing. `outcome` always settles.
+	 */
+	async #selectMCPServersForPrompt(
+		prompt: string,
+		isCurrent: () => boolean,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		const manager = this.#mcpSelectionManager;
+		const runner = this.#extensionRunner;
+		if (!manager || !runner?.hasHandlers("mcp_select")) return;
+		const { promise: outcome, resolve: settleOutcome } = Promise.withResolvers<{
+			connected: string[];
+			failed: Array<{ name: string; error: string }>;
+		}>();
+		try {
+			const deferred = await manager.getDeferredServers();
+			if (!isCurrent()) return;
+			const connectedByServer = new Map<string, Array<{ name: string; description?: string }>>();
+			for (const tool of manager.getTools()) {
+				if (!tool.mcpServerName) continue;
+				let tools = connectedByServer.get(tool.mcpServerName);
+				if (!tools) connectedByServer.set(tool.mcpServerName, (tools = []));
+				tools.push({ name: tool.mcpToolName ?? tool.name, description: tool.description });
+			}
+			const connected = Array.from(connectedByServer, ([name, tools]) => {
+				const source = manager.getSource(name);
+				return {
+					name,
+					level: source?.level ?? ("unknown" as const),
+					provider: source?.provider ?? "unknown",
+					transport: manager.getServerConfig(name)?.type ?? ("stdio" as const),
+					tools,
+					selected: manager.isSelectionConnected(name),
+				};
+			});
+			const decision = await runner.emitMcpSelect(
+				{
+					type: "mcp_select",
+					prompt,
+					deferred: deferred.map(({ cachedTools, ...server }) => ({ ...server, tools: cachedTools })),
+					connected,
+					signal,
+					outcome,
+				},
+				signal,
+			);
+			if (!decision || !isCurrent()) return;
+			const deferredNames = new Set(deferred.map(server => server.name));
+			const connect = (decision.connect ?? []).filter(name => deferredNames.has(name));
+			if (connect.length > 0) {
+				const result = await manager.connectDeferred(connect, signal);
+				const live = new Set(manager.getConnectedServers());
+				settleOutcome({
+					connected: connect.filter(name => live.has(name)),
+					failed: connect
+						.filter(name => !live.has(name))
+						.map(name => ({ name, error: result.errors.get(name) ?? (signal?.aborted ? "cancelled" : "not connected") })),
+				});
+				for (const [name, error] of result.errors) {
+					logger.warn("Selected MCP server failed to connect", { path: `mcp:${name}`, error });
+				}
+				if (!isCurrent()) return;
+				await this.refreshMCPTools(manager.getTools());
+			}
+			if (!decision.expose || !isCurrent()) return;
+			const keep = new Set([...decision.expose, ...connect]);
+			const hidden = new Set<string>();
+			const shown: string[] = [];
+			for (const tool of manager.getTools()) {
+				if (!tool.mcpServerName) continue;
+				if (keep.has(tool.mcpServerName)) shown.push(tool.name);
+				else hidden.add(tool.name);
+			}
+			await this.setActiveToolsByName([
+				...new Set([...this.getEnabledToolNames().filter(name => !hidden.has(name)), ...shown]),
+			]);
+		} finally {
+			settleOutcome({ connected: [], failed: [] });
+		}
+	}
+
+	/** Wraps a manager MCP tool with the gates a direct call passes, for eval's mcp prelude; never registers or activates it. */
+	wrapMCPToolForEval(tool: CustomTool): AgentTool {
+		return this.#tools.wrapMCPToolForEval(tool);
+	}
+
+	/** Deferred servers eval connected; their tools stay out of the model's tool list until a selection exposes them. */
+	#evalHeldMCPServers = new Set<string>();
+
+	/**
+	 * Connects one deferred per-request MCP server for eval's mcp prelude. The hold is set before the
+	 * connect starts, so no MCP refresh (the connect's own included) activates its tools: only a later
+	 * per-request selection exposes them, and a manual reconnect (which clears selection ownership)
+	 * releases the hold. Only the session owning per-request selection connects.
+	 */
+	async connectMCPServerForEval(name: string, signal?: AbortSignal): Promise<void> {
+		const manager = this.#mcpSelectionManager;
+		if (!manager) {
+			throw new Error(
+				'MCP server "' + name + '" is not connected, and only the session that owns per-request MCP selection can connect it.',
+			);
+		}
+		this.#evalHeldMCPServers.add(name);
+		this.#tools.setMCPRefreshHold(
+			server => this.#evalHeldMCPServers.has(server) && manager.isSelectionConnected(server),
+		);
+		const result = await manager.connectDeferred([name], signal);
+		signal?.throwIfAborted();
+		if (!manager.getConnectedServers().includes(name)) {
+			throw new Error('MCP server "' + name + '" failed to connect: ' + (result.errors.get(name) ?? "not connected"));
+		}
 	}
 
 	/** Replaces host-owned RPC tools before the next model call. */
@@ -9942,6 +10256,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * before returning.
 	 */
 	async #resumeIdle(onAdmitted?: () => void): Promise<void> {
+		if (this.#awaitingFreshInputAfterRefusal()) throw new Error("Provider safety refusal. Send a new message to continue.");
 		const prompt = this.#recovery.prepareResume();
 		if (!prompt) {
 			// A handoff or full compaction can leave only the summary: it carries the
@@ -9983,6 +10298,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		if (this.#awaitingFreshInputAfterRefusal() && (options?.synthetic || (options?.attribution ?? "user") !== "user" || !text.trim())) {
+			throw new Error("Provider safety refusal. Send a new message to continue.");
+		}
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
@@ -10768,6 +11086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		origin: "direct" | "queued",
 	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery }> {
 		const sessionGeneration = this.#sessionGeneration;
+		/* scope: direct wake */ const admitScope=Reflect.get(globalThis,Symbol.for("@cuelo/scope-worker/resume")); if(admitScope)await admitScope(this.sessionManager.getSessionId());
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
 		const isCurrent = () =>
 			this.#promptGeneration === generation &&
@@ -10790,6 +11109,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.debug("Turn started before MCP discovery finished", { error: String(error) });
 			});
 		}
+		await this.#selectMCPServersForPrompt(prompt, isCurrent, signal).catch(error => {
+			logger.warn("MCP per-request selection failed; no new server connected", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+		if (!isCurrent()) return cancelled;
 		laps.lap("mcpMs");
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			await this.#memory.transition;
@@ -10905,6 +11230,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			await this.#models.restoreAnswerRoute();
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
@@ -11054,12 +11380,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
 			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
+			const relaxed = isUserTurn && !("attribution" in message && message.attribution === "agent") && this.#models.applyChillax(expandedText);
 			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+				const agentOrigin = "attribution" in message && message.attribution === "agent";
+				if (!agentOrigin || options?.solutionSpace?.trim()) {
+					const child = this.#agentRegistry?.get(this.#agentId ?? "")?.kind === "sub" || Boolean(options?.solutionSpace?.trim());
+					await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace, { child });
+				}
 				if (this.#promptGeneration !== generation) {
 					return false;
 				}
+			}
+			// CUELO answer route: see ModelControls.routeAnswerTurn. Makers, agent deliveries and subagent tasks never route.
+			if (isUserTurn && !("attribution" in message && message.attribution === "agent") && !options?.solutionSpace?.trim() &&
+				this.#agentRegistry?.get(this.#agentId ?? "")?.kind !== "sub") {
+				const routeFailure = await this.#models.routeAnswerTurn(expandedText, generation, setupAbort.signal);
+				if (this.#promptGeneration !== generation) return false;
+				if (routeFailure) throw new PromptPreflightError(routeFailure);
 			}
 
 			// Only the tool command mount notice can carry substantial inline docs (up to
@@ -11175,6 +11512,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
 			}
+			const answerRoutePrior = this.#models.answerRouteActive ? new Set<object>(this.agent.state.messages) : undefined;
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
@@ -11188,6 +11526,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
+			}
+			if (answerRoutePrior !== undefined) {
+				const identityFailure = this.#models.answerRouteIdentityFailure(this.agent.state.messages, answerRoutePrior);
+				if (identityFailure) throw new Error(identityFailure);
 			}
 			if (!options?.skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery(generation);
@@ -11311,7 +11653,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getPendingToolApprovals: () => [],
 			getContextUsage: () => this.getContextUsage(),
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(this),
-			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
+			getAsyncJobSnapshot: options => this.getAsyncJobSnapshot(options),
 			cancelAsyncJob: id => this.cancelAsyncJob(id),
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
@@ -11495,6 +11837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * flipping advisor auto-resume.
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
+		if (this.#awaitingFreshInputAfterRefusal()) throw new Error("Provider safety refusal. Send a new message to continue.");
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -11644,6 +11987,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * CUELO: 실행 중 사용자 steering·follow-up 으로 목표가 늘어나면 auto 강도를 다시 판정한다.
+	 * Classify only this new message; the running turn's effort can only rise.
+	 * 분류(최대 4초)를 기다리지 않으므로 메시지 전달은 늦어지지 않고, 결과는 다음 모델 요청부터 쓴다.
+	 * agent 가 넣은 메시지, aside, auto 가 아닌 세션(고정 effort 인 Maker 포함)은 건드리지 않는다.
+	 */
+	#raiseAutoThinkingForQueuedInput(text: string, attribution: MessageAttribution): void {
+		if (!this.isAutoThinking || attribution === "agent" || !text.trim()) return;
+		void this.#models.applyAutoThinkingLevel(text, this.#promptGeneration, undefined, { raiseOnly: true, added: text });
+	}
+
 	async #queueUserMessage(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -11692,6 +12046,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
+		if (mode !== "aside") this.#raiseAutoThinkingForQueuedInput(text, attribution);
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
@@ -12092,7 +12447,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
 	#canAutoContinueForFollowUp(): boolean {
-		if (this.isRetrying) return false;
+		if (this.isRetrying || this.#awaitingFreshInputAfterRefusal()) return false;
 		// An ACP client that defers agent-initiated turns owns turn
 		// lifecycle, and a queued steer/follow-up may only resume while a
 		// CLIENT prompt owns the turn: `#clientPromptInFlightCount` covers
@@ -12271,6 +12626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
+			if (this.#awaitingFreshInputAfterRefusal()) return false;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -14431,6 +14787,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#models.setThinkingLevel(level, persist);
 	}
 
+	/** CUELO: replaces the user effort ceiling ("auto, but at most X"); a spawn ceiling still bounds it. */
+	setThinkingLevelCeiling(ceiling: Effort | undefined, record: boolean = true): void {
+		this.#models.setThinkingLevelCeiling(ceiling, record);
+	}
+
+	/** CUELO: effective effort ceiling, the lower of the spawn ceiling and the user ceiling. */
+	get thinkingLevelCeiling(): Effort | undefined {
+		return this.#models.thinkingLevelCeiling;
+	}
+
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		// Ownership transfers only when a level is selected; the level is applied synchronously, before any
@@ -15272,6 +15638,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+		if (this.#awaitingFreshInputAfterRefusal()) return false;
 		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
@@ -15468,11 +15835,145 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Installs task-executor monitoring around kept-alive subagent turns that
 	 * have no executor caller: IRC wakes, focused prompts and bare continuations.
+	 * `suppressRelay` lets the session finalize a bracketed turn without
+	 * claiming it answered the parent (see #adoptParentSteerForRunningTurn).
+	 * `adoptedRecords` carries steers that landed after the bracket opened and
+	 * that this same turn consumed: one finalization answers every source.
+	 * `bracket.runningTurn` marks a bracket opened over a turn that was ALREADY
+	 * running (the parent's steer did not wake it), so the monitor must not
+	 * treat it as parent-woken work: whether it owns the answer is only known
+	 * at settle.
 	 */
 	setIrcWakeTurnObserver(
-		observer: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined,
+		observer:
+			| ((
+					records: AgentMessage[],
+					bracket?: { runningTurn?: boolean },
+			  ) =>
+					| ((error?: unknown, suppressRelay?: boolean, adoptedRecords?: AgentMessage[]) => void | Promise<void>)
+					| undefined)
+			| undefined,
 	): void {
 		this.#ircWakeTurnObserver = observer;
+	}
+
+	/** True while some bracket already owes the steering parent this turn's
+	 *  result: the wake monitor, a continuation that started owing a steer, or an
+	 *  adoption below. One owner per turn - never two relays for one turn. */
+	#ircTurnBracketOpen = false;
+
+	/** Parent steers that landed after this turn's bracket was already open - a
+	 *  sibling peer's wake turn, or an earlier adoption. The open bracket owns
+	 *  them: a turn finalizes exactly once, so they ride that finalization
+	 *  instead of opening a second monitor for the same turn. */
+	#adoptedParentSteerEntries: ParentSteerRelay[] = [];
+
+	/** Hands the open bracket the adopted steers this turn actually consumed, so
+	 *  its single finalization answers their sender too. Stranded ones stay parked
+	 *  for the continuation that consumes them. */
+	#takeAdoptedParentSteerRecords(): AgentMessage[] {
+		const entries = this.#adoptedParentSteerEntries;
+		if (entries.length === 0) return [];
+		this.#adoptedParentSteerEntries = [];
+		const queued = this.agent.peekSteeringQueue();
+		return entries.filter(entry => !queued.some(message => message === entry.steered)).map(entry => entry.record);
+	}
+
+	/**
+	 * A parent steer landed inside a turn that is ALREADY running, so no bracket
+	 * could have been opened for it at turn start. Ownership follows consumption:
+	 * if this running turn polls the steer out of the agent-core queue, this
+	 * turn's result is the answer, and nothing else will ever send one - the
+	 * spawn job settled long ago and #scheduleAgentContinue only brackets turns
+	 * that START owing a steer. So bracket the running turn now, while the
+	 * monitor can still watch it, and decide at settle from the queue itself:
+	 *   - steer gone   -> this turn consumed it -> relay its result, exactly once;
+	 *   - steer queued -> genuinely stranded    -> stay silent and leave the
+	 *     parked record to the continuation that will consume it.
+	 * No-ops while the spawn job still owns the run (no observer installed).
+	 */
+	#adoptParentSteerForRunningTurn(): void {
+		if (this.#promptInFlightCount === 0 || !this.isStreaming) return;
+		const observer = this.#ircWakeTurnObserver;
+		if (observer === undefined) return;
+		const entries = this.#irc.peekParentSteerRelays();
+		if (entries.length === 0) return;
+		if (this.#ircTurnBracketOpen) {
+			// Another bracket already owes this turn's one finalization (a sibling's
+			// wake turn, or an earlier adoption). Opening a second monitor would
+			// finalize the same turn twice - two lifecycle frames, two artifacts -
+			// while dropping the steer would leave the parent unanswered whenever
+			// this turn consumes it. Ride the open bracket instead.
+			for (const entry of entries) {
+				if (!this.#adoptedParentSteerEntries.includes(entry)) this.#adoptedParentSteerEntries.push(entry);
+			}
+			return;
+		}
+		let finish:
+			| ((error?: unknown, suppressRelay?: boolean, adoptedRecords?: AgentMessage[]) => void | Promise<void>)
+			| undefined;
+		try {
+			// The parent's steer did not wake this turn, and it may still strand:
+			// the monitor must not claim the parent's answer up front.
+			finish = observer(entries.map(entry => entry.record), { runningTurn: true });
+		} catch (error) {
+			logger.warn("IRC steer continuation observer failed to start", { error: String(error) });
+			return;
+		}
+		if (finish === undefined) return;
+		this.#ircTurnBracketOpen = true;
+		// Same settle hook every other bracket uses; it runs before the queue
+		// reconciliation in #drainStrandedQueuedMessages, so the entries this turn
+		// consumed are still parked here and retire immediately afterwards.
+		this.#inFlightSettledCallbacks.push(async () => {
+			this.#ircTurnBracketOpen = false;
+			const queued = this.agent.peekSteeringQueue();
+			const stranded = entries.some(entry => queued.some(message => message === entry.steered));
+			try {
+				await finish?.(undefined, stranded, this.#takeAdoptedParentSteerRecords());
+			} catch (error) {
+				logger.warn("IRC steer continuation observer failed to finish", { error: String(error) });
+			}
+		});
+	}
+
+	/**
+	 * Brackets an autonomous continuation with the wake-turn monitor when a parent
+	 * IRC steer is what it resumes. `#ircWakeTurnObserver` exists only after the
+	 * kept-alive subagent's spawn run settled (task executor
+	 * `installIrcWakeTurnMonitor`), so its presence is exactly the condition "this
+	 * agent's job can no longer deliver its results". That flag is handed to the
+	 * bridge rather than short-circuiting here: while the job still owns the run
+	 * the record must stay parked, and the queue-backed reconciliation in
+	 * #drainStrandedQueuedMessages - not this call - decides when it retires.
+	 * Returns the consumed entries so a continuation that never ran can re-arm.
+	 */
+	#beginIrcSteerContinuationObservation():
+		| {
+				entries: ParentSteerRelay[];
+				finish:
+					| ((error?: unknown, suppressRelay?: boolean, adoptedRecords?: AgentMessage[]) => void | Promise<void>)
+					| undefined;
+		  }
+		| undefined {
+		const observer = this.#ircWakeTurnObserver;
+		// A bracket is already open for this turn: #adoptParentSteerForRunningTurn
+		// took the running turn and settles the same obligation from the queue.
+		// Taking the entries here would open a second monitor for one obligation -
+		// two "started" lifecycle frames, two finalized run artifacts, and a parent
+		// notice that stays single only because the bus drops the duplicate send.
+		if (this.#ircTurnBracketOpen) return undefined;
+		const entries = this.#irc.takeParentSteerRelays(observer !== undefined);
+		if (observer === undefined || entries.length === 0) return undefined;
+		const records = entries.map(entry => entry.record);
+		try {
+			const finish = observer(records);
+			if (finish !== undefined) this.#ircTurnBracketOpen = true;
+			return { entries, finish };
+		} catch (error) {
+			logger.warn("IRC steer continuation observer failed to start", { error: String(error) });
+			return { entries, finish: undefined };
+		}
 	}
 
 	/**
@@ -15940,6 +16441,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
 		const previousSessionState = this.sessionManager.captureState();
+		const previousCueloSelection = this.sessionManager.getCueloToolSelection();
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
@@ -16220,6 +16722,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const providersBySlug = new Map<string, Set<string>>();
 				const costs = await loadAdvisorTranscriptCosts(this.sessionFile, { providersBySlug });
 				this.#advisors.restoreCost(costs, providersBySlug);
+			}
+			const nextCueloSelection = this.sessionManager.getCueloToolSelection();
+			if (this.#agentKind === "main" && (nextCueloSelection !== undefined || previousCueloSelection !== undefined)) {
+				const allowed = (nextCueloSelection ?? this.#cueloToolBaseline).filter(name => this.#cueloToolCeiling?.has(name) !== false && this.getToolByName(name) !== undefined);
+				await this.#tools.setActiveToolsByName(allowed);
+				this.explicitToolSelection = nextCueloSelection === undefined ? undefined : new Set(allowed);
 			}
 			this.#bash.finishSessionTransition(bashTransition, true);
 			// Keep the old reservations during rollback; the target is committed now,

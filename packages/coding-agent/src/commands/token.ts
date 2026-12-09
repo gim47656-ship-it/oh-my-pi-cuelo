@@ -128,19 +128,22 @@ export default class Token extends Command {
 					return;
 				}
 				const n = flags.account;
-				if (n === undefined || n < 1 || n > accounts.length) {
+				// CUELO: account numbers are seats (`position + 1`, as --list prints them); an auth-failed
+				// account leaves its number empty instead of shifting the others.
+				const selected = n === undefined ? undefined : accounts.find(acct => acct.position === n - 1);
+				if (n === undefined || selected === undefined) {
 					process.stderr.write(
-						`${chalk.red(`Invalid --account ${n ?? "(missing)"}.`)} Provider "${providerName}" has ${accounts.length} OAuth account(s) (1-${accounts.length}).\n`,
+						`${chalk.red(`Invalid --account ${n ?? "(missing)"}.`)} Provider "${providerName}" has OAuth account(s) ${accounts.map(acct => acct.position + 1).join(", ")}.\n`,
 					);
 					process.exitCode = 1;
 					return;
 				}
 				const resolution = managedMcpOAuth
 					? await resolveManagedMcpOAuthToken(authStorage, provider, {
-							credentialId: accounts[n - 1]?.credentialId,
+							credentialId: selected.credentialId,
 							forceRefresh: flags["force-refresh"],
 						})
-					: await authStorage.oauth.accessById(provider, accounts[n - 1]!.credentialId, {
+					: await authStorage.oauth.accessById(provider, selected.credentialId, {
 							forceRefresh: flags["force-refresh"],
 						});
 				if (typeof resolution === "string") {

@@ -7440,7 +7440,20 @@ export class SessionMaintenance {
 		const signal = controller.signal;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
-			const result = await this.#host.shake("elide", { config: DEFAULT_SHAKE_CONFIG, signal });
+			// HANSE: auto shake commits only when one pass reaches the recovery band
+			const hanseShakeWindow = this.#model?.contextWindow ?? 0;
+			let hanseShakeNeed = 0;
+			if (reason !== "idle" && hanseShakeWindow > 0) {
+				const hanseShakeThreshold = resolveThresholdTokens(hanseShakeWindow, this.#compactionSettings);
+				hanseShakeNeed =
+					typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
+						? triggerContextTokens - Math.floor(hanseShakeThreshold * COMPACTION_RECOVERY_BAND)
+						: (this.#host.getContextUsage({ contextWindow: hanseShakeWindow })?.tokens ?? 0) - hanseShakeThreshold;
+			}
+			const result = await this.#host.shake("elide", {
+				config: { ...DEFAULT_SHAKE_CONFIG, minSavings: Math.max(DEFAULT_SHAKE_CONFIG.minSavings, hanseShakeNeed) },
+				signal,
+			});
 			if (signal.aborted) {
 				await this.#emitLifecycleEvent(
 					{

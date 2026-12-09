@@ -24,6 +24,7 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 		label: job.label,
 		intent: job.intent,
 		caption: widgets?.caption(job),
+		...(job.latestDetails?.toolResultDetails !== undefined ? { toolResultDetails: job.latestDetails.toolResultDetails } : {}),
 		command: job.process?.command,
 		startTime: job.startTime,
 		endTime: job.endTime,

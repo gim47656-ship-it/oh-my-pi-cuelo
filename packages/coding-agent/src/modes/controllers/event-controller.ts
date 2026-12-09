@@ -559,6 +559,12 @@ export class EventController {
 				if (this.ctx.streaming && this.ctx.streamingMessage) this.#streamingReveal.resyncVisibility();
 			},
 			goal_updated: async () => {},
+			// The tracker republishes the whole phase list on every mutation, a clear
+			// included, so the mapped handler table must cover the type even though the
+			// TUI renders the list it tracks itself. #handlers[event.type] is dispatched
+			// without an undefined guard, so a missing key would throw on every todo
+			// change instead of doing nothing.
+			todo_changed: async () => {},
 			// The pending-messages bar mirrors the queue snapshot this event carries.
 			// Refreshing only at the TUI's own call sites left pills of messages the
 			// agent drained by itself (live steering, a queued batch it delivered)

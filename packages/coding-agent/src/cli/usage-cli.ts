@@ -659,8 +659,10 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 		if (anonymousRestorable && !accountEmail && !accountAccountId && !accountOrgId) return true;
 
 		// If email or accountId match, it's the same identity
-		if (summaryEmail && accountEmail && summaryEmail === accountEmail) return true;
-		if (summaryAccountId && accountAccountId && summaryAccountId === accountAccountId) return true;
+		// CUELO: a differing email or accountId is another person even inside one org (or a shared
+		// Codex workspace id), so that member's auth failure stays visible.
+		if (summaryEmail && accountEmail) return summaryEmail === accountEmail;
+		if (summaryAccountId && accountAccountId) return summaryAccountId === accountAccountId;
 
 		// Fallback: if orgId matches and neither email nor accountId contradicts
 		if (summaryOrgId && accountOrgId && summaryOrgId === accountOrgId) return true;

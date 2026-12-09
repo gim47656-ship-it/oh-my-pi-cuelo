@@ -323,8 +323,20 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a retry-fallback model rather than the configured model. */
+	/**
+	 * True when this transition selected a model other than the configured one: a
+	 * retry-fallback candidate, or (on a new session's first entry) an
+	 * authenticated substitution (an approved fallback candidate, or upstream's
+	 * parent session model). Absent when the selection is not known to differ.
+	 */
 	resolvedModelIsFallback?: boolean;
+	/**
+	 * Selector the caller explicitly requested when the session started, if it
+	 * named one (a task spawn's `model`, a `--model` flag). Absent when the
+	 * session started from an unnamed selection: readers must treat that as
+	 * "requested model unknown", not as equal to `model`.
+	 */
+	requestedModel?: string;
 	/** Why the retry fallback that wrote this entry switched models. */
 	fallback?: ModelFallbackCause;
 }

@@ -124,6 +124,7 @@ export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: r
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
+	allowsDiscoveredTool(name: string): boolean;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -187,6 +188,8 @@ export interface SessionToolsHost {
 
 /** Registry delta applied by the SDK's settings-gated tool reconcile. */
 export interface SettingsGatedToolDelta {
+	readonly cueloToolBaseline?: string[];
+	readonly cueloToolCeiling?: Set<string>;
 	/** Newly registered names: `builtIn` marks built-in factory provenance, `activate` joins the enabled set. */
 	readonly added: readonly { readonly name: string; readonly builtIn: boolean; readonly activate: boolean }[];
 	/** Names whose registry entries were removed. */
@@ -1103,6 +1106,25 @@ export class SessionTools {
 		return alias && this.#wrapToolForAcpPermission(alias);
 	}
 
+	/**
+	 * Wraps a manager MCP tool with the gates a direct call passes (approval policy, extension
+	 * tool_call hooks, ACP permission) for eval's mcp prelude. The tool is neither registered nor
+	 * activated, so the model's tool list does not change.
+	 */
+	wrapMCPToolForEval(tool: CustomTool): AgentTool {
+		const wrapped = wrapToolWithMetaNotice(CustomToolAdapter.wrap(tool, this.#getCustomToolContext) as AgentTool);
+		const extensionRunner = this.#host.extensionRunner();
+		return this.#wrapToolForAcpPermission(extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped);
+	}
+
+	/** Servers whose tools an MCP refresh leaves as they were instead of activating them (connected from eval). */
+	#mcpRefreshHold: (server: string) => boolean = () => false;
+
+	/** Sets which servers' tools {@link refreshMCPTools} must not activate; their tools keep their previous state. */
+	setMCPRefreshHold(hold: (server: string) => boolean): void {
+		this.#mcpRefreshHold = hold;
+	}
+
 	/** Canonical and unambiguous wire names accepted by the eval bridge. */
 	getEvalBridgeToolNames(): string[] {
 		const names = new Set<string>();
@@ -1825,7 +1847,7 @@ export class SessionTools {
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
-		if (!commandTransportActive) {
+		if (!commandTransportActive && selectedTools.length > 0) {
 			const planModeEnabled = this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
@@ -2816,10 +2838,11 @@ export class SessionTools {
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */
-	setActiveToolsByName(toolNames: string[]): Promise<void> {
+	setActiveToolsByName(toolNames: string[], ceiling?: ReadonlySet<string>): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			const names = normalizeToolNames(toolNames);
 			await this.#applyToolPresentation(
-				normalizeToolNames(toolNames),
+				ceiling ? names.filter(name => ceiling.has(name)) : names,
 				this.#toolCommands?.mountedNames ?? new Set(),
 			);
 		});
@@ -3002,6 +3025,21 @@ export class SessionTools {
 			if (!refreshPrompt && !hasDelta) return;
 			const refreshMode: PromptRefreshMode = !refreshPrompt ? "implicit" : hasDelta ? "force" : "on-change";
 			await this.#applyActiveToolsByName([...enabled], refreshMode);
+			const baseline = delta.cueloToolBaseline;
+			const ceiling = delta.cueloToolCeiling;
+			if (baseline && ceiling) {
+				for (const name of delta.removed) {
+					ceiling.delete(name);
+					const index = baseline.indexOf(name);
+					if (index !== -1) baseline.splice(index, 1);
+				}
+				for (const { name, activate } of delta.added) {
+					if (activate && this.#enabledToolNames.has(name)) {
+						ceiling.add(name);
+						if (!baseline.includes(name)) baseline.push(name);
+					}
+				}
+			}
 		});
 	}
 
@@ -3129,6 +3167,20 @@ export class SessionTools {
 				return true;
 			},
 		};
+	}
+
+	/**
+	 * HANSE: revived subagent restores its delivered recall. Appends the first-turn recall block the
+	 * transcript recorded as the base prompt's last block, where the first turn put it, unless the
+	 * rebuilt prompt already carries it (a cold revive replays the persisted prompt).
+	 */
+	async restoreRevivedMemoryRecall(): Promise<void> {
+		const backend = await resolveMemoryBackend(this.#host.settings);
+		const recall = backend.restoreDeliveredRecall?.(this.#host.memoryBackendSession());
+		if (!recall || this.#baseSystemPrompt.includes(recall)) return;
+		this.#host.captureMemoryPromotionSnapshot(this.#baseSystemPrompt);
+		this.#baseSystemPrompt = [...this.#baseSystemPrompt, recall];
+		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 	}
 
 	/** Stages memory prompt injection; the owning turn commits it together with extension policy. */
@@ -3322,12 +3374,19 @@ export class SessionTools {
 		// apply below fixes the presentation order (`presentationOrder`).
 		// Names previously supplied by extensions keep their selection if ownership changes.
 		const vibeActive = this.#installedVibeToolNames.size > 0;
+		// Held servers (connected from eval) keep each tool's previous state instead of activating.
+		const heldInactive = new Set(
+			mcpTools
+				.filter(tool => tool.mcpServerName !== undefined && this.#mcpRefreshHold(tool.mcpServerName))
+				.map(tool => tool.name)
+				.filter(name => !previousActiveMcpToolNames.has(name)),
+		);
 		const nextActive = this.#getActiveNonMCPToolNames();
 		for (const name of this.#toolRegistry.keys()) {
 			if (
 				isMCPToolName(name) &&
 				(previousActiveMcpToolNames.has(name) ||
-					(!vibeActive && this.#mcpManagerToolNames.has(name) && !previousMcpTools.has(name)))
+					(!vibeActive && this.#mcpManagerToolNames.has(name) && this.#host.allowsDiscoveredTool(name) && !heldInactive.has(name)))
 			) {
 				nextActive.push(name);
 			}
