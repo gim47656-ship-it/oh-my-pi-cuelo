@@ -342,7 +342,13 @@ export const cfgMnemopiRetainEveryNTurns = register({ id: "mnemopi.retainEveryNT
 
 export const cfgMnemopiRecallLimit = register({ id: "mnemopi.recallLimit", type: "number", default: 8 });
 
+// HANSE: per-result dense band setting (0 disables)
+export const cfgMnemopiRecallDenseBand = register({ id: "mnemopi.recallDenseBand", type: "number", default: 0.035 });
+
 export const cfgMnemopiRecallContextTurns = register({ id: "mnemopi.recallContextTurns", type: "number", default: 3 });
+
+// HANSE: turn-level dense gate setting (0 disables)
+export const cfgMnemopiRecallDenseGate = register({ id: "mnemopi.recallDenseGate", type: "number", default: 0.8 });
 
 export const cfgMnemopiRecallMaxQueryChars = register({
 	id: "mnemopi.recallMaxQueryChars",

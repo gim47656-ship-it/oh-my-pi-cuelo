@@ -1,7 +1,7 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { sha256Hex16 } from "../../util/ids";
-import { currentEmbeddingModel, embed } from "../embeddings";
+import { currentEmbeddingModel, e5Prefixed, embed } from "../embeddings";
 import { getMnemopiRuntimeOptions, mnemopiDebugEnabled, withMnemopiRuntimeOptions } from "../runtime-options";
 import type { BeamMemoryState } from "./types";
 
@@ -142,7 +142,7 @@ export function recordRefusedEmbeddings(db: Database, items: readonly EmbedItem[
 
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
 	try {
-		const matrix = await embed(items.map(item => item.content));
+		const matrix = await embed(e5Prefixed("passage", items.map(item => item.content)));
 		if (matrix === null) return;
 		// Persisting the vectors runs synchronously on the caller's event loop; label it so a
 		// stall is attributable. The embedding itself is awaited above, outside the label.
@@ -202,6 +202,23 @@ async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]):
  * captured here and re-entered inside the task because the `AsyncLocalStorage` scope
  * set by `Mnemopi.#withRuntimeOptions` has already exited by the time the task runs.
  */
+// HANSE: sequential embedding batches
+export function scheduleEmbeddingBatches(beam: BeamMemoryState, items: readonly EmbedItem[], batchSize: number): void {
+	const cleaned = items.filter(item => item.content.trim() !== "");
+	if (cleaned.length === 0) return;
+	const runtimeOptions = getMnemopiRuntimeOptions();
+	const task = withMnemopiRuntimeOptions(runtimeOptions, async () => {
+		for (let offset = 0; offset < cleaned.length; offset += batchSize) {
+			await runEmbedding(beam, cleaned.slice(offset, offset + batchSize));
+		}
+	});
+	const pending = beam.pendingExtractions;
+	if (pending !== undefined) {
+		pending.add(task);
+		void task.finally(() => pending.delete(task));
+	}
+}
+
 export function scheduleEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): void {
 	const cleaned = items.filter(item => item.content.trim() !== "");
 	if (cleaned.length === 0) return;
