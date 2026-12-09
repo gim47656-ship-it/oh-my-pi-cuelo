@@ -109,7 +109,7 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
-import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+import type { AsyncJobSnapshot, AsyncJobSnapshotOptions, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
@@ -244,6 +244,8 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
  * UI dialog options for extensions.
  */
 export interface ExtensionUIDialogOptions {
+	askToolCallId?: string;
+	askInterrupted?: () => boolean;
 	signal?: AbortSignal;
 	timeout?: number;
 	/** Invoked when the UI times out while waiting for a selection/input */
@@ -447,6 +449,7 @@ export interface ExtensionUIContext {
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
 	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+	postInboxForm?(html: string, toolCallId: string, format: (answer: ExtensionFormDialogResult) => Promise<(import("@oh-my-pi/pi-ai").TextContent | import("@oh-my-pi/pi-ai").ImageContent)[]>, signal?: AbortSignal): Promise<void>;
 
 	/**
 	 * {@link formDialog} for a caller that tells refusing from not answering (an MCP elicitation): the
@@ -672,7 +675,7 @@ export type ExtensionMode = "tui" | "rpc" | "json" | "print";
  * `ctx.startAsyncJob`/`ctx.startAgent` when the session has a job manager.
  */
 export interface ExtensionAsyncJobAccess {
-	getSnapshot(): AsyncJobSnapshot | null;
+	getSnapshot(options?: AsyncJobSnapshotOptions): AsyncJobSnapshot | null;
 	cancel(id: string): boolean;
 	/** The session's job manager; without it `ctx.startAsyncJob` and `ctx.startAgent` are absent. */
 	manager?: AsyncJobManagerApi;
@@ -986,8 +989,8 @@ export interface ExtensionContext {
 	getContextUsage(): ContextUsage | undefined;
 	/** Get the `/context` breakdown by category, plus free space and auto-compaction buffer. */
 	getContextBreakdown(): Promise<ContextBreakdown | undefined>;
-	/** Get a read-only snapshot of async jobs owned by this session. */
-	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
+	/** Get a read-only snapshot of async jobs owned by this session; `options.jobIds` adds exact rows for those ids. */
+	getAsyncJobSnapshot(options?: AsyncJobSnapshotOptions): AsyncJobSnapshot | null;
 	/**
 	 * Cancel a running async job this session owns (an id from {@link getAsyncJobSnapshot}), as `/jobs kill <id>`
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
@@ -1305,6 +1308,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	shellEnv?: ToolShellEnvironmentHook;
 	/** Authoritative originating file for a discovered custom-tool module. */
 	sourcePath?: string;
+	/** CUELO: run even when user steering arrived during the response; side-effect-free bookkeeping only. */
+	steeringSafe?: boolean;
 	/** Execute the tool. */
 	execute(
 		toolCallId: string,
@@ -1482,6 +1487,41 @@ export interface BeforeSubagentSpawnEvent {
 	parentToolCallId?: string;
 	/** Position of this child's item in that call's `tasks[]` (0 for the flat shape); set with `parentToolCallId`. */
 	itemIndex?: number;
+}
+
+/** One MCP server the owning session may connect or expose for the current request. Public metadata only. */
+export interface McpSelectServer {
+	name: string;
+	level: "user" | "project" | "native" | "unknown";
+	provider: string;
+	transport: "stdio" | "http" | "sse";
+	/** Tool names/descriptions (cached for deferred servers, live for connected ones). Untrusted server text. */
+	tools: Array<{ name: string; description?: string }>;
+	/** Connected servers only: true when per-request selection connected it; manual connects are false. */
+	selected?: boolean;
+}
+
+/** What core actually connected for the handlers' `connect` names. */
+export interface McpSelectOutcome {
+	connected: string[];
+	failed: Array<{ name: string; error: string }>;
+}
+
+/**
+ * Fired in the session owning its MCP manager when `mcp.selection` is `per-request`, before each
+ * ordinary prompt or dequeued user batch builds its system prompt. Deferred servers are enabled,
+ * allowed configs not yet connected; handlers return names only and core performs the connect.
+ */
+export interface McpSelectEvent {
+	type: "mcp_select";
+	/** Same transformed text as `before_agent_start`. */
+	prompt: string;
+	deferred: McpSelectServer[];
+	connected: McpSelectServer[];
+	/** Aborts when the prompt is cancelled or the session is torn down. */
+	signal?: AbortSignal;
+	/** Settles after core's connect step, before `before_agent_start` of the same request. */
+	outcome: Promise<McpSelectOutcome>;
 }
 
 export type {
@@ -1950,6 +1990,7 @@ export type ExtensionEvent =
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
+	| McpSelectEvent
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
@@ -2052,6 +2093,16 @@ export interface BeforeSubagentSpawnEventResult {
 	reason?: string;
 	/** Human-readable routing explanation surfaced with the resolved model. */
 	note?: string;
+}
+
+export interface McpSelectEventResult {
+	/** Deferred server names to connect before this request (union across handlers; unknown names ignored). */
+	connect?: string[];
+	/**
+	 * Connected servers whose tools stay active for this request (union across handlers). Connected
+	 * servers outside it stay connected but their tools are deactivated. Omit to leave activation unchanged.
+	 */
+	expose?: string[];
 }
 
 export type {
@@ -2235,6 +2286,7 @@ export interface ExtensionAPI {
 		event: "before_subagent_spawn",
 		handler: ExtensionHandler<BeforeSubagentSpawnEvent, BeforeSubagentSpawnEventResult>,
 	): void;
+	on(event: "mcp_select", handler: ExtensionHandler<McpSelectEvent, McpSelectEventResult>): void;
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "session_stop", handler: ExtensionHandler<SessionStopEvent, SessionStopEventResult>): void;

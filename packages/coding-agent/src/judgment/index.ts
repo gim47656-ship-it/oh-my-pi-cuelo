@@ -171,7 +171,7 @@ const LOCAL_REASONING_MAX_TOKENS = 1024;
  * Account (401/402/403) and region (451) rejections last for the process:
  * they clear only when the user changes credentials, billing, or network.
  */
-const CANDIDATE_REJECTION_COOLDOWN_MS = 5 * 60 * 1000;
+const CANDIDATE_REJECTION_COOLDOWN_MS = 60 * 1000;
 /** A transient hang should not consume the next judgment's budget in the same session. */
 const CANDIDATE_TIMEOUT_COOLDOWN_MS = 30_000;
 /**
@@ -1121,7 +1121,7 @@ function rejectionOf(error: unknown): { reason: string; cooldownMs: number } | u
 		case 401:
 		case 402:
 		case 403:
-			return { reason: `rejected the account (${status})`, cooldownMs: Number.POSITIVE_INFINITY };
+			return { reason: `rejected the account (${status})`, cooldownMs: CANDIDATE_REJECTION_COOLDOWN_MS };
 		case 451:
 			return { reason: "is unavailable in this region (451)", cooldownMs: Number.POSITIVE_INFINITY };
 		case 404:

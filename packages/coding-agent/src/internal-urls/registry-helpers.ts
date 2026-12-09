@@ -7,7 +7,32 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { AgentRegistry } from "../registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+
+/**
+ * CUELO: the top-level root a calling tool session belongs to, from the same
+ * agent identity `write agent://` and `proc://` use. Undefined without one:
+ * such a caller keeps the process-wide view.
+ */
+export function callerRootId(
+	registry: AgentRegistry,
+	session: { getAgentId?: () => string | null } | undefined,
+): string | undefined {
+	const id = session?.getAgentId?.();
+	return id ? registry.rootOf(id) : undefined;
+}
+
+/** CUELO: inside a root, `Main` names that root, as it does for `write agent://Main`. */
+export function rootScopedAgentId(agentId: string, callerRoot: string | undefined): string {
+	return callerRoot !== undefined && agentId === MAIN_AGENT_ID ? callerRoot : agentId;
+}
+
+/** CUELO: whether `dir` is a root's artifacts dir `rootDir` or lies inside it. */
+export function isInArtifactsTree(dir: string, rootDir: string): boolean {
+	const resolved = path.resolve(dir);
+	const root = path.resolve(rootDir);
+	return resolved === root || resolved.startsWith(root + path.sep);
+}
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
@@ -78,17 +103,17 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { preserveDuplicates: true },
+	options: { onlyPreferred?: boolean; preserveDuplicates: true },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: false },
+	options?: { onlyPreferred?: boolean; preserveDuplicates?: false },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: boolean },
+	options?: { onlyPreferred?: boolean; preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
-	const dirs = artifactsDirsFromRegistry();
+	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
 	if (preferredDir) dirs.unshift(preferredDir);
 	const listings = new Map<string, Promise<Dirent[] | null>>();
 	const list = (dir: string, depth: number): Promise<Dirent[] | null> => {
@@ -133,6 +158,14 @@ export async function sessionFilesFromDisk(
 		seenDirs.add(dir);
 		const entries = await list(dir, depth);
 		if (!entries) return;
+		if (options?.onlyPreferred) {
+			// Keep a direct transcript ahead of nested same-id copies.
+			for (const entry of entries) recordFile(dir, entry);
+			for (const entry of entries) {
+				if (entry.isDirectory()) await scan(path.join(dir, entry.name), depth + 1);
+			}
+			return;
+		}
 		for (const entry of entries) {
 			if (entry.isDirectory()) {
 				await scan(path.join(dir, entry.name), depth + 1);

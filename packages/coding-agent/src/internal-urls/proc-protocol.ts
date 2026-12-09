@@ -3,6 +3,7 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { UnitSnapshot } from "../daemon/daemon-types";
 import { formatBytes, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async";
+import { AgentRegistry, formatAgentActivityWatch } from "../registry/agent-registry";
 import {
 	agentStaleNote,
 	cancelAgentRegistration,
@@ -241,11 +242,11 @@ export class ProcProtocolHandler implements ProtocolHandler {
 							: `in ${formatDuration(job.endTime - job.startTime)}`;
 					const progress = runningTaskProgressSuffix(snapshots[index], { duration: false });
 					const intent = job.intent ? `${job.intent} — ` : "";
-					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
+					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}${formatAgentActivityWatch((context?.agentRegistry ?? session.agentRegistry ?? AgentRegistry.global()).get(job.agentId ?? job.id)?.activityWatch)}`;
 				}),
 				...runningAgentsOutsideJobs(session).map(
 					agent =>
-						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
+						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}${formatAgentActivityWatch((context?.agentRegistry ?? session.agentRegistry ?? AgentRegistry.global()).get(agent.id)?.activityWatch, now)}`,
 				),
 				...services.map(service => serviceStatus(service)),
 				...(servicesError ? [`Services unavailable (daemon): ${servicesError}`] : []),
@@ -289,6 +290,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				const successor = runningJobOfAgent(jobs, agentId);
 				if (successor) lines.push(`${agentId} is running again as job ${successor.id} (proc://${successor.id})`);
 			}
+			const registry = context?.agentRegistry ?? session.agentRegistry ?? AgentRegistry.global();
+			const activity = formatAgentActivityWatch(registry.get(job.agentId ?? job.id)?.activityWatch);
+			if (activity) lines.push(activity);
 			return textResource(url, lines.join("\n"), undefined, false, {
 				job: snapshot,
 				log: lines.slice(1).join("\n"),
@@ -298,7 +302,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (agent)
 			return textResource(
 				url,
-				`${agent.id} [task] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}`,
+				`${agent.id} [task] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}${formatAgentActivityWatch((context?.agentRegistry ?? session.agentRegistry ?? AgentRegistry.global()).get(agent.id)?.activityWatch)}`,
 				undefined,
 				false,
 				{ agents: [agent] },

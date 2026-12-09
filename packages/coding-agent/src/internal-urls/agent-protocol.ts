@@ -25,7 +25,7 @@ import { resolveAgentModelPatterns } from "../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID, formatAgentActivityWatch, type AgentRef } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
@@ -47,7 +47,7 @@ import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "tex
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
-import { artifactsDirsFromRegistry } from "./registry-helpers";
+import { artifactsDirsFromRegistry, callerRootId, isInArtifactsTree, rootScopedAgentId } from "./registry-helpers";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -144,6 +144,7 @@ function decodeSegment(segment: string): string {
 interface ProgressSource {
 	id: string;
 	status: string;
+	activityWatch?: AgentRef["activityWatch"];
 	session: AgentSessionHandle | null;
 	sessionFile: string | null;
 }
@@ -164,6 +165,7 @@ interface OutputTarget {
 	segments: string[];
 	dirs: string[];
 	registry?: AgentRegistryApi;
+	callerRoot?: string;
 	/** Last status published by the peer that owns this subagent. */
 	remoteStatus?: string;
 	/** Transcript-backed progress source for a peer, including retained agents. */
@@ -380,7 +382,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		if (isSuperseded(registry, outputId) || registry.get(outputId)?.activityWatch) return null;
 		const dirs = await this.#outputDirs(context);
 		if (dirs.length === 0) return null;
 		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
@@ -405,7 +408,19 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
 		const [field] = segments;
 		const remote = pid !== undefined && !pid.local;
+		if (field === "scope" && segments.length === 1) {
+			if (remote || (session.taskDepth ?? 0) !== 0 || url.search || named==="all" || named==="peers") throw Error("Scope revision requires Main and a local child");
+			const to=resolveRecipient(registry,senderId,named);
+			const target=controlTarget(session,registry,senderId,to);
+			const revise=Reflect.get(globalThis,Symbol.for("@cuelo/scope-worker/revise"));
+			if(!revise)throw Error("Scope worker: parent admission unavailable");
+			await revise(session.getSessionId?.(),to,content,target.sessionManager.getSessionId());
+			return {content:[{type:"text",text:"Scope updated for "+to+"; the next call must acquire a fresh epoch."}]};
+		}
 		if (segments.length === 1 && (field === "model" || field === "effort")) {
+			// CUELO: model and effort of a running agent change only through `task` model selection (Task Guard,
+			// auto-effort), never through agent://.
+			throw new Error(`agent://<id>/${field} writes are disabled in CUELO. Choose the model and effort through task model selection when you spawn the agent.`);
 			if (remote || named === "all" || named === "peers" || url.search) {
 				throw new Error("Agent model controls require a local agent id and no query parameters.");
 			}
@@ -437,7 +452,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		const to = remote ? named : resolveRecipient(registry, senderId, named);
+		const senderRoot = registry.rootOf(senderId);
+		const to = remote ? named : rootScopedAgentId(resolveRecipient(registry, senderId, named), senderRoot);
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
@@ -445,6 +461,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// no live session yet: hold the message for its run to take on start. An
 		// agent run elsewhere never gets one; its bus receiver takes the message.
 		const recipient = registry.get(to);
+		if (recipient && registry.rootOf(to) !== senderRoot) throw new Error(`Agent "${to}" belongs to a different top-level session.`);
 		const startingJob =
 			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
 				? undefined
@@ -485,8 +502,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
+		const callerRoot = callerRootId(registry, context?.session);
 		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
+			callerRoot,
+			outputId: rootScopedAgentId(pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId, callerRoot),
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
 			dirs: await this.#outputDirs(context),
 			registry,
@@ -571,14 +590,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
-		const { outputId, dirs, registry } = target;
+		const { outputId, dirs, registry, callerRoot } = target;
 		const extraction = target.segments.length > 0;
+		const localRef = registry?.get(outputId);
+		const ref = callerRoot === undefined || registry?.rootOf(outputId) === callerRoot ? localRef : undefined;
 		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
-			const ref = registry?.get(outputId);
+			// Use the caller-scoped ref resolved above.
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
 			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main" });
 			if (!scan) throw new Error("No session - agent outputs unavailable");
@@ -586,7 +607,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const registered =
 				registry
 					?.list()
-					.filter(candidate => candidate.kind !== "advisor")
+					.filter(candidate => candidate.kind !== "advisor" && (callerRoot === undefined || registry.rootOf(candidate.id) === callerRoot))
 					.map(candidate => candidate.id) ?? [];
 			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
 		}
@@ -597,7 +618,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// A run that failed or was cancelled can publish an empty output; a blank
 		// read would pass for success, so show what the agent did instead.
 		if (!extraction && !rawContent.trim()) {
-			const ref = registry?.get(outputId);
+			// Use the caller-scoped ref resolved above.
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
 			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true });
 		}
@@ -661,6 +682,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (absent) notes.push("JSON path not found");
 		}
 
+		if (!extraction) content += formatAgentActivityWatch(ref?.activityWatch);
 		return {
 			url: url.href,
 			content,
@@ -711,7 +733,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			empty: sections.length === 0 && !lastText,
 			main,
 			publishedEmpty,
-		})}\n`;
+		})}\n${formatAgentActivityWatch(ref.activityWatch)}`;
 		return {
 			url: url.href,
 			content,
@@ -738,7 +760,25 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const rootSessionFile = context?.sessionFile
 			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile)
 			: undefined;
-		return artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
+		const dirs = artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
+		// CUELO: a caller with an agent id reads outputs only inside its own root's
+		// artifact tree (nested children included), not other top-level sessions'.
+		// Without a root transcript it still never reads inside another registered
+		// root's tree; dirs no root owns (a file-less session's temp lease) stay.
+		const registry = AgentRegistry.global();
+		const callerRoot = callerRootId(registry, context?.session);
+		if (callerRoot === undefined) return dirs;
+		if (rootSessionFile) {
+			const rootDir = rootSessionFile.slice(0, -6);
+			return dirs.filter(dir => isInArtifactsTree(dir, rootDir));
+		}
+		const foreignRootDirs = registry
+			.list()
+			.filter(ref => ref.kind === "main" && ref.id !== callerRoot)
+			.flatMap(ref => [ref.sessionFile, ref.session?.sessionFile])
+			.filter((file): file is string => typeof file === "string" && file.endsWith(".jsonl"))
+			.map(file => file.slice(0, -".jsonl".length));
+		return dirs.filter(dir => !foreignRootDirs.some(rootDir => isInArtifactsTree(dir, rootDir)));
 	}
 
 	/**

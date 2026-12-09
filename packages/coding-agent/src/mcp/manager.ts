@@ -5,10 +5,11 @@
  * Handles tool loading and lifecycle.
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
-import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, stableStringifyJson, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import type { AgentStorageApi } from "../session/agent-storage";
 import type { AuthStorage } from "../session/auth-storage";
 import {
 	buildServerSpec,
@@ -259,6 +260,22 @@ export interface MCPDiscoverOptions {
 	 * connect's automatic retry included), {@link MCPManager.isStartupMount} names its tools.
 	 */
 	startup?: boolean;
+}
+
+/**
+ * Public metadata of an enabled, allowed MCP server whose connection is
+ * deferred until a per-request selection (`mcp.selection: per-request`).
+ * Carries no headers, env, args, URLs, or credentials.
+ */
+export interface MCPDeferredServer {
+	name: string;
+	/** Config level the server was loaded from. */
+	level: SourceMeta["level"] | "unknown";
+	/** Discovery provider id (native, mcp-json, plugin providers, ...). */
+	provider: string;
+	transport: "stdio" | "http" | "sse";
+	/** Tool names/descriptions from the last successful connect with the same config, if cached. Untrusted server text. */
+	cachedTools: Array<{ name: string; description?: string }>;
 }
 
 /** Handles an MCP `WWW-Authenticate` challenge and returns refreshed config. */
@@ -531,6 +548,11 @@ export class MCPManager implements MCPManagerApi {
 	#browserFilterMutationTail: Promise<void> = Promise.resolve();
 	/** Settles when the latest {@link MCPManager.discoverAndConnect} call does; reconciles wait on it. */
 	#discoveryInFlight: Promise<unknown> = Promise.resolve();
+	/** When set, discovery records allowed configs as deferred instead of connecting them. */
+	#deferConnect = false;
+	#deferredServers = new Map<string, { config: MCPServerConfig; source?: SourceMeta }>();
+	/** Connected by per-request selection; a manual reconnect or disconnect clears it. */
+	#selectionConnected = new Set<string>();
 	/** Monotonic epoch incremented on disconnectAll to invalidate stale reconnections. */
 	#epoch = 0;
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
@@ -906,7 +928,7 @@ export class MCPManager implements MCPManagerApi {
 			throw error;
 		}
 		const { configs, exaApiKeys, sources } = loadedConfigs;
-		const result = await this.connectServers(
+		const result = await this.#connectOrDefer(
 			await this.#withMounts(configs),
 			sources,
 			options?.onStatus,
@@ -915,6 +937,96 @@ export class MCPManager implements MCPManagerApi {
 		);
 		result.exaApiKeys = exaApiKeys;
 		return result;
+	}
+
+	/**
+	 * Opt into per-request selection: discovery and config reconciles record
+	 * allowed servers as deferred candidates instead of connecting them.
+	 * Explicit connects (`connectServers`, `/mcp enable`, `/mcp reconnect`) still connect.
+	 */
+	setDeferConnect(enabled: boolean): void {
+		this.#deferConnect = enabled;
+	}
+
+	async #connectOrDefer(
+		configs: Record<string, MCPServerConfig>,
+		sources: Record<string, SourceMeta>,
+		onStatus?: (event: McpConnectionStatusEvent) => void,
+		startupTimeoutMs?: number,
+		startup?: boolean,
+	): Promise<MCPLoadResult> {
+		if (!this.#deferConnect) return this.connectServers(configs, sources, onStatus, startupTimeoutMs, startup);
+		for (const [name, config] of Object.entries(configs)) {
+			if (this.#connections.has(name) || this.#pendingConnections.has(name)) continue;
+			const source = sources[name];
+			this.#deferredServers.set(name, { config, source });
+			if (source) this.#sources.set(name, source);
+		}
+		return { tools: this.#tools, errors: new Map(), connectedServers: this.getConnectedServers(), exaApiKeys: [] };
+	}
+
+	/** Deferred candidates after the in-flight discovery settles. */
+	async getDeferredServers(): Promise<MCPDeferredServer[]> {
+		await this.#discoveryInFlight;
+		return Array.from(this.#deferredServers, ([name, { config, source }]) => {
+				const cached = this.#selectionCatalog(name, config);
+				return {
+					name,
+					level: source?.level ?? "unknown",
+					provider: source?.provider ?? "unknown",
+					transport: config.type ?? "stdio",
+					cachedTools: cached.map(tool => ({ name: tool.name, description: tool.description })),
+				};
+			});
+	}
+
+	/** Whether per-request selection (not the user) connected this server. */
+	isSelectionConnected(name: string): boolean {
+		return this.#selectionConnected.has(name);
+	}
+
+	/**
+	 * Connect only the named deferred servers and wait until their handshakes settle. Unknown names
+	 * are ignored. An already-aborted signal starts nothing; an abort mid-handshake drops the servers
+	 * not yet connected and restores them as deferred candidates, so no late connection survives.
+	 */
+	async connectDeferred(names: readonly string[], signal?: AbortSignal): Promise<MCPLoadResult> {
+		const snapshot = (): MCPLoadResult => ({
+			tools: this.#tools,
+			errors: new Map(),
+			connectedServers: this.getConnectedServers(),
+			exaApiKeys: [],
+		});
+		if (signal?.aborted) return snapshot();
+		const entries = new Map<string, { config: MCPServerConfig; source?: SourceMeta }>();
+		const configs: Record<string, MCPServerConfig> = {};
+		const sources: Record<string, SourceMeta> = {};
+		for (const name of names) {
+			const entry = this.#deferredServers.get(name);
+			if (!entry || this.getConnectionStatus(name) !== "disconnected") continue;
+			entries.set(name, entry);
+			configs[name] = entry.config;
+			if (entry.source) sources[name] = entry.source;
+			this.#selectionConnected.add(name);
+		}
+		const connect = this.connectServers(configs, sources, this.#discoverOptions?.onStatus, 0);
+		if (!signal) return connect;
+		const { promise: aborted, resolve } = Promise.withResolvers<"aborted">();
+		const onAbort = () => resolve("aborted");
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const outcome = await Promise.race([connect, aborted]);
+			if (outcome !== "aborted") return outcome;
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
+		for (const [name, entry] of entries) {
+			if (this.getConnectionStatus(name) === "connected") continue;
+			await this.disconnectServer(name);
+			this.#deferredServers.set(name, entry);
+			if (entry.source) this.#sources.set(name, entry.source);
+		}
+		return snapshot();
 	}
 
 	/**
@@ -1009,7 +1121,7 @@ export class MCPManager implements MCPManagerApi {
 			if (source) sources[name] = source;
 		}
 		if (!reconnect) return;
-		await this.connectServers(configs, sources, options.onStatus, options.startupTimeoutMs);
+		await this.#connectOrDefer(configs, sources, options.onStatus, options.startupTimeoutMs);
 	}
 
 	async #applyBrowserFilter(enabled: boolean): Promise<void> {
@@ -1033,7 +1145,7 @@ export class MCPManager implements MCPManagerApi {
 		}
 
 		if (!enabled) {
-			await this.connectServers(browserConfigs, browserSources, options?.onStatus, options?.startupTimeoutMs);
+			await this.#connectOrDefer(browserConfigs, browserSources, options?.onStatus, options?.startupTimeoutMs);
 			this.#discoverOptions = { ...options, filterBrowser: false };
 			return;
 		}
@@ -1087,6 +1199,7 @@ export class MCPManager implements MCPManagerApi {
 		const connectionTasks: ConnectionTask[] = [];
 
 		for (const [name, config] of Object.entries(configs)) {
+			this.#deferredServers.delete(name);
 			this.#startupServers.add(name);
 			// Connecting a server by name (`/mcp enable`) ends its built-in drop.
 			this.#builtinDrops.delete(name);
@@ -1972,6 +2085,8 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingToolLoads.delete(name);
 		this.#pendingReconnections.delete(name);
 		this.#sources.delete(name);
+		this.#deferredServers.delete(name);
+		this.#selectionConnected.delete(name);
 		this.#serverConfigs.delete(name);
 		this.#pendingResourceRefresh.delete(name);
 		this.#pendingReloads.delete(name);
@@ -2032,6 +2147,8 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingResourceRefresh.clear();
 		this.#sources.clear();
 		this.#builtinDrops.clear();
+		this.#deferredServers.clear();
+		this.#selectionConnected.clear();
 		// The next connect (`/mcp reload` rediscovery) runs every `!command` again.
 		for (const config of this.#serverConfigs.values()) invalidateCommandValues(config);
 		this.#serverConfigs.clear();
@@ -2071,6 +2188,13 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		options?: MCPReconnectOptions & { manual?: boolean },
 	): Promise<MCPServerConnection | null> {
+		if (options?.manual) this.#selectionConnected.delete(name);
+		const deferred = this.#deferredServers.get(name);
+		if (options?.manual && deferred) {
+			// A manual reconnect of a never-connected deferred candidate is an explicit user connect.
+			await this.connectServers({ [name]: deferred.config }, deferred.source ? { [name]: deferred.source } : {}, undefined, 0);
+			return this.#connections.get(name) ?? null;
+		}
 		const pending = this.#pendingReconnections.get(name);
 		if (pending) return pending;
 		const attempt = this.#doReconnect(name, options ?? {});
@@ -2196,7 +2320,40 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/** Register `serverTools` as what `name` offers on its current attachment; the server is ready from here. */
+	#selectionStorage: Pick<AgentStorageApi, "getCache" | "setCache"> | null = null;
+
+	setSelectionStorage(storage: Pick<AgentStorageApi, "getCache" | "setCache"> | null): void {
+		this.#selectionStorage = storage;
+	}
+
+	#selectionCatalog(name: string, config: MCPServerConfig): MCPDeferredServer["cachedTools"] {
+		try {
+			const raw = this.#selectionStorage?.getCache("mcp_tools:" + name);
+			if (!raw) return [];
+			const cached: unknown = JSON.parse(raw);
+			if (!isRecord(cached) || cached.version !== 1 || !Array.isArray(cached.tools) ||
+				cached.configHash !== Bun.SHA256.hash(stableStringifyJson(config), "hex")) return [];
+			return cached.tools.flatMap(tool => isRecord(tool) && typeof tool.name === "string"
+				? [{ name: tool.name, description: typeof tool.description === "string" ? tool.description : undefined }]
+				: []);
+		} catch (error) {
+			logger.debug("MCP selection catalog could not be read", { path: "mcp:" + name, error: String(error) });
+			return [];
+		}
+	}
+
 	#publishServerTools(name: string, connection: MCPServerConnection, serverTools: MCPToolDefinition[]): void {
+		if (this.#selectionStorage) {
+			const config = this.#serverConfigs.get(name) ?? connection.config;
+			try {
+				const configHash = Bun.SHA256.hash(stableStringifyJson(config), "hex");
+				// Keep the existing on-disk format so 19.0.1 rollback can still read it.
+				const expires = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
+				this.#selectionStorage.setCache("mcp_tools:" + name, JSON.stringify({ version: 1, configHash, tools: serverTools }), expires);
+			} catch (error) {
+				logger.debug("MCP selection catalog could not be saved", { path: "mcp:" + name, error: String(error) });
+			}
+		}
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		this.#replaceServerTools(
 			name,
