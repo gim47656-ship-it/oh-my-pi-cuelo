@@ -614,7 +614,10 @@ async function acquireSession(
 	const startup = (async (): Promise<JsSession> => {
 		// Attach the message listener before sending init. Both Bun Worker messages
 		// and subprocess IPC can arrive immediately after the evaluator loads.
-		const worker = spawnJsWorker(toolSession.getSessionId?.() ?? undefined);
+		const scope = await scopeFor(toolSession);
+		const cmd = scope && resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild:true });
+		const worker = scope ? spawnJsProcess(toolSession.getSessionId?.() ?? undefined,
+			await (await scope.get()).launch(cmd!.cmd,cmd!.cwd ?? snapshot.cwd,workerEnvFromParent())) : spawnJsWorker(toolSession.getSessionId?.() ?? undefined);
 		const session: JsSession = {
 			sessionKey,
 			sessionId: snapshot.sessionId,
@@ -644,7 +647,7 @@ async function acquireSession(
 				// would make synchronous user code impossible to cancel.
 				const failed = session.worker;
 				await failed.terminate().catch(() => undefined);
-				if (failed.mode === "worker") {
+				if (scope || failed.mode === "worker") {
 					throw new Error(
 						`Failed to initialize isolated JS eval worker: ${error instanceof Error ? error.message : String(error)}`,
 						{ cause: error },
@@ -818,7 +821,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		});
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
-		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
+		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: { ...evalErrorPayload(error), isToolError: true } } });
 	} finally {
 		pending.toolCalls.delete(msg.id);
 		// Last call of a run whose worker result was withheld: settle it now.
@@ -837,7 +840,9 @@ function finishPending(pending: PendingRun, msg: Extract<WorkerOutbound, { type:
 		pending.resolve({ value: msg.value });
 		return;
 	}
-	pending.reject(errorFromPayload(msg.error));
+	const error = errorFromPayload(msg.error);
+	if (msg.error.scriptError) jsScriptErrors.add(error);
+	pending.reject(error);
 }
 
 function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: "result" }>): void {
@@ -966,6 +971,12 @@ function safeSend(session: JsSession, msg: WorkerInbound): void {
 	}
 }
 
+const jsScriptErrors = new WeakSet<Error>();
+
+export function isJsScriptError(error: unknown): boolean {
+	return error instanceof Error && jsScriptErrors.has(error);
+}
+
 function errorFromPayload(payload: RunErrorPayload): Error {
 	if (payload.isAbort) {
 		const err = new ToolAbortError(payload.message || "Execution aborted");
@@ -1032,10 +1043,11 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 	}
 }
 
-function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
+import { scopeFor } from "../../exec/settings";
+function spawnJsProcess(sessionId?: string, scoped?: {cmd: string[]; cwd: string; env: Record<string,string>}): JsEvalWorkerHandle {
 	const spawned = createWorkerSubprocess<WorkerOutbound>({
-		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true }),
-		env: jsKernelEnv(workerEnvFromParent()),
+		spawnCommand: scoped ?? resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true }),
+		env: scoped?.env ?? jsKernelEnv(workerEnvFromParent()),
 		exitLabel: "JS eval worker",
 		detached: shouldDetachKernel(process.platform),
 		reportCleanExit: true,

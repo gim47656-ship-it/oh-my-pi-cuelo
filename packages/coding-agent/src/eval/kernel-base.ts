@@ -25,7 +25,7 @@ export interface KernelExecuteOptions {
 export interface KernelExecuteResult {
 	status: "ok" | "error";
 	executionCount?: number;
-	error?: { name: string; value: string; traceback: string[] };
+	error?: { name: string; value: string; traceback: string[]; scriptError?: true };
 	cancelled: boolean;
 	timedOut: boolean;
 	stdinRequested: boolean;
@@ -90,6 +90,7 @@ export interface Frame {
 	ename?: string;
 	evalue?: string;
 	traceback?: string[];
+	scriptError?: boolean;
 	status?: "ok" | "error";
 	executionCount?: number;
 	cancelled?: boolean;
@@ -645,6 +646,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 					name: String(frame.ename ?? "Error"),
 					value: String(frame.evalue ?? ""),
 					traceback,
+					scriptError: frame.scriptError === true ? true : undefined,
 				};
 				const message =
 					traceback.length > 0 ? `${traceback.join("\n")}\n` : `${pending.error.name}: ${pending.error.value}\n`;

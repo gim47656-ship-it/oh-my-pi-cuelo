@@ -168,5 +168,15 @@ export function buildNonInteractiveEnv(
 	) {
 		Object.assign(env, WINDOWS_PYTHON_UTF8_ENV);
 	}
+	// CUELO: on WSL, wsl.exe writes its own messages as UTF-16LE, which the bash tool shows as NUL/U+FFFD
+	// mojibake, unless WSL_UTF8=1 reaches it. Windows processes see only the Linux variables WSLENV names, so
+	// WSL_UTF8 is listed there; a value the server env or the caller already set is forwarded as is.
+	// A caller WSLENV still wins.
+	if (platform === "linux" && baseEnv.WSL_DISTRO_NAME) {
+		const shared = (baseEnv.WSLENV ?? "").split(":").filter(name => name.length > 0);
+		if (!shared.some(name => name.split("/")[0] === "WSL_UTF8")) shared.push("WSL_UTF8");
+		const utf8 = hasEnvValue(baseEnv, "WSL_UTF8", platform) ? {} : { WSL_UTF8: "1" };
+		return { ...env, ...utf8, WSLENV: shared.join(":"), ...overrides };
+	}
 	return overrides ? { ...env, ...overrides } : env;
 }

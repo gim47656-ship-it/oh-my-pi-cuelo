@@ -1808,6 +1808,29 @@ def _register_sync_helpers(*helpers: Callable[..., Any]) -> None:
         _SYNC_HELPERS[helper.__name__] = helper
 
 
+def _bridge_failure_tracking():
+    # Context is carried into asyncio.to_thread. Keep the original object alive
+    # until cell completion so Python cannot reuse its id for a script exception.
+    failures = contextvars.ContextVar("omp_bridge_failures", default=None)
+
+    def remember(exc: BaseException) -> BaseException:
+        active = failures.get()
+        if active is not None:
+            active[id(exc)] = exc
+        return exc
+
+    def is_bridge_failure(exc: BaseException) -> bool:
+        active = failures.get()
+        return active is not None and active.get(id(exc)) is exc
+
+    def bind_bridge(bridge):
+        def call(name, args):
+            return bridge(name, args, remember)
+        return call
+
+    return bind_bridge, is_bridge_failure, failures.set, failures.reset
+
+
 def _install_builtins(ns: dict) -> None:
     ns["__omp_emit_status"] = _emit_status
     ns["__omp_register_sync_helpers"] = _register_sync_helpers
@@ -1821,6 +1844,9 @@ def _install_builtins(ns: dict) -> None:
     ns["__omp_current_run_id__"] = lambda: _CURRENT_RID.get() or _STATE.capture_rid
 
 
+# The prelude binds the bridge once; the binder does not remain in the cell namespace.
+(_STATE.user_ns["__omp_bind_bridge__"], _is_bridge_failure,
+ _begin_bridge_failure_tracking, _end_bridge_failure_tracking) = _bridge_failure_tracking()
 _install_builtins(_STATE.user_ns)
 
 
@@ -2806,6 +2832,8 @@ async def _handle_request_async(req: dict) -> None:
 
     status: str = "ok"
     cancelled = False
+    bridge_failures = {}
+    bridge_failures_token = _begin_bridge_failure_tracking(bridge_failures)
 
     try:
         try:
@@ -2819,7 +2847,7 @@ async def _handle_request_async(req: dict) -> None:
             )
             transformed = transform_cell(source)
         except SyntaxError as exc:
-            _emit_error(rid, exc, source_filename=filename)
+            _emit_error(rid, exc, source_filename=filename, script_error=True)
             _emit(
                 {
                     "type": "done",
@@ -2866,10 +2894,10 @@ async def _handle_request_async(req: dict) -> None:
             _emit_error(rid, KeyboardInterrupt("Execution interrupted") if cancelled else exc)
         except SystemExit as exc:
             status = "error"
-            _emit_error(rid, exc)
+            _emit_error(rid, exc, source_filename=filename, script_error=True)
         except BaseException as exc:  # noqa: BLE001 - we want to surface every user error
             status = "error"
-            _emit_error(rid, exc, source_filename=filename)
+            _emit_error(rid, exc, source_filename=filename, script_error=True)
         finally:
             _STATE.executing_tasks.pop(rid, None)
             _STATE.interrupt_ids.discard(rid)
@@ -2903,11 +2931,13 @@ async def _handle_request_async(req: dict) -> None:
         if _STATE.capture_rid == rid:
             _STATE.capture_rid = None
         _flush_stream_proxies(rid)
+        bridge_failures.clear()
+        _end_bridge_failure_tracking(bridge_failures_token)
         _CURRENT_RID.reset(token)
         _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.reset(displayed_matplotlib_token)
 
 
-def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:
+def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None, *, script_error: bool = False) -> None:
     if isinstance(exc, SyntaxError) and source_filename is not None and exc.filename == source_filename:
         # Syntax error in the executed source itself: every stack frame is
         # runner machinery, so emit only the caret display, like a REPL.
@@ -2933,6 +2963,7 @@ def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None
             "id": rid,
             "ename": type(exc).__name__,
             "evalue": str(exc),
+            "scriptError": script_error and not _is_bridge_failure(exc),
             "traceback": [line.rstrip("\n") for line in tb_lines],
         }
     )

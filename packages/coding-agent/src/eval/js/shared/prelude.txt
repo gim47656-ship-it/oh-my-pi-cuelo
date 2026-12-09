@@ -94,7 +94,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		if (Array.isArray(command) && Array.isArray(command.raw)) {
 			args = { command: templateCommand(command, rest) };
 		} else if (typeof command === "string") {
-			args = { ...optionsArg("sh", rest[0], rest.slice(1), ["timeout"], "{ timeout }"), command };
+			/* CUELO explicit sh cwd */ args = { ...optionsArg("sh", rest[0], rest.slice(1), ["cwd", "timeout"], "{ cwd, timeout }"), command };
 		} else {
 			throw new TypeError('sh() expects a command string or a template literal: sh("ls -la") or sh`ls ${dir}`');
 		}
@@ -456,7 +456,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 
 	const completion = (prompt, opts, ...rest) => {
 		const promise = (async () => {
-			const options = optionsArg("completion", opts, rest, ["model", "system", "schema"], "{ model, system, schema }");
+			const options = optionsArg("completion", opts, rest, ["model", "system", "schema", "effort"], "{ model, system, schema, effort }");
 			const result = await globalThis.__omp_call_tool__("__completion__", { prompt, ...options });
 			if (!result || typeof result.id !== "string") throw new Error("completion() did not return a handle");
 			return new CompletionHandle(result.id, options.schema);

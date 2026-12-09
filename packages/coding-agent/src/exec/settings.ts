@@ -25,6 +25,40 @@ export interface BashApprovalPatternRule {
 
 const EMPTY_BASH_PATTERNS: BashApprovalPatternRule[] = [];
 
+export const cfgScopeWorkerEnabled = register({ id: "scopeWorker.enabled", type: "boolean", default: false });
+export async function scopeFor(session: import("../tools").ToolSession) {
+	if (process.platform !== "linux" || !session.scopeMaker || !cfgScopeWorkerEnabled.get(session.settings.grantAuthority())) return;
+	const runtime = await import(session.settings.getAgentDir() + "/sandbox/scope-runtime.mjs");
+	const scope = await runtime.resumeScope(session.getSessionId?.());
+	if (!scope) throw new Error("Scope worker: no trusted grant for this subagent session");
+	return scope;
+}
+export interface ScopeGrant {
+	owned: string[];
+	parent: { address: string; key: string };
+	extensionProfile: string;
+	persist?: boolean;
+}
+export async function sealScopeGrant(parent: ScopeGrant["parent"], sessionId: string, file: string) {
+	const { BroadcastChannel } = await import("node:worker_threads");
+	const channel = new BroadcastChannel(parent.address);
+	const request = crypto.randomUUID();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			timer = setTimeout(() => reject(new Error("Scope worker: grant binding timed out")), 5000);
+			channel.onmessage = ({ data }) => {
+				if (data?.reply !== request) return;
+				if (data.error) reject(new Error(data.error));
+				else resolve();
+			};
+			channel.postMessage({ op: "seal", key: parent.key, request, binding: { sessionId, file } });
+		});
+	} finally {
+		clearTimeout(timer);
+		channel.close();
+	}
+}
 const EMPTY_STRING_ARRAY: string[] = [];
 
 // Perl keeps reading switches after consuming an argument to -e/-E, -I, or -m/-M.
@@ -117,6 +151,7 @@ export const DEFAULT_BASH_INTERCEPTOR_RULES: BashInterceptorRule[] = [
 	},
 ];
 
+export const cfgSandboxEnabled = register({ id: "sandbox.enabled", type: "boolean", default: false });
 export const cfgShellPath = register({ id: "shellPath", type: "string", default: undefined });
 
 /** Pi shell command prefix forwarded to legacy extensions; OMP's native shell does not apply it. */
