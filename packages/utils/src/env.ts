@@ -8,6 +8,147 @@ import { isBunTestRuntime } from "./test-runtime";
 export * from "./test-runtime";
 export * from "./worker-host";
 
+// CUELO: sandbox bootstrap and pinned git routing
+interface CueloSandboxGitState { dir: string; common: string; top: string; workspace: string; roots: Set<string>; topology: Set<string>; pointers: Set<string>; routing: Set<string>; links: Map<string, string>; modes: Map<string, { mode: number; dev: number; ino: number }> }
+const cueloSandboxGlobal = globalThis as typeof globalThis & { [key: symbol]: Map<string, CueloSandboxGitState> | undefined };
+const cueloSandboxGit = cueloSandboxGlobal[Symbol.for("cuelo.sandbox.git")] ??= new Map<string, CueloSandboxGitState>();
+function cueloInside(file: string, root: string): boolean {
+	const rel = path.relative(root, file);
+	return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+function cueloGitlinks(top: string, dir: string, common: string): Set<string> {
+	const pointers = new Set([path.join(top, ".git")]);
+	if (!dir || !common) return pointers;
+	const index = Bun.spawnSync(["/usr/bin/git", "--git-dir=" + dir, "--work-tree=" + top, "-c", "core.fsmonitor=false", "ls-files", "--stage", "-z"], { env: { PATH: "/usr/bin:/bin", GIT_COMMON_DIR: common, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+	if (index.exitCode !== 0) throw new Error("CUELO sandbox: cannot enumerate gitlinks safely");
+	for (const row of index.stdout.toString().split("\0")) if (row.startsWith("160000 ")) pointers.add(path.join(top, row.slice(row.indexOf("\t") + 1), ".git"));
+	return pointers;
+}
+function cueloRoutingFiles(roots: ReadonlySet<string>): string[] {
+	return [...roots].flatMap(root => ["config", "hooks", "commondir", "gitdir", "config.worktree", "objects/info/alternates"].map(name => path.join(root, name)));
+}
+export function prepareCueloSandboxEnv<T extends Record<string, string | undefined>>(env: T, cwd: string, agentDir: string, home: string, force = false): T {
+	for (const name of Object.keys(env)) if (/^(?:LD_|DYLD_|BASH_FUNC_|BUN_|GIT_CONFIG_|GIT_TRACE)|^(?:BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|NODE_OPTIONS|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CONFIG|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE)$/.test(name)) delete env[name];
+	let metadata = cueloSandboxGit.get(cwd);
+	if (!metadata) {
+		const workspace = fs.realpathSync(cwd);
+		const gitEnv = { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0" };
+		const git = Bun.spawnSync(["/usr/bin/git", "-C", workspace, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir"], { env: gitEnv });
+		const paths = git.exitCode === 0 ? git.stdout.toString().trim().split(/\r?\n/) : [];
+		const dir = paths[0] ? fs.realpathSync(paths[0]) : "", common = paths[1] ? fs.realpathSync(paths[1]) : "";
+		const topResult = dir ? Bun.spawnSync(["/usr/bin/git", "-C", workspace, "rev-parse", "--show-toplevel"], { env: gitEnv }) : undefined;
+		const top = topResult?.exitCode === 0 ? fs.realpathSync(topResult.stdout.toString().trim()) : workspace;
+		const pointers = cueloGitlinks(top, dir, common);
+		pointers.add(path.join(workspace, ".git"));
+		const roots = new Set([dir, common].filter(Boolean)), commons = new Set(common ? [common] : []);
+		for (const pointer of pointers) if (fs.existsSync(pointer)) {
+			if (fs.realpathSync(path.dirname(pointer)) !== path.dirname(pointer)) throw new Error("CUELO sandbox: symlink Git worktree paths require Main's approved escape");
+			const gitDir = fs.statSync(pointer).isDirectory() ? pointer : path.resolve(path.dirname(pointer), fs.readFileSync(pointer, "utf8").replace(/^gitdir:\s*/, "").trim());
+			if (!fs.existsSync(gitDir)) continue;
+			const canonical = fs.realpathSync(gitDir); roots.add(canonical);
+			const commonFile = path.join(canonical, "commondir");
+			commons.add(fs.existsSync(commonFile) ? fs.realpathSync(path.resolve(canonical, fs.readFileSync(commonFile, "utf8").trim())) : canonical);
+		}
+		for (const value of commons) roots.add(value);
+		const topology = new Set<string>();
+		for (const root of commons) if (cueloInside(root, workspace) || (common && cueloInside(root, common))) {
+			for (const name of ["modules", "worktrees", "objects/info"]) {
+				let cursor = root;
+				for (const part of name.split("/")) {
+					cursor = path.join(cursor, part);
+					const stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+					if (stat && !stat.isDirectory()) throw new Error("CUELO sandbox: symlink/non-directory Git topology needs Main's approved escape: " + cursor);
+					if (!stat) fs.mkdirSync(cursor);
+				}
+				topology.add(cursor);
+			}
+		}
+		const routing = new Set([...cueloRoutingFiles(roots), ...pointers].filter(file => fs.lstatSync(file, { throwIfNoEntry: false })));
+		const links = new Map<string, string>();
+		for (const file of routing) if (fs.lstatSync(file).isSymbolicLink() && (cueloInside(file, workspace) || (common && cueloInside(file, common))) && fs.realpathSync(path.dirname(file)) === path.dirname(file)) links.set(file, fs.readlinkSync(file));
+		const modes = new Map<string, { mode: number; dev: number; ino: number }>();
+		const directories = new Set([workspace, ...roots]);
+		for (const leaf of [...pointers, ...topology, ...routing].map(file => path.dirname(file))) {
+			for (let cursor = leaf; cueloInside(cursor, workspace) || (common && cueloInside(cursor, common)); cursor = path.dirname(cursor)) {
+				const stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+				if (stat && !stat.isDirectory()) throw new Error("CUELO sandbox: Git metadata ancestors must be real directories");
+				if (stat) directories.add(cursor);
+				if (cursor === workspace || cursor === common) break;
+			}
+		}
+		for (const root of [...directories].sort((a, b) => a.length - b.length)) if (cueloInside(root, workspace) || (common && cueloInside(root, common))) {
+			const stat = fs.lstatSync(root);
+			if (!stat.isDirectory()) throw new Error("CUELO sandbox: Git root must be a real directory");
+			modes.set(root, { mode: stat.mode & 0o777, dev: stat.dev, ino: stat.ino });
+		}
+		metadata = { dir, common, top, workspace, roots, topology, pointers, routing, links, modes };
+		cueloSandboxGit.set(cwd, metadata); cueloSandboxGit.set(workspace, metadata);
+	}
+	Object.assign(env, { CUELO_SANDBOX_WORKSPACE: metadata.workspace, CUELO_SANDBOX_HOME: home, CUELO_SANDBOX_PROFILE: agentDir, CUELO_SANDBOX_FORCE: force ? "1" : "0", CUELO_SANDBOX_GIT_DIR: metadata.dir, CUELO_SANDBOX_GIT_COMMON: metadata.common, CUELO_SANDBOX_GIT_ROOTS: JSON.stringify([...metadata.roots]), CUELO_SANDBOX_GIT_TOPOLOGY: JSON.stringify([...metadata.topology]), CUELO_SANDBOX_GIT_POINTERS: JSON.stringify([...metadata.pointers]) });
+	return env;
+}
+export function checkCueloSandboxGit(cwd: string): string {
+	const metadata = cueloSandboxGit.get(cwd);
+	if (!metadata) return "";
+	const notices: string[] = [];
+	const errors: string[] = [];
+	const attempt = (run: () => void) => { try { run(); } catch (error) { errors.push(String(error)); } };
+	// Linux O_PATH handles anchor mutations without following attacker-controlled ancestors.
+	const directoryFlags = 0x200000 | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+	for (const [directory, pinned] of metadata.modes) attempt(() => {
+		const fd = fs.openSync(directory, directoryFlags);
+		try {
+			const stat = fs.fstatSync(fd);
+			if (stat.dev !== pinned.dev || stat.ino !== pinned.ino) throw new Error("Git root identity changed; refusing host mutation: " + directory);
+			if ((stat.mode & 0o777) !== pinned.mode) { fs.chmodSync("/proc/self/fd/" + fd, pinned.mode); notices.push("restored metadata directory permissions: " + directory); }
+		} finally { fs.closeSync(fd); }
+	});
+	const quarantine = (file: string, force = false): boolean => {
+		if (!force && metadata.routing.has(file)) return false;
+		const base = metadata.common && cueloInside(file, metadata.common) ? metadata.common : metadata.workspace;
+		if (!cueloInside(file, base)) return false;
+		let fd = fs.openSync(base, directoryFlags);
+		let originalMode: number | undefined;
+		const expose = () => { const mode = fs.fstatSync(fd).mode & 0o777; if ((mode & 0o700) !== 0o700) { fs.chmodSync("/proc/self/fd/" + fd, mode | 0o700); originalMode = mode; } };
+		const close = () => { try { if (originalMode !== undefined) fs.chmodSync("/proc/self/fd/" + fd, originalMode); } finally { fs.closeSync(fd); } };
+		try {
+			const pinned = metadata.modes.get(base), root = fs.fstatSync(fd);
+			if (!pinned || root.dev !== pinned.dev || root.ino !== pinned.ino) throw new Error("Git quarantine root identity changed");
+			expose();
+			const rename = (name: string, destination: string) => {
+				const prefix = "/proc/self/fd/" + fd + "/";
+				fs.renameSync(prefix + name, prefix + destination);
+			};
+			let parent = base;
+			for (const part of path.relative(base, path.dirname(file)).split(path.sep).filter(Boolean)) {
+				const entry = "/proc/self/fd/" + fd + "/" + part, stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+				if (!stat) return false;
+				if (stat.isSymbolicLink()) { const name = part + ".cuelo-quarantine-" + crypto.randomUUID(); rename(part, name); notices.push("quarantined Git metadata alias: " + path.join(parent, name)); return false; }
+				if (!stat.isDirectory()) return false;
+				const next = fs.openSync(entry, directoryFlags); close(); fd = next; originalMode = undefined; expose(); parent = path.join(parent, part);
+			}
+			const name = path.basename(file);
+			if (!fs.lstatSync("/proc/self/fd/" + fd + "/" + name, { throwIfNoEntry: false })) return false;
+			const destination = name + ".cuelo-quarantine-" + crypto.randomUUID();
+			rename(name, destination); notices.push("quarantined newly created Git metadata: " + path.join(parent, destination));
+			return true;
+		} finally { close(); }
+	};
+	for (const [file, target] of metadata.links) attempt(() => {
+		const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+		if (!stat?.isSymbolicLink() || fs.readlinkSync(file) !== target) {
+			if (fs.realpathSync(path.dirname(file)) !== path.dirname(file)) throw new Error("CUELO sandbox: refusing to restore a routing link through a changed parent alias");
+			if (stat) quarantine(file, true);
+			fs.symlinkSync(target, file);
+			notices.push("restored pinned Git routing link: " + file);
+		}
+	});
+	for (const file of cueloRoutingFiles(metadata.roots)) attempt(() => { quarantine(file); });
+	for (const pointer of metadata.pointers) attempt(() => { quarantine(pointer); });
+	if (!errors.length) attempt(() => { for (const pointer of cueloGitlinks(metadata.top, metadata.dir, metadata.common)) quarantine(pointer); });
+	if (errors.length) throw new Error("CUELO sandbox: independent Git cleanup completed where safe, but Main's approved escape is required for: " + errors.join("; "));
+	return notices.length ? "\nCUELO sandbox: " + notices.join("; ") + ". Intentional git init or new submodule metadata requires Main's approved escape.\n" : "";
+}
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
@@ -238,7 +379,56 @@ function filterChildShellEnvInternal(
 	// Last, after dotenv merging: no source (inherited, launcher, or dotenv) may
 	// pin the child shell to the agent's own repository.
 	stripGitRepoLocationEnv(result);
+	stripHostNextServerEnv(result); // HANSE: CUELO next server env
 	return result;
+}
+
+/** HANSE: `next start`가 CUELO 서버 프로세스에 넣은 이름과, 런처가 넘긴 기준값 운반 변수. */
+function isHostNextServerEnvName(key: string): boolean {
+	return (
+		key === "NEXT_RUNTIME" ||
+		key === "NEXT_DEPLOYMENT_ID" ||
+		key.startsWith("NEXT_PRIVATE_") ||
+		key.startsWith("__NEXT_PRIVATE_") ||
+		key === "NODE_ENV" ||
+		key === "PORT" ||
+		key === "CUELO_SHELL_ENV_BASELINE"
+	);
+}
+
+/**
+ * HANSE: CUELO는 Next 서버 안에서 에이전트를 돌린다. `next start`가 그 프로세스에 넣은 값은 서버
+ * 자신의 것이지 사용자 셸의 것이 아니므로 자식 셸에 넘기지 않는다. NODE_ENV·PORT는 런처가
+ * `CUELO_SHELL_ENV_BASELINE`(JSON)으로 넘긴 시작 전 값으로 되돌리고, 그 값이 없으면 지운다.
+ * Next 서버 밖(NEXT_RUNTIME 없음)에서는 아무것도 바꾸지 않는다.
+ */
+function stripHostNextServerEnv(env: Record<string, string>): void {
+	if (env.NEXT_RUNTIME === undefined) return;
+	let baseline: Record<string, unknown> = {};
+	try {
+		const parsed: unknown = JSON.parse(env.CUELO_SHELL_ENV_BASELINE ?? "{}");
+		if (parsed !== null && typeof parsed === "object") baseline = parsed as Record<string, unknown>;
+	} catch {}
+	for (const key of Object.keys(env)) {
+		if (isHostNextServerEnvName(key)) delete env[key];
+	}
+	for (const key of ["NODE_ENV", "PORT"]) {
+		const value = baseline[key];
+		if (typeof value === "string") env[key] = value;
+	}
+}
+
+/**
+ * HANSE: native 셸은 sessionEnv 를 부모 프로세스 env 위에 덧씌우기만 하므로, 걸러 낸 env 에서 빠진
+ * 서버 변수가 부모에게서 그대로 새어 든다. 부모에는 있고 자식 env 에는 없는 서버 변수 이름을
+ * 돌려준다 — 실행기가 `unset -v` 로 뺄 대상이다.
+ */
+export function hostNextServerEnvUnsets(
+	parent: Record<string, string | undefined>,
+	child: Record<string, string>,
+): string[] {
+	if (parent.NEXT_RUNTIME === undefined) return [];
+	return Object.keys(parent).filter(key => isHostNextServerEnvName(key) && !(key in child));
 }
 
 /** Filters process env for child shells without launch-cwd dotenv values. */
