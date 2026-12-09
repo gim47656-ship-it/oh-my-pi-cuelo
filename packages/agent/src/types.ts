@@ -410,6 +410,10 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * messages are still delivered at the next injection boundary.
 	 */
 	hasSteeringMessages?: () => boolean | SteeringQueueState | Promise<boolean | SteeringQueueState>;
+	/** Non-consuming full queue snapshot for generation-time user steering. */
+	peekSteeringMessages?: () => readonly AgentMessage[];
+	/** Notify an active response before newly queued user steering can race speculative admission. */
+	onUserSteeringQueued?: (listener: () => void) => () => void;
 
 	/**
 	 * Wakes the in-flight tool interrupt watcher when a steering message is queued.
@@ -608,7 +612,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * at run-loop start. Use this so mid-run thinking-level changes apply on
 	 * the next model call instead of waiting for the next prompt.
 	 */
-	getReasoning?: () => Effort | undefined;
+	/** A deferred effort reader commits synchronously at provider dispatch. */
+	getReasoning?: (messages: readonly AgentMessage[], model: Model, signal?: AbortSignal) =>
+		Effort | undefined | (() => Effort | undefined) | Promise<() => Effort | undefined>;
 	/**
 	 * Dynamic model override, resolved once per LLM call. When set, each
 	 * provider call re-reads the model (like {@link getReasoning}) so mid-run
@@ -901,6 +907,7 @@ export interface SpeculativeToolExecutionConfig {
  */
 export interface BeforeToolCallResult {
 	block?: boolean;
+	refusedBy?: string;
 	reason?: string;
 	args?: Record<string, unknown>;
 	additionalContext?: string;
@@ -1197,6 +1204,12 @@ export interface AgentTool<
 	 * still prevents execution. Omitted tools keep the usual pre-start skip.
 	 */
 	handlesToolInterrupt?: boolean;
+	/**
+	 * CUELO: side-effect-free bookkeeping (e.g. the goal lane) that still runs
+	 * when user steering arrived while its response was generated. Every other
+	 * unstarted call of that response is skipped.
+	 */
+	steeringSafe?: boolean;
 	/**
 	 * Controls how the INTENT_FIELD (`i`) is handled for this tool.
 	 * - `"require"` (default): `i` is injected and required in the parameter schema.
