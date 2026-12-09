@@ -82,14 +82,28 @@ function latchOwnershipValid(registry: AgentRegistryApi, owned: Map<string, stri
 	return true;
 }
 
-async function resolveRootSessionFile(registry: AgentRegistryApi, hint?: string | null): Promise<string | undefined> {
-	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
-	const candidate =
-		typeof hint === "string" && hint.endsWith(".jsonl")
-			? hint
-			: typeof mainFile === "string" && mainFile.endsWith(".jsonl")
-				? mainFile
-				: undefined;
+/**
+ * CUELO: the registered top-level ref that owns `rootSessionFile` (its live
+ * session's current file first: an in-session switch does not refresh the ref).
+ * With no owner registered, `Main` only while no session holds that id;
+ * otherwise undefined, so restored refs stay unlinked and messages to and from
+ * them fail closed instead of joining another top-level session's tree.
+ */
+export function registeredRootOwnerId(registry: AgentRegistryApi, rootSessionFile: string): string | undefined {
+	const root = path.resolve(rootSessionFile);
+	const owner = registry.list().find(ref => {
+		const file = ref.session?.sessionFile ?? ref.sessionFile;
+		return ref.kind === "main" && typeof file === "string" && path.resolve(file) === root;
+	});
+	if (owner) return owner.id;
+	return registry.get(MAIN_AGENT_ID) === undefined ? MAIN_AGENT_ID : undefined;
+}
+
+async function resolveRootSessionFile(_registry: AgentRegistryApi, hint?: string | null): Promise<string | undefined> {
+	// CUELO: no hint, no root. The registry's `Main` can be another top-level
+	// session in a multi-session host; refreshing its roster for this caller would
+	// restore that other tree. Every caller that has a transcript passes it.
+	const candidate = typeof hint === "string" && hint.endsWith(".jsonl") ? hint : undefined;
 	if (candidate === undefined) return undefined;
 	let current: string = path.resolve(candidate);
 	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no

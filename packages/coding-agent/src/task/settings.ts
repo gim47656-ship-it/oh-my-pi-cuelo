@@ -9,7 +9,7 @@ import {
 } from "../config/compaction-threshold";
 import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import { type AgentServiceTierOverride, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
@@ -17,7 +17,7 @@ import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns
 import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 
 const EMPTY_EFFORT_RECORD: Record<string, string> = {};
-const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
+const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, AgentServiceTierOverride> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
 const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
@@ -479,7 +479,8 @@ export const cfgTaskWorkerThreads = register({
 	id: "task.workerThreads",
 	protocolDefault: ["rpc", "acp"],
 	type: "number",
-	default: 4,
+	// CUELO: subagents stay on the main thread unless configured; CUELO core patches are not worker-safe.
+	default: 0,
 	validate: validateWorkerThreads,
 	ui: {
 		tab: "tasks",

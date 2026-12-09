@@ -200,13 +200,14 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
+	async send({ localOnly, ...msg }: IrcSend, opts?: { signal?: AbortSignal; countsAsReply?: boolean }): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome !== "failed") {
+		const receipt = await this.#deliver(message, { localOnly, ...opts });
+		// Supervisor advisories must not suppress the child's later final-answer relay.
+		if (receipt.outcome !== "failed" && opts?.countsAsReply !== false) {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
 			} else {
@@ -315,9 +316,27 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #deliver(message: IrcMessage, opts: { localOnly?: boolean; signal?: AbortSignal; countsAsReply?: boolean }): Promise<IrcDeliveryReceipt> {
+		if (opts?.signal?.aborted) return { to: message.to, outcome: "failed", error: "IRC delivery cancelled." };
+		// Resolve the recipient inside the sender's own tree. The tool prompt
+		// documents the main agent as the constant `Main`, so a subagent of a
+		// second top-level session would otherwise address the first session's
+		// main when several sessions share one process and one registry. Rewrite
+		// that literal to the sender's actual root before lookup; a recipient
+		// outside the sender's tree is refused rather than misrouted.
+		const senderRoot = this.#registry.rootOf(message.from);
+		if (message.to === MAIN_AGENT_ID && senderRoot !== MAIN_AGENT_ID) {
+			message.to = senderRoot;
+		}
 		const ref = this.#registry.get(message.to);
-		const mesh = ref || options.localOnly ? undefined : agentMesh();
+		if (ref && this.#registry.rootOf(message.to) !== senderRoot) {
+			return {
+				to: message.to,
+				outcome: "failed",
+				error: `Agent "${message.to}" belongs to a different top-level session — check the subagent roster or read history:// for peers in yours.`,
+			};
+		}
+		const mesh = ref || opts.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
@@ -389,10 +408,12 @@ export class IrcBus implements IrcBusApi {
 		// A pending bus wait from the recipient consumes the message directly
 		// and never hits the inbox; the `wait` tool hands it to its own session,
 		// which injects it as a user turn.
+		// CUELO: a completed/disposed child may cancel while its parent is being revived.
+		if (opts?.signal?.aborted) return { to: message.to, outcome: "failed", error: "IRC delivery cancelled." };
 		const waiter = this.#takeMatchingWaiter(message);
 		if (waiter) {
 			waiter.resolve(message);
-			this.#relayToMainUi(message);
+			if (!opts?.signal?.aborted) this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
@@ -402,15 +423,17 @@ export class IrcBus implements IrcBusApi {
 		}
 
 		try {
+			if (opts?.signal?.aborted) return { to: message.to, outcome: "failed", error: "IRC delivery cancelled." };
 			const delivery = await session.deliverIrcMessage(message);
-			this.#relayToMainUi(message);
+			if (!opts?.signal?.aborted) this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : delivery };
 		} catch (error) {
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
 			// the message so a later `wait`/`inbox` from the recipient can still
 			// pick it up. The receipt stays "failed" — the recipient has not
 			// seen it.
-			this.#enqueue(message);
+			// Time-sensitive supervisor notices retry from current state, never from a stale inbox.
+			if (!opts?.signal?.aborted && opts?.countsAsReply !== false) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",
@@ -564,8 +587,13 @@ export class IrcBus implements IrcBusApi {
 	 * again would duplicate it in the transcript.
 	 */
 	#relayToMainUi(message: IrcMessage): void {
-		if (message.to === MAIN_AGENT_ID || message.from === MAIN_AGENT_ID) return;
-		const mainSession = this.#registry.get(MAIN_AGENT_ID)?.session;
+		// Show it on the main agent of the message's OWN top-level session. With
+		// several roots in one process the constant `Main` is a different
+		// session's UI, which would surface this tree's traffic on a stranger's
+		// transcript while its own main sees nothing.
+		const relayRoot = this.#registry.rootOf(message.from);
+		if (message.to === relayRoot || message.from === relayRoot) return;
+		const mainSession = this.#registry.get(relayRoot)?.session;
 		if (!mainSession) return;
 		const record: CustomMessage = {
 			role: "custom",

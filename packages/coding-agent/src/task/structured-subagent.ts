@@ -22,7 +22,7 @@ import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
-import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import { type AgentServiceTierOverride, validateAgentServiceTierOverrides } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -124,6 +124,7 @@ export interface StructuredSubagentIdentity {
 
 /** One normalized child invocation. */
 export interface StructuredSubagentRequest {
+	makerEffort?: ExecutorOptions["makerEffort"];
 	session: ToolSession;
 	invocationKind: "task" | "eval";
 	assignment: string;
@@ -211,7 +212,7 @@ export interface EffectiveSubagentPolicy {
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
-	serviceTierOverride?: ServiceTierInheritSettingValue;
+	serviceTierOverride?: AgentServiceTierOverride;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
 	/** Exact-name `task.agentAccountPools` entry: the only OAuth accounts the child may use, per listed provider. */
@@ -730,6 +731,7 @@ function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
 	return { skills, autoloadSkills };
 }
 
+import { cfgScopeWorkerEnabled } from "../exec/settings";
 function buildExecutorOptions(
 	request: StructuredSubagentRequest,
 	policy: EffectiveSubagentPolicy,
@@ -749,6 +751,9 @@ function buildExecutorOptions(
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		agent: policy.effectiveAgent,
 		...spawnPrompts(request, policy.structured),
+		...(process.platform === "linux" && cfgScopeWorkerEnabled.get(session.settings.grantAuthority()) && policy.effectiveAgent.name === "maker" ? {
+			scopeGrant: Reflect.get(globalThis, Symbol.for("@cuelo/scope-worker/grant"))(session.getSessionId?.(), request.parentToolCallId, request.index ?? 0,id,session.cwd,session.settings.getAgentDir()),
+		} : {}),
 		assignment: request.assignment.trim(),
 		context: request.context?.trim() || undefined,
 		planReference: undefined,
@@ -767,6 +772,7 @@ function buildExecutorOptions(
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
+		makerEffort: request.makerEffort,
 		oauthAccountPools: policy.oauthAccountPools,
 		parentActiveModelPattern: policy.parentActiveModelPattern,
 		parentActiveProvider: session.getActiveModel?.()?.provider,
