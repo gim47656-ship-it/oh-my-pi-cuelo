@@ -1,6 +1,6 @@
 {% if asyncEnabled %}
 {% if batchEnabled %}
-Spawn `tasks[]` concurrently; IDs return immediately.
+Spawn concurrent tasks[]; IDs now.
 {% else %}
 Spawn one agent; ID returns immediately.
 {% endif %}
@@ -18,21 +18,20 @@ Run one agent synchronously.
 {% if structured or hasStructuredAgents %}
 
 # Results
-{{ "`outputSchema`" if structured else "STRUCTURED agents'" }} parsed payload, even invalid: agent://<id> (field /<field>, nested /reports/0/data); invalid preview inline.
+{% if structured %}outputSchema{% else %}STRUCTURED{% endif %}: agent://<id>[/field/index]; invalid kept/previewed.
 {% endif %}
 
 {{asyncGuidance}}
 {% endif %}
 
 # Inputs
-- `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
-  - Omit only for the default (`{{defaultAgent}}`); NEVER name it.
+- agent: specific;{% if batchEnabled %} per tasks[], NEVER top-level.{% endif %} {{defaultAgent}}: omit, NEVER name.
 {% if scoutAvailable %}
   - Read-only research MUST use `scout` only when files unknown.
 {% endif %}
-  - Prefer one agent to investigate + edit.
+- One agent investigates AND edits.
 {% if batchEnabled %}
-- `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+- context=Goal/Contract; NEVER repeat.
 {% endif %}
 {% if steps %}
 - `steps`: ordered stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned.
@@ -42,16 +41,12 @@ Run one agent synchronously.
   - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
   - Independent work → separate tasks.
 {% else %}
-- `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
-  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+- task: child starts blank. # Target files/non-goals; # Change steps/APIs; # Acceptance observable.{% if ircEnabled %} IRC.{% endif %} Large local://<path>, NEVER inline.
 {% endif %}
-- `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{% if structured %} `outputSchema` overrides agent/session schemas.{% endif %}
-- `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.
-  - Volume of work does not widen it; NEVER mention sibling agents or coordination.
-  - Examples: `one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`;
-    `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`
+- name CamelCase<=32(auto).{% if structured %} outputSchema overrides agent/session.{% endif %}
+- solutionSpace: open causes/designs; NEVER size/siblings/coordination.
 {% if evalToolsEnabled %}
-- `tools`: eval-defined, run in your kernel.
+- tools=eval-defined (your kernel).
 {% endif %}
 {% if effortEnabled %}
 - `effort`: `"lo"`|`"med"`|`"hi"` by how open-ended the problem is.
@@ -78,20 +73,21 @@ Run one agent synchronously.
   - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
 {% endif %}
 {% if structured %}
-- `schemaMode`: default permissive warns after retries; strict fails.
+- schemaMode: permissive warns after retries/strict fails.
 {% endif %}
 {% if isolationEnabled %}
 {% if applyIsolatedChanges %}
-- `isolated`: worktree; successful changes apply to parent.
+- isolated=worktree, success applies.
 {% else %}
 - `isolated`: worktree; changes retained, not applied.
+- `isolated: "capture"`: worktree; keeps the candidate patch without applying it; the caller applies the chosen one.
 {% endif %}
 {% endif %}
 
-Shared edits need one integration owner; give each task its files{% if not batchEnabled %} and interfaces{% endif %}.
-Tasks NEVER run full builds or whole test suites mid-flight; you run those once at the join. A check scoped to the task's own files that finishes in seconds is fine.
+Assign files{% if not batchEnabled %} and interfaces{% endif %}; ONE integration owner.
+Validation ownership: MUST check own; ONLY unfinished-dependency/shared build/cache/DB/profile checks defer to ONE owner after convergence; Main reuses.
 
-# Available Agents
+# Agents
 {% if spawningDisabled %}Agent spawning is currently disabled.
 {% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<MDL id="<N>" agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.
 {% endif %}{% for agent in agents %}- `{{ agent.name }}`{% if agent.readOnly %} (read-only, no edits){% endif %}{% if agent.tools %} (tools: {{ agent.tools | join(", ") }}){% endif %}{% if agent.blocking %} (BLOCKING; inline result){% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{ agent.description }}
