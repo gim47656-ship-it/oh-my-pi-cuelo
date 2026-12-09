@@ -1013,10 +1013,11 @@ export const cfgArchiveEnabled = register({
 	},
 });
 
+// CUELO: selective commit stays off unless config turns it on; commits go through git_finalize.
 export const cfgCommitEnabled = register({
 	id: "commit.enabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "tools",
 		group: "Available Tools",

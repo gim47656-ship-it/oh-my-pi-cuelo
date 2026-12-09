@@ -604,6 +604,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		}
 	}
 
+	earlierCallMatcher(args: WriteToolInput, context?: AgentToolContext["toolCall"]) {
+		return fileWriteOrder(this.touchedFiles(args), context);
+	}
+
 	async execute(
 		toolCallId: string,
 		{ path: rawPath, content }: WriteToolInput,

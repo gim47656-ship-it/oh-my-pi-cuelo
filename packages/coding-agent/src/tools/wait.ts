@@ -15,7 +15,7 @@ import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text"
 import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { type: "text" };
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
-import { buildJobResult, describeEvictedJob, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
+import { buildJobResult, describeEvictedJob, runningAgentsOutsideJobs, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
 import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletion } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -376,6 +376,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		return this.#description;
 	}
 
+	earlierCallMatcher() {
+		return everyCall;
+	}
+
 	async execute(
 		_toolCallId: string,
 		_params: typeof waitSchema.infer,
@@ -455,7 +459,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// wait watched it) is exactly what this wait is for: return it now.
 		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
 		if (manager && undelivered.length > 0) {
-			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
+			// Same roster source as `read proc://`: the 6th argument (`agents`);
+			// the 5th stays the empty cancel-outcome list.
+			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], runningAgentsOutsideJobs(this.session), {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
 			});
@@ -688,7 +694,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				throwIfAborted(signal);
 			}
 			if (manager && jobs.length > 0) {
-				const result = buildJobResult(this.session, manager, "wait", jobs, [], [], {
+				// A job-backed wait result must not hide a running agent with no job row.
+				const result = buildJobResult(this.session, manager, "wait", jobs, [], runningAgentsOutsideJobs(this.session), {
 					startedAtMs,
 					settledAtEntry,
 				});
@@ -754,7 +761,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout };
-		const rung = streak || (this.#endTurn && jobCount > 0) ? WAIT_TOP_RUNG : 0;
+		const rung = WAIT_TOP_RUNG; // CUELO: no 5 s floor; any news wakes the wait.
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
 		return { ms: rung === WAIT_TOP_RUNG ? topMs : WAIT_LADDER_MS[rung], topMs };
 	}

@@ -255,6 +255,10 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		this.description = prompt.render(astEditDescription);
 	}
 
+	earlierCallMatcher() {
+		return OBSERVED_BY.write;
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: AstEditSchemaInfer,

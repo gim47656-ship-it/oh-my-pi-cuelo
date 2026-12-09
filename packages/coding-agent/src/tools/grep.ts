@@ -651,6 +651,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		this.#totalMatchLimit = total !== undefined ? Math.max(1, Math.floor(total)) : undefined;
 	}
 
+	earlierCallMatcher() {
+		return OBSERVED_BY.read;
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: SearchParams,

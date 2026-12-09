@@ -195,6 +195,20 @@ function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["t
 	return (renders[slot] ??= prompt.render(template, { ompTakeover, act }));
 }
 
+/** Native Linux (no WSL, no Windows helper) drops the macOS-only and Windows-only bullets; every other host keeps the guide unchanged. */
+export function computerUseGuidanceForHost(
+	guidance: string,
+	platform: NodeJS.Platform = process.platform,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	if (platform !== "linux" || env.WSL_DISTRO_NAME || env.CUELO_WINDOWS_COMPUTER_HOST?.trim()) return guidance;
+	const hostOnly = ["- macOS app that may be closed or windowless?", "- Classic Win32 windows (WinForms, VB6, MFC)"];
+	return guidance
+		.split("\n")
+		.filter(line => !hostOnly.some(prefix => line.startsWith(prefix)))
+		.join("\n");
+}
+
 /** Create the enabled-only computer host prelude for one tool session. */
 export function createComputerPrelude(
 	session: ToolSession,
@@ -222,13 +236,13 @@ export function createComputerPrelude(
 				isActEnabled(session),
 			);
 		},
-		inlineDocumentation: true,
+		inlineDocumentation: false,
 		javascript: computerPreludeAssets.javascript,
 		python: computerPreludeAssets.python,
 		exports: ["computer"],
 		get guidance() {
 			return renderComputerPrompt(
-				computerUsePrompt,
+				computerUseGuidanceForHost(computerUsePrompt),
 				cfgComputerTakeover.get(session.settings),
 				isActEnabled(session),
 			);

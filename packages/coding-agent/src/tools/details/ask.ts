@@ -2,6 +2,8 @@ import { type FormAnswer, type OptionNote } from "../html-form/data";
 
 /** Answers and selected-option notes displayed for an ask tool result. */
 export interface AskToolDetails {
+	/** Observable interactive-wait lifecycle; never contains the question or answer. */
+	waitingForUser?: boolean;
 	/** Each named field's question and answer text, in form order (from `formAnswers`). */
 	answers: FormAnswer[];
 	/** Notes attached to selected options; separate from the answer data. */

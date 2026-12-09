@@ -34,6 +34,7 @@ import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
 import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
+import { openLegacyArtifactForRead } from "../internal-urls/router";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
@@ -69,7 +70,7 @@ import {
 	MAX_IMAGE_INPUT_BYTES,
 	webpExclusionForModel,
 } from "../utils/image-input";
-import { askImageQuestion, resolveImageQuestionModel } from "../utils/image-question";
+import { askImageQuestion, OCR_QUESTION_MARK, resolveImageQuestionModel } from "../utils/image-question";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
 import { isSampleProfilePath, renderSampleProfile } from "../utils/sample-profile";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
@@ -92,6 +93,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
+	probeLiteralPathExistsSync,
 	resolveReadPath,
 	specialFileKind,
 	splitDelimitedPathEntry,
@@ -890,7 +892,7 @@ async function resolveFileTailSelector(
 }
 
 const IMAGE_QUESTION_SELECTOR_ERROR =
-	"The ?q= selector only supports images (raster files, .svg:img, file-backed image URLs, PDF page screenshots).";
+	"The ?q= and ?ocr= selectors only support images (raster files, .svg:img, file-backed image URLs, PDF page screenshots).";
 
 /** A routed URL located to a local file, read through the filesystem pipeline under the URL's identity. */
 interface LocatedRead {
@@ -929,7 +931,7 @@ function formatLocatedFileNotice(url: string, backingPath: string, size: number,
  * Peel `?q=<question>` (ask a vision model about an image) from a plain path or a URL whose
  * scheme declares {@link SchemeSpec.imageQuestion}; every other URL owns its query string.
  */
-export function splitImageQuestionTarget(readPath: string): { path: string; question?: string } {
+export function splitImageQuestionTarget(readPath: string): { path: string; question?: string; conflict?: boolean } {
 	if (readPath.includes("://")) {
 		const scheme = extractUriScheme(readPath);
 		if (!scheme || !InternalUrlRouter.instance().spec(scheme)?.imageQuestion) return { path: readPath };
@@ -940,7 +942,14 @@ export function splitImageQuestionTarget(readPath: string): { path: string; ques
 
 	const queryIndex = readPath.indexOf("?");
 	if (queryIndex === -1) return { path: readPath };
-	const question = new URLSearchParams(readPath.slice(queryIndex + 1)).get("q");
+	// CUELO: `?ocr=<question>` asks the OCR role. The kind rides on the question itself (OCR_QUESTION_MARK) so every caller that
+	// forwards `question` keeps working. Both keys at once (even with an empty value) is rejected by execute() rather than guessed.
+	const params = new URLSearchParams(readPath.slice(queryIndex + 1));
+	// NUL leads OCR_QUESTION_MARK: drop it from both user values so a `?q=` question can never begin with the mark.
+	const plain = params.get("q")?.replaceAll("\u0000", "");
+	const ocr = params.get("ocr")?.replaceAll("\u0000", "");
+	if (params.has("q") && params.has("ocr")) return { path: readPath.slice(0, queryIndex), question: plain, conflict: true };
+	const question = ocr ? OCR_QUESTION_MARK + ocr : plain;
 	return question ? { path: readPath.slice(0, queryIndex), question } : { path: readPath };
 }
 
@@ -1617,6 +1626,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 	readonly parameters = readSchema;
 	readonly strict = true;
+	// CUELO: read of a not-yet-existing path waits for its batch siblings
+	// A sibling call in the same assistant message (bash writing a screenshot, a generator, a copy) may be
+	// about to create this file. Schedule such a read exclusively so it runs after the earlier calls finish;
+	// existing files, URLs and internal schemes keep running in parallel.
+	readonly concurrency = (args: unknown): "shared" | "exclusive" => {
+		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
+		if (rawPath.length === 0 || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath) || isReadableUrlPath(rawPath)) return "shared";
+		const withoutQuestion = splitImageQuestionTarget(rawPath).path;
+		const { path: selectorless } = splitPathAndSelPreferringLiteralSync(withoutQuestion, this.session.cwd);
+		return probeLiteralPathExistsSync(selectorless, this.session.cwd) === "missing" ? "exclusive" : "shared";
+	};
 
 	constructor(
 		private readonly session: ToolSession,
@@ -1889,8 +1909,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		questionPath?: string;
 		signal?: AbortSignal;
 	}): Promise<{ content: Array<TextContent | ImageContent>; details: ReadToolDetails; sourcePath: string }> {
-		const { readPath, absolutePath, mimeType, imageMetadata, fileSize, imageKind, question, questionPath, signal } =
-			options;
+		const { readPath, absolutePath, mimeType, imageMetadata, fileSize, imageKind, questionPath, signal } = options;
+		// CUELO: an `?ocr=` question carries OCR_QUESTION_MARK; strip it here, where the model is picked and asked.
+		const ocr = options.question?.startsWith(OCR_QUESTION_MARK) === true;
+		const question = ocr ? options.question?.slice(OCR_QUESTION_MARK.length) : options.question;
 		if (!question && !(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
 			const outputMime = imageMetadata?.mimeType ?? mimeType;
 			const imageQuestionPath = questionPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
@@ -1913,6 +1935,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				metadataLines.push(
 					"",
 					`To analyze the image, read \`${imageQuestionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,
+				`To transcribe text (OCR), read \`${imageQuestionPath}?ocr=<question>\` instead — that question is answered by the OCR model.`,
 				);
 			}
 			return { content: [{ type: "text", text: metadataLines.join("\n") }], details: {}, sourcePath: absolutePath };
@@ -1923,7 +1946,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			throw new ToolError(`Image file too large: ${sizeStr} exceeds ${maxStr} limit.`);
 		}
 		try {
-			const resolved = question ? resolveImageQuestionModel(this.session) : undefined;
+			const resolved = question ? resolveImageQuestionModel(this.session, ocr) : undefined;
 			const imageLoadOptions = {
 				path: readPath,
 				cwd: this.session.cwd,
@@ -2212,6 +2235,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		return { outputText, columnCut: cuts.cut, details };
 	}
 
+	earlierCallMatcher(args: ReadParams) {
+		return isSingleWebUrl(args.path) ? undefined : fileOrder("read", this.touchedFiles(args));
+	}
+
 	async execute(
 		toolCallId: string,
 		params: ReadParams,
@@ -2331,6 +2358,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			!scheme || (scheme === "local" && !isMediaQuestionTarget(readPath))
 				? { path: readPath }
 				: splitImageQuestionTarget(readPath);
+		if (imageQuestion.conflict) throw new ToolError("Pass either ?q= or ?ocr= to an image read, not both.");
 		readPath = imageQuestion.path;
 		const question = imageQuestion.question;
 
@@ -2406,6 +2434,26 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				)
 					? parseJsonSelector(sshQuery.queryString)
 					: null;
+			// Keep the checked descriptor alive throughout the native paged read. Never
+			// hand the user's mutable artifact pathname back to the filesystem pipeline.
+			if (process.platform === "linux" && extractUriScheme(peeled.path) === "artifact") {
+				if (question !== undefined || parsed.kind === "image") throw new ToolError("Legacy artifacts support text reads only");
+				const parsedUrl = parseInternalUrl(peeled.path);
+				const { file, handle } = await openLegacyArtifactForRead(parsedUrl, sessionResolveContext(this.session, { signal }));
+				try {
+					const fdPath = "/proc/self/fd/" + handle.fd;
+					const result = await this.#readFilesystemPath(fdPath, {
+						located: { url: peeled.path, path: fdPath, sel: peeled.sel, spec: schemeSpec! },
+						lexicalAbsolutePath: file, signal, toolContext, plainWindow,
+					});
+					const details: ReadToolDetails = result.details ?? {};
+					details.resolvedPath = file;
+					details.meta = { ...details.meta, source: { type: "internal", value: peeled.path } };
+					return { ...result, details };
+				} finally {
+					await handle.close();
+				}
+			}
 			const target = await internalRouter.target(
 				sshQuery && sshSelector ? sshQuery.jsonPath : normalizedPath,
 				sessionResolveContext(this.session, { signal }),
@@ -2589,7 +2637,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// JSON admission has ruled out this target (for example, raster image
 			// bytes or an SVG/PDF image selector). Preserve the existing vision route.
 			const questionTarget = splitJsonQueryTarget(located?.url ?? readPath);
-			const imageQuestion = questionTarget ? new URLSearchParams(questionTarget.queryString).get("q") : null;
+			// CUELO: `?ocr=<question>` asks the OCR role (the kind rides on OCR_QUESTION_MARK); both keys at once is rejected rather than guessed.
+			const questionParams = questionTarget ? new URLSearchParams(questionTarget.queryString) : null;
+			if (questionParams?.has("q") && questionParams.has("ocr")) throw new ToolError("Pass either ?q= or ?ocr= to an image read, not both.");
+			// NUL leads OCR_QUESTION_MARK: drop it from both user values so a `?q=` question can never begin with the mark.
+			const plainQuestion = questionParams?.get("q")?.replaceAll("\u0000", "");
+			const ocrQuestion = questionParams?.get("ocr")?.replaceAll("\u0000", "");
+			const imageQuestion = ocrQuestion ? OCR_QUESTION_MARK + ocrQuestion : plainQuestion;
 			if (questionTarget && imageQuestion) {
 				question = imageQuestion;
 				if (!located) {
@@ -2708,12 +2762,68 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								Number(localTarget.sel) > Number(prefix.sel)
 									? ` or :${prefix.sel}-${localTarget.sel} for a range`
 									: "";
+							let nearby = "";
+							try {
+								const wanted = path.basename(absolutePath).toLowerCase();
+								const stem = wanted.replace(/\.[^.]+$/, "") || wanted;
+								const key = stem.slice(0, Math.max(3, Math.min(stem.length, 6)));
+								const names = (await fs.readdir(path.dirname(absolutePath)))
+									.filter(name => {
+										const lower = name.toLowerCase();
+										const lowerStem = lower.replace(/\.[^.]+$/, "") || lower;
+										return lower.includes(key) || (lowerStem.length >= 3 && stem.includes(lowerStem));
+									})
+									.slice(0, 8);
+								nearby =
+									names.length > 0
+										? ` — same folder has: ${names.join(", ")}`
+										: ` — folder exists but has no similar name; list ${path.dirname(localReadPath)} first`;
+							} catch {
+								nearby = ` — folder ${path.dirname(localReadPath)} does not exist either`;
+							}
 							throw new ToolError(
-								`Invalid line selector ':${prefix.sel}:${localTarget.sel}'. Use :${prefix.sel} for a single line${range}.`,
+								`Invalid line selector ':${prefix.sel}:${localTarget.sel}'. Use :${prefix.sel} for a single line${range}.${range ? ` Try ${prefix.path}:${prefix.sel}-${localTarget.sel}.` : ""}${nearby}`,
 							);
 						}
 					}
-					throw new ToolError(`Path '${localReadPath}' not found`);
+					let nearby = "";
+					try {
+						const wanted = path.basename(absolutePath).toLowerCase();
+						const stem = wanted.replace(/\.[^.]+$/, "") || wanted;
+						const key = stem.slice(0, Math.max(3, Math.min(stem.length, 6)));
+						const names = (await fs.readdir(path.dirname(absolutePath)))
+							.filter(name => {
+								const lower = name.toLowerCase();
+								const lowerStem = lower.replace(/\.[^.]+$/, "") || lower;
+								return lower.includes(key) || (lowerStem.length >= 3 && stem.includes(lowerStem));
+							})
+							.slice(0, 8);
+						nearby =
+							names.length > 0
+								? ` — same folder has: ${names.join(", ")}`
+								: ` — folder exists but has no similar name; list ${path.dirname(localReadPath)} first`;
+					} catch {
+						nearby = ` — folder ${path.dirname(localReadPath)} does not exist either`;
+					}
+					// HANSE: read range selector hint
+					// A malformed range such as 'file:1484:1545' peels only ':1545', so the missing path is 'file:1484'.
+					// When the part before the first colon is an existing file, name the range form it needs.
+					let rangeHint = "";
+					const rangeTail = /^((?:.*[/\\])?[^/\\:]+):([^/\\]*\d[^/\\]*)$/.exec(readPath);
+					if (rangeTail && rangeTail[1] !== localReadPath) {
+						const rangeBase = rangeTail[1]!;
+						try {
+							if ((await fs.stat(await resolveReadPath(rangeBase, this.session.cwd))).isFile()) {
+								const bounds = /^L?(\d+)\D+L?(\d+)$/i.exec(rangeTail[2]!);
+								rangeHint = bounds
+									? ` — '${rangeBase}' exists; write the line range as ${rangeBase}:${bounds[1]}-${bounds[2]} (or :N+K for K lines from N), not :${rangeTail[2]}`
+									: ` — '${rangeBase}' exists; ':${rangeTail[2]}' is not a read selector (use :N-M, :N+K, :N, :-N or :raw)`;
+							}
+						} catch {
+							// The part before the colon is not a readable file either: keep the plain not-found message.
+						}
+					}
+					throw new ToolError(`Path '${localReadPath}' not found${nearby}${rangeHint}`);
 				}
 			} else {
 				throw error;
@@ -3295,7 +3405,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// Account for that preview so the notice/meta describe the
 					// delivered partial line rather than reporting zero over the
 					// ~50 KB shown on screen.
-					const previewBytes = firstLineExceedsLimit ? (firstLinePreview?.bytes ?? 0) : 0;
+					// CUELO: hashline mode refuses the oversized line outright and delivers none of it, so its
+					// notice must report 0 bytes shown, not the preview it never rendered.
+					const previewBytes =
+						firstLineExceedsLimit && (rawSelector || !displayMode.hashLines) ? (firstLinePreview?.bytes ?? 0) : 0;
 
 					const truncation: TruncationResult | undefined = reachedEof
 						? {

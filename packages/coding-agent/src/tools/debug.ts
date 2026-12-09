@@ -594,6 +594,10 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		return cfgDebugEnabled.get(session.settings) ? new DebugTool(session) : null;
 	}
 
+	earlierCallMatcher() {
+		return everyCall;
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: DebugParams,

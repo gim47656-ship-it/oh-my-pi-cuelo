@@ -64,6 +64,7 @@ export interface EvalCellResult {
 
 /** Tool result detail object surfaced to the UI/transcript. */
 export interface EvalToolDetails {
+	scriptError?: true;
 	cells?: EvalCellResult[];
 	images?: ImageContent[];
 	/**
@@ -75,6 +76,20 @@ export interface EvalToolDetails {
 	statusEventsElided?: number;
 	/** Text the cell's tool calls sent to `out://`, oldest first; transcripts draw each as a reply after the call. */
 	replies?: string[];
+	/**
+	 * How far this result observed the call's own execution.
+	 * `"observed"`: every cell reached a terminal `complete` status and no
+	 * status event was dropped, so `statusEvents` above is the complete record of
+	 * the runs this call started — absent or empty means it started none, not
+	 * that they went unrecorded.
+	 * `"rejected"`: the backend refused the call before any cell started, so no
+	 * code ran and no child could have started.
+	 * Absent when the observation is incomplete (a cell errored or was
+	 * cancelled, the execution ended without a result, it was backgrounded as a
+	 * job, or `statusEventsElided` counts dropped events) or when the trace
+	 * predates this field. Readers must treat absence as unknown, never as zero.
+	 */
+	executionObservation?: "observed" | "rejected";
 	/**
 	 * The files the cell changed outside the edit tools (its own file I/O, `sh()`, `write()`), each as the
 	 * edit or write call that would have made the change; transcripts draw each as that card after the call.

@@ -12,6 +12,10 @@ import { appendImageLinks } from "../utils/image-temp";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+// CUELO: sandbox runtime imports
+import * as path from "node:path";
+import { cfgSandboxEnabled } from "../exec/settings";
+import { prepareCueloSandboxEnv, checkCueloSandboxGit } from "@oh-my-pi/pi-utils/env";
 import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
 import { sheetView } from "../ui/overlays/sheet";
 
@@ -110,6 +114,10 @@ export async function runInteractiveBashPty(
 	},
 ): Promise<BashInteractiveResult> {
 	const settings = await Settings.init();
+	const forceSandbox = process.platform === "linux" && cfgSandboxEnabled.get(settings);
+	const { shell: configuredShell, env: shellEnv } = settings.getShellConfig();
+	const resolvedShell = forceSandbox ? path.join(settings.getAgentDir(), "sandbox/bash") : configuredShell;
+	const sandbox = process.platform === "linux" && /[/\\]sandbox[/\\]bash$/.test(resolvedShell);
 	const graphics = new TerminalGraphicsDecoder();
 	const newlines = new StreamNewlineNormalizer();
 	const sink = new OutputSink({
@@ -121,7 +129,7 @@ export async function runInteractiveBashPty(
 	});
 	let teardown: (() => void) | undefined;
 	try {
-		return await ui.custom<BashInteractiveResult>(
+		const result = await ui.custom<BashInteractiveResult>(
 			(host, _theme, _keybindings, done) => {
 				const session = new PtySession();
 				const size = untrack(() => host.size());
@@ -182,11 +190,11 @@ export async function runInteractiveBashPty(
 				void session
 					.startArgv(
 						{
-							application: options.application,
-							args: options.args,
+							application: sandbox ? resolvedShell : options.application,
+							args: sandbox ? ["-c", options.command] : options.args,
 							cwd: options.cwd,
 							timeoutMs: options.timeoutMs,
-							env: terminalEnv(options.env),
+							env: sandbox ? prepareCueloSandboxEnv(terminalEnv(options.env), options.cwd, settings.getAgentDir(), shellEnv.HOME ?? process.env.HOME ?? "", forceSandbox) : terminalEnv(options.env),
 							signal: options.signal,
 							cols: grid.cols,
 							rows: grid.rows,
@@ -211,6 +219,8 @@ export async function runInteractiveBashPty(
 			},
 			{ overlay: true },
 		);
+		if (sandbox) result.output += checkCueloSandboxGit(options.cwd);
+		return result;
 	} finally {
 		teardown?.();
 		await sink.dispose();
