@@ -448,9 +448,12 @@ function getCacheControl(
 	cacheRetention: CacheRetention | undefined,
 	isOAuthToken = false,
 ): { retention: CacheRetention; cacheControl?: AnthropicCacheControl } {
-	// API keys default to cheap 5m writes; OAuth (Claude Code seats) matches Claude
-	// Code's 1h default where supported. An explicit retention always wins.
-	const defaultRetention = isOAuthToken && model.compat.supportsLongCacheRetention ? "long" : "short";
+	// HANSE: Anthropic API-key requests default to the 1h prompt cache too
+	// Long retention is the default wherever the model supports it, OAuth seat or API key (user decision 2026-10-31):
+	// an API-key session that waits 5-60 minutes between turns otherwise rewrites its whole context at the 5m tier.
+	// isOAuthToken no longer changes the default. An explicit cacheRetention ('short', 'long', 'none') or
+	// PI_CACHE_RETENTION always takes precedence.
+	const defaultRetention = model.compat.supportsLongCacheRetention ? "long" : "short";
 	const retention = resolveCacheRetention(cacheRetention, defaultRetention);
 	if (retention === "none") return { retention };
 	const ttl = retention === "long" && model.compat.supportsLongCacheRetention ? "1h" : undefined;
@@ -1936,6 +1939,8 @@ const streamAnthropicOnce = (
 				| (ToolCall & { [kStreamingPartialJson]: string; [kStreamingLastParseLen]?: number })
 			) & { [kStreamingBlockIndex]: number };
 			const blocks = output.content as Block[];
+			// HANSE: updates로 보낸 요청에서 텍스트가 온 thinking은 progress update다. 그 문장만 본문으로 보인다.
+			const hanseThinkingUpdates = options?.thinkingDisplay === "updates" && model.compat.supportsThinkingDisplayUpdates === true;
 			const finalizeStreamBlock = (block: Block, contentIndex: number): void => {
 				if (block.type === "text") {
 					stream.push({ type: "text_end", contentIndex, content: block.text, partial: output });
@@ -1950,6 +1955,19 @@ const streamAnthropicOnce = (
 						if (isAnthropicNarrationSignature(block.thinkingSignature)) block.narration = true;
 					}
 					stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
+					if (hanseThinkingUpdates) {
+						const hanseBlock = block as Block & { hanseHiddenThinking?: string };
+						const hanseHidden = (hanseBlock.hanseHiddenThinking ?? "").trim();
+						delete hanseBlock.hanseHiddenThinking;
+						if (hanseHidden) {
+							const narration = { type: "text", text: hanseHidden, hanseNarration: true, [kStreamingBlockIndex]: -1 } as unknown as Block;
+							output.content.push(narration as AssistantMessage["content"][number]);
+							const narrationIndex = output.content.length - 1;
+							stream.push({ type: "text_start", contentIndex: narrationIndex, partial: output });
+							stream.push({ type: "text_delta", contentIndex: narrationIndex, delta: hanseHidden, partial: output });
+							stream.push({ type: "text_end", contentIndex: narrationIndex, content: hanseHidden, partial: output });
+						}
+					}
 				} else if (block.type === "anthropicServerTool" && block.block.type === "server_tool_use") {
 					const partialJson = block[kStreamingPartialJson];
 					if (partialJson) {
@@ -2179,6 +2197,10 @@ const streamAnthropicOnce = (
 					// Zero output tokens always stop at the cap.
 					output.stopReason = "length";
 					break;
+				}
+				// Set after retry resets, from the actual client branch. Custom/transport auth remains unknown.
+				if (!transport && !options?.client && model.provider === "anthropic") {
+					output.usage.credentialKind = isOAuthToken ? "oauth" : "api-key";
 				}
 				const anthropicRequest = createMessage({ ...wireParams, stream: true });
 				let streamedReplayUnsafeContent = false;
@@ -2508,6 +2530,12 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
+								if (hanseThinkingUpdates) {
+									// 서명된 블록은 비워 둔 채 보내고, 모은 문장은 블록 끝에서 본문 사본으로 내보낸다.
+									const hanseBlock = block as Block & { hanseHiddenThinking?: string };
+									hanseBlock.hanseHiddenThinking = (hanseBlock.hanseHiddenThinking ?? "") + delta.thinking;
+									continue;
+								}
 								block.thinking += delta.thinking;
 								stream.push({ type: "thinking_delta", contentIndex, delta: delta.thinking, partial: output });
 							} else if (delta.type === "input_json_delta") {
@@ -4701,6 +4729,8 @@ function encodeAnthropicMessages(
 			for (const block of content) {
 				if (block.type === "text") {
 					if (block.text.trim().length === 0) continue;
+					// HANSE: narration 문장은 서명된 thinking 안에 이미 있다. 그 thinking을 보낼 때는 화면용 사본을 뺀다.
+					if ("hanseNarration" in block && block.hanseNarration === true && hasSignedThinking && !opts?.dropAllThinking) continue;
 					if (isDemotedThinking(block)) {
 						if (opts?.omitDemotedReasoning) continue;
 						demotedReasoningBlocks++;

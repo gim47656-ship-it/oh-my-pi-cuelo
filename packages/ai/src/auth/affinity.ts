@@ -29,6 +29,8 @@ type PersistedSticky = {
 	explicit: boolean;
 	pinGeneration?: string;
 	lastUsedAtMs: number;
+	/** CUELO: exact summon label stored in the row; a label-only change must rewrite the row. */
+	exactLabel: string | undefined;
 };
 
 /** A session's pinned credential (resolved index + durable row id). */
@@ -41,6 +43,10 @@ export type SessionCredential = {
 	explicit?: true;
 	/** Identifies one explicit pin: a new pin mints it, re-recording the pinned credential keeps it. */
 	readonly pinGeneration?: string;
+	/** Validated character-summon label. The pinned account IS the identity, so
+	 *  selection, usage marking, and auth retry never route this session to a
+	 *  sibling. Set only through `pin(..., { exactLabel })`. */
+	exactLabel?: string;
 };
 
 /** One installed restriction: the allowed OAuth identity keys and the lease that lifts it. */
@@ -167,6 +173,7 @@ export class SessionAffinity implements SessionsApi {
 		index: number,
 		lastUsedAtMs?: number,
 		explicit = false,
+		exactLabel?: string,
 	): void {
 		if (!sessionId || !this.#permits(provider, sessionId, index)) return;
 		const nowMs = lastUsedAtMs ?? Date.now();
@@ -178,6 +185,9 @@ export class SessionAffinity implements SessionsApi {
 			(credentialId !== undefined ? previous.credentialId === credentialId : previous.index === index);
 		const isExplicit = explicit || (sameCredential && previous?.explicit === true);
 		const pinGeneration = explicit ? crypto.randomUUID() : isExplicit ? previous?.pinGeneration : undefined;
+		// An explicit pin states its own summon label (absent clears it); an
+		// automatic re-record of the same row keeps the summon identity.
+		const keptExactLabel = exactLabel ?? (!explicit && sameCredential ? previous?.exactLabel : undefined);
 		const sessionCredential: SessionCredential = {
 			type,
 			index,
@@ -185,6 +195,7 @@ export class SessionAffinity implements SessionsApi {
 			lastUsedAtMs: nowMs,
 			...(isExplicit ? { explicit: true as const } : {}),
 			...(pinGeneration === undefined ? {} : { pinGeneration }),
+			...(keptExactLabel ? { exactLabel: keptExactLabel } : {}),
 		};
 		sessionMap.set(sessionId, sessionCredential);
 
@@ -199,6 +210,7 @@ export class SessionAffinity implements SessionsApi {
 			persisted.credentialId === credentialId &&
 			persisted.explicit === isExplicit &&
 			persisted.pinGeneration === pinGeneration &&
+			persisted.exactLabel === keptExactLabel &&
 			Math.abs(nowMs - persisted.lastUsedAtMs) < SESSION_STICKY_PERSIST_INTERVAL_MS
 		) {
 			return;
@@ -211,6 +223,7 @@ export class SessionAffinity implements SessionsApi {
 				explicit: isExplicit,
 				pinGeneration,
 				lastUsedAtMs: nowMs,
+				exactLabel: keptExactLabel,
 			});
 		} catch (err) {
 			persistedSessions.delete(sessionId);
@@ -315,6 +328,9 @@ export class SessionAffinity implements SessionsApi {
 					lastUsedAtMs: val.lastUsedAtMs,
 					...(val.explicit === true ? { explicit: true } : {}),
 					...(val.pinGeneration === undefined ? {} : { pinGeneration: val.pinGeneration }),
+					...(typeof val.exactLabel === "string" && val.exactLabel.trim().length > 0
+						? { exactLabel: val.exactLabel.trim() }
+						: {}),
 				};
 				if (typeof val.lastUsedAtMs === "number") {
 					SessionAffinity.#sessionsFor(this.#persistedSticky, provider).set(sessionId, {
@@ -323,6 +339,7 @@ export class SessionAffinity implements SessionsApi {
 						explicit: val.explicit === true,
 						pinGeneration: val.pinGeneration,
 						lastUsedAtMs: val.lastUsedAtMs,
+						exactLabel: sessionVal.exactLabel,
 					});
 				}
 				SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider).set(sessionId, sessionVal);
@@ -353,6 +370,22 @@ export class SessionAffinity implements SessionsApi {
 		}
 	}
 
+	/** CUELO: provider → sessions whose latest bearer is the weekly-fallback key file's key. */
+	#cueloKeyFallbackSessions = new Map<string, Set<string>>();
+
+	/** CUELO: mark or clear a session as served by the weekly-exhaustion API key (no OAuth attribution). */
+	cueloMarkKeyFallback(provider: string, sessionId: string | undefined, active: boolean): void {
+		if (!sessionId) return;
+		const sessions = this.#cueloKeyFallbackSessions.get(provider);
+		if (active) {
+			if (sessions) sessions.add(sessionId);
+			else this.#cueloKeyFallbackSessions.set(provider, new Set([sessionId]));
+			return;
+		}
+		sessions?.delete(sessionId);
+		if (sessions?.size === 0) this.#cueloKeyFallbackSessions.delete(provider);
+	}
+
 	activeOAuth(provider: string, sessionId?: string): OAuthCredential | undefined {
 		const allCredentials = this.#pool.credentials(provider);
 		const oauthCredentials = allCredentials.filter(
@@ -378,6 +411,9 @@ export class SessionAffinity implements SessionsApi {
 		// would misattribute traffic. Only apply this guard when sessionPref is absent; a
 		// recorded OAuth sticky (sessionPref.type === "oauth") must NOT be blocked even if an
 		// env key also happens to exist.
+		// CUELO: this session's latest bearer is the weekly-fallback key file's key. The mark wins over
+		// a persisted OAuth pin (which forget() does not drop) and is cleared once OAuth serves again.
+		if (this.#cueloKeyFallbackSessions.get(provider)?.has(sessionId ?? "")) return undefined;
 		if (!restricted && !sessionPref && getEnvApiKey(provider)) return undefined;
 		// Resolve the sticky index against the full credential list — the index is
 		// recorded against the unfiltered provider array (by record /
@@ -401,7 +437,12 @@ export class SessionAffinity implements SessionsApi {
 	 * warm-window semantics: a resume inside the prompt-cache TTL reuses the
 	 * account, a stale resume re-ranks.
 	 */
-	pin(provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }): boolean {
+	pin(
+		provider: string,
+		sessionId: string,
+		credentialId: number,
+		options?: { restoredAtMs?: number; exactLabel?: string },
+	): boolean {
 		if (!sessionId || this.#overrides.suppressesOAuth(provider, this.isRestricted(provider, sessionId))) {
 			return false;
 		}
@@ -410,8 +451,23 @@ export class SessionAffinity implements SessionsApi {
 		const target = stored[index];
 		if (target?.credential.type !== "oauth" || !this.allows(provider, sessionId, target.credential)) return false;
 		const restoredAtMs = options?.restoredAtMs;
-		this.record(provider, sessionId, "oauth", index, restoredAtMs, restoredAtMs === undefined);
+		const exactLabel = options?.exactLabel?.trim() || undefined;
+		this.record(
+			provider,
+			sessionId,
+			"oauth",
+			index,
+			restoredAtMs,
+			restoredAtMs === undefined || exactLabel !== undefined,
+			exactLabel,
+		);
 		return true;
+	}
+
+	/** 검증된 exact summon 라벨이며 일반 warm/explicit pin에는 없다. */
+	exactLabel(provider: string, sessionId: string | undefined): string | undefined {
+		const credential = this.get(provider, sessionId);
+		return credential?.type === "oauth" ? credential.exactLabel : undefined;
 	}
 
 	/**
@@ -441,6 +497,7 @@ export class SessionAffinity implements SessionsApi {
 				credential.index,
 				credential.lastUsedAtMs,
 				credential.explicit === true,
+				credential.exactLabel,
 			);
 			inherited += 1;
 		}
@@ -454,7 +511,9 @@ export class SessionAffinity implements SessionsApi {
 	 * headroom, before considering a model/provider fallback.
 	 */
 	release(provider: string, sessionId: string): boolean {
-		if (!this.get(provider, sessionId)) return false;
+		const credential = this.get(provider, sessionId);
+		// Usage-aware reselection never releases an exact summon identity.
+		if (!credential || credential.exactLabel) return false;
 		this.clear(provider, sessionId);
 		return true;
 	}

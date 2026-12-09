@@ -117,13 +117,19 @@ export class CredentialHealth implements HealthApi {
 		const loginApiKeyPool = apiKeyPool.filter(
 			({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",
 		);
-		const pool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
+		let pool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
 		if (pool.length === 0) return { state: "unknown", accounts: [] };
 		const sessionCredential = this.#deps.affinity.get(provider, options.sessionId);
 		const selectedCredentialId =
 			sessionCredential?.type === origin.kind
 				? this.#deps.pool.entries(provider)[sessionCredential.index]?.id
 				: undefined;
+		// An exact summon asks about one identity, not the health of the provider
+		// pool. A healthy sibling must never make the selected character look
+		// healthy and trigger a later silent account swap.
+		if (sessionCredential?.exactLabel && selectedCredentialId !== undefined) {
+			pool = pool.filter(({ entry }) => entry.id === selectedCredentialId);
+		}
 
 		const rankingContext: CredentialRankingContext = {
 			modelId: options.modelId,

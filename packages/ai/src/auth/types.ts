@@ -543,6 +543,12 @@ export type AuthApiKeyOptions = {
 	rejectedAccessToken?: string;
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
+	/**
+	 * CUELO: set by KeyCascade. Called once the selector finds every OAuth seat weekly-exhausted;
+	 * true means the cascade read a key from its fallback key file, so the selector skips its
+	 * last-resort blocked seat.
+	 */
+	cueloOnWeeklyExhausted?: () => boolean;
 };
 
 /**
@@ -652,7 +658,8 @@ export type OAuthAccessResolution = ({ ok: true; apiKey: string } & OAuthAccess)
 /**
  * Read-only identity of one stored OAuth account, in stable storage order.
  * Returned by {@link AuthStorage.oauth.accounts}; `position` (0-based) is the
- * selector accepted by {@link AuthStorage.oauth.accessById}.
+ * account seat. CUELO: an auth-failed account keeps its seat until it logs in again, so
+ * positions can have gaps — select by `position` or `credentialId`, never by array index.
  */
 export interface OAuthAccountSummary {
 	position: number;
@@ -740,8 +747,10 @@ export interface ResetCreditRedeemOutcome {
 	reason?: string;
 	/** Normalized usage limit IDs the provider confirmed it cleared. */
 	cleared?: string[];
-	/** The credit that was spent (when one was). */
+	/** Requested credit (or the default next credit). */
 	creditId?: string;
+	/** Observed count drops when the provider consumed a different grant. */
+	consumedCreditIds?: string[];
 }
 
 /** One stored account's live saved-reset status, from {@link AuthStorage.resets.list}. */
@@ -1051,6 +1060,8 @@ export interface CredentialsApi {
 	 * keeps no tombstones or the remote broker predates the endpoint.
 	 */
 	listDisabled(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
+	/** CUELO: account seats by id — active OAuth rows plus auth-failed tombstones awaiting re-login. A seat's index is `OAuthAccountSummary.position`. */
+	oauthSeatIds(provider: string): number[];
 	/**
 	 * Build a redacted snapshot of all loaded credentials for the auth-broker
 	 * wire. OAuth refresh tokens are replaced with {@link REMOTE_REFRESH_SENTINEL}
@@ -1190,6 +1201,20 @@ export interface KeysApi {
 	 * directly (no ModelRegistry in scope).
 	 */
 	resolver(provider: string, options?: { sessionId?: string; baseUrl?: string; modelId?: string }): ApiKeyResolver;
+	/**
+	 * CUELO: the fallback key file's key for a usage-limit retry when every OAuth seat this
+	 * session may use is blocked by an exhausted weekly window; undefined otherwise.
+	 */
+	cueloWeeklyApiKeyFallback?(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+	): Promise<ResolvedApiKey | undefined>;
+	/**
+	 * CUELO: true when previousKey is the Anthropic fallback key file's key and error is a billing rejection; that key
+	 * is then parked for an hour, so the caller resolves the request again and gets OAuth.
+	 */
+	cueloFallbackKeyRejected?(provider: string, previousKey: string | undefined, error: unknown): boolean;
 }
 
 /** Controls whether a row-id refresh may reuse a recently minted token. */
@@ -1285,9 +1310,9 @@ export interface OAuthApi {
 	): Promise<OAuthAccessResolution | undefined>;
 	/**
 	 * Read-only list of stored OAuth accounts for `provider` in stable storage
-	 * order, WITHOUT refreshing any token. The array position (0-based) is the
-	 * selector accepted by {@link AuthStorage.oauth.accessById}; a "pick the Nth
-	 * account" UI should render `position + 1`.
+	 * order, WITHOUT refreshing any token. Each account's `position` (0-based) is its
+	 * account seat; a "pick the Nth account" UI should render `position + 1`. CUELO: an
+	 * auth-failed account keeps its seat empty, so positions can have gaps.
 	 *
 	 * When `sessionId` is supplied, the session-sticky OAuth credential is marked
 	 * `active`. No account is active before that session has resolved or pinned a
@@ -1346,7 +1371,18 @@ export interface SessionsApi {
 	 * warm-window semantics: a resume inside the prompt-cache TTL reuses the
 	 * account, a stale resume re-ranks.
 	 */
-	pin(provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }): boolean;
+	pin(
+		provider: string,
+		sessionId: string,
+		credentialId: number,
+		options?: { restoredAtMs?: number; exactLabel?: string },
+	): boolean;
+	/**
+	 * Label of a validated exact character-summon pin (`pin(..., { exactLabel })`),
+	 * or undefined. An exact pin never rotates to a sibling account, is never
+	 * released for reselection, and TurnRecovery never falls back to another model.
+	 */
+	exactLabel(provider: string, sessionId: string | undefined): string | undefined;
 	/**
 	 * Copy stored credential affinities from one live session to another.
 	 *
@@ -1417,7 +1453,7 @@ export interface UsageApi {
 	ingestHeaders(
 		provider: Provider,
 		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
+		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number; credentialId?: number },
 	): boolean;
 	/**
 	 * Discard cached usage reports before a user-requested refresh. The next

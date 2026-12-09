@@ -331,7 +331,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			sources,
 			onReset: provider => {
 				selector.resetRoundRobin(provider);
-				affinity.clearProvider(provider);
+				if (provider !== "anthropic") affinity.clearProvider(provider);
 			},
 		});
 		const usageProviders = options.usageProviderResolver ?? defaultUsageProvider;

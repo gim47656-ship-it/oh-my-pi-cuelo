@@ -786,6 +786,18 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/**
+	 * CUELO: the account seats of `provider` — active OAuth rows plus tombstones that keep their
+	 * seat, by id. `oauth.accounts` reports an account's index here as its `position`, so an
+	 * auth-failed account leaves its seat empty instead of shifting every later account.
+	 */
+	oauthSeatIds(provider: string): number[] {
+		const ids = new Set<number>();
+		for (const entry of this.entries(provider)) if (entry.credential.type === "oauth") ids.add(entry.id);
+		for (const id of this.#store.listOAuthSeatHolderIds?.(provider) ?? []) ids.add(id);
+		return [...ids].sort((a, b) => a - b);
+	}
+
+	/**
 	 * Disabled credential tombstones for display surfaces (`omp usage`,
 	 * broker `GET /v1/credentials/disabled`). Empty when the backing store
 	 * keeps no tombstones or the remote broker predates the endpoint.
