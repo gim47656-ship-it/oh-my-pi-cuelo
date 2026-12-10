@@ -679,6 +679,12 @@ export interface CreateAgentSessionOptions {
 
 	/** Auth storage for credentials. Default: discoverAuthStorage(agentDir) */
 	authStorage?: AuthStorage;
+	/**
+	 * Write this session's credential pins to the auth store. Default true. False opens the storage the
+	 * SDK creates (no `authStorage` or `modelRegistry` given) with `persistSessionPins: false`: a side
+	 * session over another process's store reads the saved pins but never overwrites them.
+	 */
+	persistCredentialPins?: boolean;
 	/** Model registry. Default: constructed from <agentDir>/models.yml */
 	modelRegistry?: ModelRegistry;
 	/**
@@ -2236,7 +2242,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let modelRegistry =
 		options.modelRegistry ??
 		new ModelRegistry(
-			options.authStorage ?? (await logger.time("discoverModels", discoverAuthStorage, agentDir, { settings, cwd })),
+			options.authStorage ??
+				(await logger.time("discoverModels", discoverAuthStorage, agentDir, {
+					settings,
+					cwd,
+					...(options.persistCredentialPins === false ? { authStorageOptions: { persistSessionPins: false } } : {}),
+				})),
 			path.join(agentDir, "models.yml"),
 			{
 				settings,

@@ -359,6 +359,14 @@ export type AuthStorageOptions = {
 	usageRequestTimeoutMs?: number;
 	usageLogger?: UsageLogger;
 	/**
+	 * Whether session pins (which account serves a session) are written to the store. Default true.
+	 * A host that opens a second storage over the same store for a side session passes false: that
+	 * session still reads the saved pins and keeps its own in memory, but its fallbacks and clears
+	 * never overwrite or delete the rows another storage saved. Local stores only; a broker keeps its
+	 * own pins.
+	 */
+	persistSessionPins?: boolean;
+	/**
 	 * Resolve a config value (API key, header value, etc.) to an actual value.
 	 * - coding-agent injects its resolveConfigValue (supports "!command" syntax via omp-natives)
 	 * - Default: checks environment variable first, then treats as literal
