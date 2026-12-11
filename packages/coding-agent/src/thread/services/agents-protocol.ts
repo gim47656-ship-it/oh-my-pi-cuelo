@@ -3,10 +3,11 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
-import type { IrcReceiver, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
+import type { IrcReceiver, IrcSend, IrcSendOptions, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
 import type {
+	AgentActivityWatchSnapshot,
 	AgentHistorySummary,
 	AgentRef,
 	AgentRefExpectation,
@@ -41,6 +42,7 @@ export type AgentRegistryProtocol = {
 	markResultAccepted: RpcMethod<[id: string, expected?: AgentRefExpectation, responseAt?: number], boolean>;
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;
 	setActivity: RpcMethod<[id: string, activity: string, expected?: AgentRefExpectation], void>;
+	setActivityWatch: RpcMethod<[ref: AgentRef, session: AgentSessionHandle, snapshot: AgentActivityWatchSnapshot], boolean>;
 	attachSession: RpcMethod<
 		[id: string, session: AgentSessionHandle, sessionFile?: string | null, expected?: AgentRefExpectation],
 		boolean
@@ -49,6 +51,7 @@ export type AgentRegistryProtocol = {
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
 	list: RpcMethod<[], readonly AgentRef[]>;
+	rootOf: RpcMethod<[id: string], string>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
 	isRunning: RpcMethod<[ref: AgentRef], boolean>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
@@ -75,7 +78,7 @@ export type AgentLifecycleProtocol = {
 
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: IrcSend, options?: IrcSendOptions], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
 	lastMessageAt: RpcMethod<[from: string, to: string], number | undefined>;

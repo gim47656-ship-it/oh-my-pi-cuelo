@@ -81,7 +81,72 @@ const NO_MCP_TOOL_GRANTS: readonly MCPToolGrant[] = Object.freeze([]);
 // Keep backend instances off the wire: thread bridges serialize refs.
 const kTranscriptStorage = Symbol("agent-registry.transcript-storage");
 
+// CUELO: factual child activity, not a provider-health or failure verdict.
+export interface AgentActivityStats {
+	startedAt: number | null;
+	elapsedMs: number;
+	modelMs: number;
+	toolMs: number;
+	userWaitMs: number;
+	modelShare: number;
+	responses: number;
+	outputTokens: number;
+	recentOutputTokens: number[];
+	maxResponseOutputTokens: number;
+	heavyResponses15m: number;
+	expectedMinutes: number | null;
+}
+
+export interface AgentActivityOwnedJob {
+	id: string;
+	type: string;
+	label: string;
+	startTime: number;
+}
+
+export interface AgentActivityWatchSnapshot {
+	id: string;
+	sessionId: string;
+	identityLimitations: "dispatch_assignment_unavailable";
+	phase: "idle" | "model_waiting" | "model_streaming" | "tool_execution" | "awaiting_own_job" | "user_waiting";
+	activeTools: string[];
+	/** Running async jobs the child itself owns while it waits on them (awaiting_own_job); Main can neither read nor cancel them. */
+	ownedJobs: AgentActivityOwnedJob[];
+	quietSince: number;
+	lastModelProgressAt: number | null;
+	lastToolProgressAt: number | null;
+	pendingParentSince: number | null;
+	watcher: "inactive" | "scheduled" | "disposed";
+	observedAt: number;
+	lastCheckAt: number | null;
+	nextCheckAt: number | null;
+	episode: number;
+	lastAdvisoryAt: number | null;
+	delivery: "not_sent" | "pending" | "cancel_requested" | "injected" | "woken" | "revived" | "failed";
+	transportProgress: "unknown";
+	episodeState: "none" | "attention" | "progress" | "terminal";
+	inspectedAt: number | null;
+	actionAt: number | null;
+	action: "parent_directive_delivered" | null;
+	stats: AgentActivityStats;
+}
+
+export function formatAgentActivityWatch(snapshot: AgentActivityWatchSnapshot | undefined, now = Date.now()): string {
+	if (!snapshot) return "";
+	return "\n[Child activity; advisory only]\n" + JSON.stringify({
+		...snapshot,
+		quietAgeMs: snapshot.phase === "idle" ? null : Math.max(0, now - snapshot.quietSince),
+		ownedJobs: snapshot.ownedJobs.map(job => ({ ...job, ageMs: Math.max(0, now - job.startTime) })),
+		pendingParentAgeMs: snapshot.pendingParentSince === null ? null : Math.max(0, now - snapshot.pendingParentSince),
+		observedAgeMs: Math.max(0, now - snapshot.observedAt),
+		scheduler: snapshot.watcher === "scheduled" && snapshot.nextCheckAt !== null && now > snapshot.nextCheckAt
+			? "overdue" : snapshot.watcher,
+		nextRead: "read agent://" + snapshot.id + " or proc://" + snapshot.id,
+	});
+}
+
 export interface AgentRef {
+	activityWatch?: AgentActivityWatchSnapshot;
 	id: string;
 	/** Unique per ref object, minted by the owning registry; `register`/`reopen` mint a new one. */
 	readonly generation: number;
@@ -215,6 +280,8 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a roster heartbeat for `id` when it still matches `expected`. */
 	setActivity(id: string, activity: string, expected?: AgentRefExpectation): void;
+	/** Publish advisory activity only for the currently attached session and ref. */
+	setActivityWatch(ref: AgentRef, session: AgentSessionHandle, snapshot: AgentActivityWatchSnapshot): boolean;
 	/** Attach a live session to `id` when it still matches `expected`. */
 	attachSession(
 		id: string,
@@ -230,7 +297,9 @@ export interface AgentRegistryApi {
 	get(id: string): AgentRef | undefined;
 	/** Every registered ref, in registration order; a shared snapshot, so never mutate it. */
 	list(): readonly AgentRef[];
-	/** Every alive non-advisor agent except `id`. */
+	/** Root ancestor of `id`; scopes routing and visibility in multi-session hosts. */
+	rootOf(id: string): string;
+	/** Alive non-advisor peers in `id`'s root, excluding `id`. */
 	listVisibleTo(id: string): AgentRef[];
 	/** Whether a ref's claimed running state is corroborated by its attached live session's open run. */
 	isRunning(ref: AgentRef): boolean;
@@ -400,6 +469,14 @@ export class AgentRegistry implements AgentRegistryApi {
 		return true;
 	}
 
+	setActivityWatch(ref: AgentRef, session: AgentSessionHandle, snapshot: AgentActivityWatchSnapshot): boolean {
+		if (this.#refs.get(ref.id) !== ref || ref.session !== session) return false;
+		ref.activityWatch = snapshot;
+		// Monitoring itself is not agent activity: never refresh lastActivity here.
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref) return this.#rejectStatusUpdate(id, status, "missing-ref");
@@ -553,13 +630,41 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	/**
+	 * Root ancestor id of an agent: walk `parentId` to the top-level agent that
+	 * owns this subtree. Cycles and missing parents terminate the walk, so an
+	 * orphaned ref resolves to itself. Used to keep peers of one top-level
+	 * session invisible to another when several sessions share one process
+	 * (omp-web hosts N sessions per process; see OMP cross-session IRC routing).
+	 */
+	rootOf(id: string): string {
+		const seen = new Set<string>();
+		let cur = id;
+		for (;;) {
+			if (seen.has(cur)) return cur;
+			seen.add(cur);
+			const parent = this.#refs.get(cur)?.parentId;
+			if (!parent || parent === cur) return cur;
+			cur = parent;
+		}
+	}
+
+	/**
 	 * Returns every alive agent (running | idle) except the caller. Advisor refs
 	 * are observability-only transcripts, never peers, so they are excluded.
-	 * Flat namespace: every other agent is visible.
+	 * Scoped namespace: only agents sharing the caller's root ancestor are
+	 * visible, so a subagent of one top-level session never sees or addresses
+	 * another session's tree. A caller with no registered ref is its own root:
+	 * it sees only agents that still name it as an ancestor, never every
+	 * session's tree (no silent cross-root fallback).
 	 */
 	listVisibleTo(id: string): AgentRef[] {
+		const root = this.rootOf(id);
 		return this.list().filter(
-			ref => ref.id !== id && ref.kind !== "advisor" && (ref.status === "running" || ref.status === "idle"),
+			ref =>
+				ref.id !== id &&
+				ref.kind !== "advisor" &&
+				(ref.status === "running" || ref.status === "idle") &&
+				this.rootOf(ref.id) === root,
 		);
 	}
 

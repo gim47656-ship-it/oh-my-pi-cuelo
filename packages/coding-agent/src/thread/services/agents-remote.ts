@@ -88,11 +88,13 @@ export class RemoteAgentRegistry
 		markResultAccepted: "callSync",
 		staleAcceptedRuns: "callSync",
 		setActivity: "notify",
+		setActivityWatch: "callSync",
 		attachSession: "callSync",
 		detachSession: "callSync",
 		unregister: "callSync",
 		get: "callSync",
 		list: "callSync",
+		rootOf: "callSync",
 		listVisibleTo: "callSync",
 		isRunning: "callSync",
 	})
