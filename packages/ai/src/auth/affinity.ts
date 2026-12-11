@@ -69,17 +69,21 @@ export class SessionAffinity implements SessionsApi {
 	#pool: CredentialPool;
 	#overrides: KeyOverrides;
 	#restrictions: SessionRestrictions;
+	/** False: pins stay in memory and stored rows are only read (see `AuthStorageOptions.persistSessionPins`). */
+	#persist: boolean;
 
 	constructor(
 		store: AuthCredentialStore,
 		pool: CredentialPool,
 		overrides: KeyOverrides,
 		restrictions: SessionRestrictions,
+		options: { persist?: boolean } = {},
 	) {
 		this.#store = store;
 		this.#pool = pool;
 		this.#overrides = overrides;
 		this.#restrictions = restrictions;
+		this.#persist = options.persist !== false;
 	}
 
 	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease {
@@ -143,6 +147,7 @@ export class SessionAffinity implements SessionsApi {
 		this.#sessionLastCredential.delete(provider);
 		this.#persistedSticky.delete(provider);
 		const prefix = `${SESSION_STICKY_CACHE_PREFIX}${provider}:`;
+		if (!this.#persist) return;
 		try {
 			this.#store.deleteCachePrefix?.(prefix);
 		} catch (err) {
@@ -199,7 +204,7 @@ export class SessionAffinity implements SessionsApi {
 		};
 		sessionMap.set(sessionId, sessionCredential);
 
-		if (credentialId === undefined) return;
+		if (credentialId === undefined || !this.#persist) return;
 		const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
 		const expiresAtSec = Math.floor(nowMs / 1000) + SESSION_STICKY_TTL_SEC;
 		const persistedSessions = SessionAffinity.#sessionsFor(this.#persistedSticky, provider);
@@ -310,14 +315,14 @@ export class SessionAffinity implements SessionsApi {
 					const actualIndex = stored.findIndex(entry => entry.id === val.credentialId);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
 						this.#persistedSticky.get(provider)?.delete(sessionId);
-						this.#store.setCache(cacheKey, "", 0);
+						if (this.#persist) this.#store.setCache(cacheKey, "", 0);
 						return undefined;
 					}
 					val.index = actualIndex;
 				} else {
 					// Fallback: drop unsafe index-only cache rows to prevent wrong-account routing
 					this.#persistedSticky.get(provider)?.delete(sessionId);
-					this.#store.setCache(cacheKey, "", 0);
+					if (this.#persist) this.#store.setCache(cacheKey, "", 0);
 					return undefined;
 				}
 
@@ -363,6 +368,7 @@ export class SessionAffinity implements SessionsApi {
 		}
 		const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
 		this.#persistedSticky.get(provider)?.delete(sessionId);
+		if (!this.#persist) return;
 		try {
 			this.#store.setCache(cacheKey, "", 0);
 		} catch (err) {
