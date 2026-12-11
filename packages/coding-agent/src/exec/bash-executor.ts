@@ -4,6 +4,12 @@
  * Uses the embedded bash engine through native bindings for shell
  * execution.
  */
+// CUELO: sandbox host helpers
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { prepareCueloSandboxEnv, checkCueloSandboxGit } from "@oh-my-pi/pi-utils/env";
+import { cfgSandboxEnabled } from "./settings";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	hasSeccompTracking,
@@ -23,7 +29,7 @@ import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
-import { $env } from "@oh-my-pi/pi-utils/env";
+import { $env, hostNextServerEnvUnsets } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
@@ -46,6 +52,7 @@ import {
 	type ShellJobLaunch,
 	type PublishedShellJob,
 	type ShellJobAdmission,
+	type ShellJobTransport,
 } from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
@@ -77,7 +84,9 @@ export function sessionShellEnv(session: { id?: string | null; file?: string | n
 	return { PI_SESSION_ID: session.id ?? "", PI_SESSION_FILE: session.file ?? "" };
 }
 
+import { scopeFor } from "./settings";
 export interface BashExecutorOptions {
+	scopeSession?: import("../tools").ToolSession;
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
@@ -738,6 +747,7 @@ async function executeUserShellPty(run: {
 	command: string;
 	cwd: string | undefined;
 	env: Record<string, string>;
+	envUnsets: string[]; // HANSE: CUELO next server env
 	pty: BashPtyOptions;
 	timeoutMs: number | undefined;
 	signal: AbortSignal | undefined;
@@ -754,8 +764,14 @@ async function executeUserShellPty(run: {
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
 	const result = await session.startArgv(
 		{
-			application: run.shell,
-			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
+			// HANSE: CUELO next server env stays out of the user-shell PTY. The native PTY layers the env map
+			// over the OS environ, so names dropped from the map come back unless env -u removes them at exec.
+			application: run.envUnsets.length > 0 ? "env" : run.shell,
+			args: [
+				...(run.envUnsets.length > 0 ? [...run.envUnsets.flatMap(name => ["-u", name]), run.shell] : []),
+				...ensureInteractiveShellArgs(run.shell, run.args),
+				run.command,
+			],
 			cwd: run.cwd,
 			env: run.env,
 			timeoutMs: run.timeoutMs,
@@ -814,10 +830,17 @@ async function executeUserShellPty(run: {
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = await Settings.init();
+	const scope = options?.scopeSession ? await scopeFor(options.scopeSession) : undefined;
+	if (scope && scope.shellJobAdmission !== true) {
+		throw new Error("Scope worker cannot enforce shell background job limits. Update the CUELO scope runtime before running Bash in this session.");
+	}
 	const baseShellConfig = settings.getShellConfig();
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
-	const { shell, args, env: shellEnv, prefix } = shellConfig;
+	// CUELO: forced sandbox overlay
+	const forceSandbox = process.platform === "linux" && cfgSandboxEnabled.get(settings);
+	const { args, env: shellEnv, prefix } = shellConfig;
+	const shell = forceSandbox ? join(settings.getAgentDir(), "sandbox/bash") : shellConfig.shell;
 	const bashShell = isBashShell(shell);
 	// `!` hotkey commands on zsh/fish run in a real PTY: interactive shell
 	// startup (zle, job control, gitstatus) needs a TTY, and tools only emit
@@ -825,6 +848,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// `cd` keeps the persistent shell so the session cwd can follow it.
 	const ptyRequest = options?.pty;
 	const usePty =
+		!scope &&
 		ptyRequest !== undefined &&
 		options?.useUserShell === true &&
 		!bashShell &&
@@ -848,24 +872,36 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
 	const [snapshotPath, preflight] = await Promise.all([
-		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
-		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
+		bashShell && !scope ? getOrCreateSnapshot(shell, shellEnv) : null,
+		scope ? {command:prefix ? prefix + " " + command : command, env:options?.env} : applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
 			callerEnv: options?.env,
 			signal: options?.signal,
 			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
 			callerTimeoutMs: options?.timeout,
-			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
+			direnvSetting: virtualCwd || /[/\\]sandbox[/\\]bash$/.test(shell) ? "off" : cfgBashDirenv.get(settings),
 			commandPrefix: prefix,
 		}),
 	]);
+	// HANSE: CUELO next server env unset
+	const hostEnvUnsets = usePty
+		? []
+		: hostNextServerEnvUnsets(process.env, shellEnv).filter(name => !(options?.env && name in options.env));
+	if (hostEnvUnsets.length > 0) preflight.command = `unset -v ${hostEnvUnsets.join(" ")}; ${preflight.command}`;
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
-	const finalCommand =
+	let finalCommand =
 		options?.useUserShell === true && !bashShell && !isCmdShell(shell) && !runCdInPersistentShell
 			? buildUserShellCommand(shell, args, preflight.command)
 			: preflight.command;
+	// CUELO: sandbox command boundary
+	const sandboxCommand = process.platform === "linux" && /[/\\]sandbox[/\\]bash$/.test(shell) ? finalCommand : undefined;
+	// The server-wide Settings cwd is the CUELO runtime, not the session; the command cwd is the workspace.
+	const sandboxCwd = commandCwd ?? settings.getCwd();
+	let sandboxCommandDir: string | undefined;
+	let sandboxCleanupError: unknown;
+	if (sandboxCommand !== undefined) prepareCueloSandboxEnv(commandEnv, sandboxCwd, settings.getAgentDir(), shellEnv.HOME ?? process.env.HOME ?? "", forceSandbox);
 
 	// Create output sink for truncation and artifact handling
 	const graphics = new TerminalGraphicsDecoder();
@@ -906,6 +942,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			decodedImages = await graphics.images();
 		}
 		const summary = await sink.dump(notice);
+		if (sandboxCommand !== undefined) summary.output += checkCueloSandboxGit(sandboxCwd);
 		const output = await appendImageLinks(summary.output, decodedImages);
 		return {
 			...summary,
@@ -931,6 +968,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				command: preflight.command,
 				cwd: commandCwd,
 				env: buildUserShellPtyEnv(shellEnv, commandEnv),
+				envUnsets: hostNextServerEnvUnsets(process.env, shellEnv).filter(name => !(options?.env && name in options.env)),
 				pty: ptyRequest,
 				timeoutMs: requestedMs === 0 ? undefined : Math.max(1_000, requestedMs ?? 300_000),
 				signal: options?.signal,
@@ -967,9 +1005,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// from the session's state before the owner's command and carry what they
 	// set back into it once they end. A cancelled command keeps owning the
 	// session until its native run settles.
-	const sessionBusy = shellSessionsInUse.has(sessionKey);
-	let shellSession = sessionBusy ? undefined : shellSessions.get(sessionKey);
-	if (!shellSession && !sessionBusy) {
+	const sessionBusy = !scope && shellSessionsInUse.has(sessionKey);
+	let shellSession = scope || sessionBusy ? undefined : shellSessions.get(sessionKey);
+	if (!scope && !shellSession && !sessionBusy) {
 		const seed =
 			options?.seedSessionKey === undefined
 				? undefined
@@ -980,7 +1018,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		shellSessions.set(sessionKey, shellSession);
 	}
 	const busyShell = sessionBusy ? shellSessions.get(sessionKey) : undefined;
-	const executionShell = shellSession ?? busyShell?.fork() ?? new Shell(shellOptions);
+	const executionShell = scope ? undefined : shellSession ?? busyShell?.fork() ?? new Shell(shellOptions);
 	if (shellSession) {
 		shellSessionsInUse.add(sessionKey);
 	}
@@ -988,10 +1026,13 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the fork alive while background jobs it started run (dropping it kills them).
 	const launch = options?.useUserShell ? undefined : options?.backgroundJobs;
 	const controller = launch && shellJobController(launch.manager);
+	const jobShell: ShellJobTransport | undefined = scope
+		? launch && scope.createShellJobTransport?.()
+		: executionShell;
 	let admission: ShellJobAdmission | undefined;
 	let published: PublishedShellJob[] | undefined;
 	const settleFork = async (): Promise<{ fork?: ShellForkOutcome }> => {
-		if (!sessionBusy) return {};
+		if (!sessionBusy || !executionShell) return {};
 		const carried = busyShell?.adopt(executionShell) ?? false;
 		const jobs = launch ? !!published?.length : await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
 		return { fork: { carried, jobs } };
@@ -1000,7 +1041,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const runAbortController = new AbortController();
 	let abortCleanupPromise: Promise<void> | undefined;
 	const abortShell = (): Promise<void> => {
-		abortCleanupPromise ??= executionShell.abort().catch(() => undefined);
+		abortCleanupPromise ??= executionShell?.abort().catch(() => undefined) ?? Promise.resolve();
 		return abortCleanupPromise;
 	};
 	const abortCurrentExecution = () => {
@@ -1098,10 +1139,44 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
-		if (controller && launch) {
-			admission = controller.admit(executionShell, launch);
+		if (sandboxCommand !== undefined) {
+			sandboxCommandDir = mkdtempSync(join(tmpdir(), "cuelo-command-"));
+			const commandFile = join(sandboxCommandDir, "command.sh");
+			writeFileSync(commandFile, sandboxCommand, { mode: 0o600 });
+			finalCommand = quotePosixArgv([shell, "--cuelo-command-file", commandFile]);
 		}
-		const runPromise = executionShell.run(
+		if (controller && launch && jobShell) {
+			admission = controller.admit(jobShell, launch);
+		}
+		const runPromise: Promise<ShellRunResult> = scope
+			? scope.runShell(
+					import.meta.resolve("@oh-my-pi/pi-natives"),
+					{
+						key: options?.sessionKey,
+						seed: options?.seedSessionKey,
+						ephemeral: options?.sessionKey?.includes(":async:"),
+						command: finalCommand,
+						cwd: commandCwd,
+						env: commandEnv,
+						timeoutMs: nativeTimeoutMs,
+						observeJobs: true,
+						jobLimit: admission?.jobLimit ?? 0,
+						options: shellOptions,
+						flags: {
+							fs: !!options?.filesystem,
+							changes: !!options?.filesystem?.onFileChange,
+							commands: options?.commands?.names,
+							speech: !!options?.speech,
+							streams: !!options?.streams,
+							trace: !!options?.onTrace,
+						},
+					},
+					{ ...options, signal: runAbortController.signal, shellJobTransport: jobShell },
+					(err: unknown, chunk: string) => {
+						if (!err) enqueueChunk(chunk);
+					},
+				)
+			: executionShell!.run(
 			{
 				command: finalCommand,
 				cwd: commandCwd,
@@ -1123,7 +1198,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				}
 			},
 		);
-		options?.onStart?.(() => executionShell.pids());
+		options?.onStart?.(() => executionShell?.pids() ?? []);
 
 		const winner = await Promise.race<
 			{ kind: "result"; result: ShellRunResult } | { kind: "timeout" } | { kind: "abort" }
@@ -1133,15 +1208,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			abortDeferred.promise.then(kind => ({ kind })),
 		]);
 
+		if (scope && winner.kind !== "result") runAbortController.abort();
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
 			const cleanupPromise = abortShell();
-			if (controller && admission) {
+			if (controller && admission && jobShell) {
 				const held = admission;
 				admission = undefined;
 				void runPromise
 					.then(
-						result => controller.discard(executionShell, result.jobs),
+						result => controller.discard(jobShell, result.jobs),
 						() => {},
 					)
 					.finally(() => held.release());
@@ -1176,9 +1252,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutTimer = undefined;
 		}
 
-		if (controller && launch && admission && winner.result.jobs.length > 0) {
-			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
-			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
+		if (controller && launch && admission && jobShell && winner.result.jobs.length > 0) {
+			if (winner.result.cancelled || winner.result.timedOut) controller.discard(jobShell, winner.result.jobs);
+			else published = controller.publish(jobShell, winner.result.jobs, launch, admission);
 		}
 		// Handle timeout
 		if (winner.result.timedOut) {
@@ -1261,6 +1337,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	} finally {
 		admission?.release();
 		settleTrace();
+		try { if (sandboxCommand !== undefined) checkCueloSandboxGit(sandboxCwd); } catch (error) { sandboxCleanupError = error; }
+		if (sandboxCommandDir) rmSync(sandboxCommandDir, { recursive: true, force: true });
 		await sink.dispose();
 		touchRoute?.close();
 		if (timeoutTimer) {
@@ -1277,6 +1355,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				await releasePersistentShell(release, { reset: resetSession });
 			}
 		}
+		if (sandboxCleanupError) throw sandboxCleanupError;
 	}
 }
 

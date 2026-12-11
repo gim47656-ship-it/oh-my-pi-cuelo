@@ -74,6 +74,7 @@ const completionArgsSchema = type({
 	prompt: "string>0",
 	// A tier name, a model role (`@role`), or a user-tagged model agent (`m<N>`); see {@link isCompletionTier}.
 	"model?": "string",
+	"effort?": "'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'",
 	"system?": "string",
 	"schema?": { "[string]": "unknown" },
 });
@@ -157,7 +158,7 @@ interface CompletionCandidate {
 }
 
 function reasoningForCandidate(
-	tier: CompletionTier,
+	tier: CompletionTier | undefined,
 	model: Model<Api>,
 	level?: ConfiguredThinkingLevel,
 	parent?: Pick<CompletionCandidate, "reasoning" | "disableReasoning">,
@@ -176,7 +177,7 @@ function reasoningForCandidate(
 		if (parent.disableReasoning) return { reasoning: undefined, disableReasoning: true };
 		return { reasoning: clampThinkingLevelForModel(model, parent.reasoning), disableReasoning: false };
 	}
-	const requested = reasoningForTier(tier, model);
+	const requested = reasoningForTier(tier ?? "default", model);
 	return {
 		reasoning: clampThinkingLevelForModel(model, requested),
 		disableReasoning: false,
@@ -633,6 +634,10 @@ export async function runEvalCompletion(
 	}
 	const journalRole = role;
 
+	const effectiveCandidates = parsed.effort === undefined ? candidates : candidates.map(candidate => ({
+		...candidate,
+		...reasoningForCandidate(tier, candidate.model, parsed.effort),
+	}));
 	return retainCompletionHandle("cmp", options, async (signal, attempts) => {
 		const rawBuffer = new RawSseDebugBuffer();
 		try {
@@ -642,7 +647,7 @@ export async function runEvalCompletion(
 				journalRole,
 				system,
 				schema,
-				candidates,
+				effectiveCandidates,
 				options.session,
 				signal,
 				attempts,

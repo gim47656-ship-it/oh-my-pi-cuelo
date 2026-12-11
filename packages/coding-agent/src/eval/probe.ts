@@ -30,6 +30,7 @@ export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
  * eval cell that triggered it.
  */
 export interface BackendProbeOptions {
+	scopeSession?: import("../tools").ToolSession;
 	/** Aborts the probe when the parent turn is cancelled. */
 	signal?: AbortSignal;
 	/** Wall-clock ceiling in ms; clamped to {@link DEFAULT_PROBE_TIMEOUT_MS}. */
@@ -156,7 +157,7 @@ export type CandidateProbeResult =
  */
 export async function probeCandidates(
 	candidates: ProbeCandidate[],
-	{ cwd, signal, timeoutMs }: BackendProbeOptions & { cwd: string },
+	{ cwd, signal, timeoutMs, scopeSession }: BackendProbeOptions & { cwd: string },
 ): Promise<CandidateProbeResult> {
 	const bound = Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS);
 	const deadline = Date.now() + bound;
@@ -174,9 +175,11 @@ export async function probeCandidates(
 			break;
 		}
 		try {
-			const probe = await runBoundedProbe(candidate.command, {
+			const scope = scopeSession ? await (await import("../exec/settings")).scopeFor(scopeSession) : undefined;
+			const wrapped = scope ? await (await scope.get()).launch(candidate.command,cwd,candidate.env) : undefined;
+			const probe = await runBoundedProbe(wrapped?.cmd ?? candidate.command, {
 				cwd,
-				env: candidate.env,
+				env: wrapped?.env ?? candidate.env,
 				signal,
 				timeoutMs: remaining,
 			});
