@@ -58,7 +58,7 @@ import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 // CUELO: sandbox runtime imports
-import { cfgSandboxEnabled } from "../exec/settings";
+import { cfgSandboxEnabled, cfgScopeWorkerEnabled } from "../exec/settings";
 import { prepareCueloSandboxEnv, checkCueloSandboxGit } from "@oh-my-pi/pi-utils/env";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
@@ -1151,6 +1151,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 	get description(): string {
 		const shellConfig = this.session.settings.getShellConfig();
+		const hasRead = this.session.isToolActive?.("read") === true;
 		const approvalPatternsActive =
 			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
 			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
@@ -1159,7 +1160,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
 			strictJobScope: !!this.session.strictJobScope,
 			timedPromotion: this.session.timedPromotion !== false,
-			autoBackgroundSeconds: FOREGROUND_WINDOW_MS / 1000,
+			foregroundSeconds: FOREGROUND_WINDOW_MS / 1000,
+			isWindows: process.platform === "win32",
+			hasRead,
+			scopedWorker: process.platform === "linux" && this.session.scopeMaker &&
+				cfgScopeWorkerEnabled.get(this.session.settings.grantAuthority()),
 			approvalPatternsActive,
 			allowCompoundCommands:
 				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
@@ -1168,7 +1173,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			hasMcpMount: this.#mcpEnabled,
 			hasPty: this.#ptyAvailable || this.#launchEnabled,
 			// The embedded shell's session env is the shell config env (see bash-executor).
-			builtins: shellBuiltins(shellConfig.env),
+			builtins: hasRead ? undefined : shellBuiltins(shellConfig.env),
 		});
 	}
 	/** Schema variant for the live `launch.enabled` setting, PTY availability, and `tools.maxTimeout`. */

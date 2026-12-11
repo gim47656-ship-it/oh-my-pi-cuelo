@@ -1,5 +1,6 @@
 /** Eval description options and `help://eval/<topic>` docs; a leaf so `read` serves them without the eval tool's graph. */
 import { prompt } from "@oh-my-pi/pi-utils";
+import { FOREGROUND_WINDOW_MS } from "../async/auto-background";
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
 import evalAgentsTopic from "../prompts/tools/eval-agents.md" with { type: "text" };
 import evalHelpersTopic from "../prompts/tools/eval-helpers.md" with { type: "text" };
@@ -52,6 +53,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		eagerDelegation: options.eagerDelegation ?? false,
 		waitTool: options.waitTool ?? true,
 		timedPromotion: options.timedPromotion ?? true,
+		foregroundSeconds: FOREGROUND_WINDOW_MS / 1000,
 		spawns: spawnPolicy.enabled,
 		spawnDefaultAgent: spawnPolicy.defaultAgent,
 		spawnAllowedAgentsText: spawnPolicy.allowedPromptText,
