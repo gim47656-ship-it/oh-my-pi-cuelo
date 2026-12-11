@@ -244,6 +244,21 @@ describe("AgentLifecycleManager", () => {
 			expect(["Cap-Busy", "Cap-Owed"].every(isLive)).toBe(true);
 		});
 
+		it("keeps pending background work live without consuming a cap slot", async () => {
+			const pending = Object.assign(makeSessionStub().session, { hasPendingParkWork: true });
+			adoptIdle("Cap-Pending", 1, pending);
+			adoptIdle("Cap-Old", 1);
+			adoptIdle("Cap-New", 1);
+			await flushAsync();
+			expect(registry.get("Cap-Old")?.status).toBe("parked");
+			expect(["Cap-Pending", "Cap-New"].every(isLive)).toBe(true);
+			await lifecycle.park("Cap-Pending");
+			expect(isLive("Cap-Pending")).toBe(true);
+			Object.assign(pending, { hasPendingParkWork: false });
+			await lifecycle.park("Cap-Pending");
+			expect(registry.get("Cap-Pending")?.status).toBe("parked");
+		});
+
 		it("a cap <= 0 never parks", async () => {
 			for (const id of ["Uncapped-A", "Uncapped-B", "Uncapped-C"]) adoptIdle(id, 0);
 			await flushAsync();

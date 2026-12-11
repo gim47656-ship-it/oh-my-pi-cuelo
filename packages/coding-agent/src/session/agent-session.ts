@@ -4560,6 +4560,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.isStreaming || this.#postPromptTasks.size > 0 || this.hasWakeAfterTurn();
 	}
 
+	/** Parking must preserve pending work even when it cannot wake this agent's next turn. */
+	get hasPendingParkWork(): boolean {
+		if (this.isRunActive) return true;
+		const manager = this.#asyncJobManager;
+		const agentId = this.#agentId;
+		if (!manager || !agentId) return false;
+		if (manager.hasPendingDeliveries({ ownerId: agentId })) return true;
+		const registry = this.#agentRegistry;
+		return manager.getRunningJobs().some(job =>
+			job.ownerId === agentId ||
+			job.agentId === agentId ||
+			(job.agentId !== undefined && registry?.awaits.blocksOn(job.agentId, agentId, 0) === true)
+		);
+	}
+
 	/**
 	 * Whether something besides the current turn starts this agent's next one: queued input
 	 * (steering, follow-up, IRC), a live service it owns, or a {@link wakeSources} entry. A

@@ -466,8 +466,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				const live = this.#registry.get(id);
 				if (live !== ref || !live.session || live.session !== session) return;
 				if (this.#adopted.get(id)?.ref !== ref) return;
-				// Do not park an idle row which still has work that can wake the session.
-				if (session.hasPendingWake) {
+				// CUELO: pending work can block parking without being able to wake the session.
+				if (session.ircWakesPending || session.hasPendingWake || session.hasPendingParkWork) {
 					this.#armTimer(id, adopted);
 					return;
 				}
@@ -952,8 +952,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	/**
 	 * Park the longest-idle agents until at most {@link #maxIdleAgents} adopted
-	 * agents remain idle with a live session. Agents already parking or still
-	 * owing IRC turns (parking would drop them) neither count nor get parked.
+	 * agents remain idle with a live session. Agents already parking or with
+	 * pending work neither count nor get parked.
 	 */
 	#enforceIdleCap(): void {
 		const cap = this.#maxIdleAgents;
@@ -962,8 +962,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		for (const entry of this.#adopted) {
 			const [id, adopted] = entry;
 			const ref = adopted.ref;
-			if (ref.status !== "idle" || !ref.session || ref.session.ircWakesPending) continue;
+			const session = ref.session;
+			if (ref.status !== "idle" || !session) continue;
 			if (this.#parks.has(id) || this.#registry.get(id) !== ref) continue;
+			if (session.ircWakesPending || session.hasPendingWake || session.hasPendingParkWork) continue;
 			idle.push(entry);
 		}
 		const excess = idle.length - cap;

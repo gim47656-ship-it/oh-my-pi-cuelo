@@ -134,6 +134,8 @@ export interface AgentSessionHandle {
 	 * job, live service or running subagent of its own that is not waiting on it).
 	 */
 	readonly hasPendingWake: boolean;
+	/** Pending work that must keep the session live, even if it will not wake the agent. */
+	readonly hasPendingParkWork: boolean;
 	/** Full message list, including custom message types. */
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */

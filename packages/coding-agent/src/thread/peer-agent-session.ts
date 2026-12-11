@@ -127,6 +127,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("hasPendingWake");
 	}
 
+	get hasPendingParkWork(): boolean {
+		return this.#field("hasPendingParkWork");
+	}
+
 	get messages(): AgentMessage[] {
 		return mainBridge().remote.callSync("readMessages", this);
 	}
