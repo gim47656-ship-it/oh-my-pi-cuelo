@@ -23,7 +23,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -169,14 +169,16 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 }
 
 /** HANSE: depth of a cold-revived subagent from its persisted parent chain; a top-level (`main`) parent ends the climb. */
-export function revivedTaskDepth(ref: { parentId?: string }, registry: AgentRegistry): number {
+export function revivedTaskDepth(ref: { parentId?: string }, registry: Pick<AgentRegistryApi, "get">): number {
 	let taskDepth = 1;
 	let parentId = ref.parentId;
 	const seen = new Set<string>();
-	while (parentId && parentId !== MAIN_AGENT_ID && registry.get(parentId)?.kind !== "main" && !seen.has(parentId)) {
+	while (parentId && parentId !== MAIN_AGENT_ID && !seen.has(parentId)) {
+		const parent = registry.get(parentId);
+		if (parent?.kind === "main") break;
 		seen.add(parentId);
 		taskDepth++;
-		parentId = registry.get(parentId)?.parentId;
+		parentId = parent?.parentId;
 	}
 	return taskDepth;
 }
