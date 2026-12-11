@@ -209,6 +209,21 @@ function formatEvalInputLanguage(value: string): string {
 	return value;
 }
 
+/**
+ * Turn a refusal raised before any cell entered a backend into an explicit
+ * error result. Throwing instead records `details: {}` (agent-loop catch),
+ * which reads exactly like an execution whose telemetry was never observed.
+ * The model-visible message is unchanged either way; only the record becomes
+ * explicit, and an aborted call keeps the runtime's own interrupt path.
+ */
+function evalRejectionResult(error: unknown): AgentToolResult<EvalToolDetails | undefined> {
+	const message = error instanceof Error ? error.message : String(error);
+	return toolResult<EvalToolDetails>({ executionObservation: "rejected", isError: true })
+		.content([{ type: "text", text: message }])
+		.error()
+		.done();
+}
+
 /** A backend status event with its configured thinking level resolved. */
 function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
 	const level = event.resolvedThinkingLevel;
@@ -294,12 +309,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	}
 
 	/** Only syntax not obvious from the field schema; filtered by enabled language. */
-	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
-		{
-			caption: "Load a script with spaces without echoing its source",
-			call: { language: "py", code: '%load "scripts/my setup.py"' },
-		},
-	];
+	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [];
 	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
 		const langs = new Set(this.#enabledLanguages());
 		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
@@ -345,6 +355,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		this.#proxyExecutor = options?.proxyExecutor;
 	}
 
+	earlierCallMatcher() {
+		return (call: Parameters<typeof OBSERVED_BY.exec>[0]) => call.name === "eval" || OBSERVED_BY.exec(call);
+	}
+
 	async execute(
 		toolCallId: string,
 		params: typeof evalSchema.infer,
@@ -366,7 +380,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				tool: "eval",
 				command: params.code,
 				source: params.code,
-				exitCode: result.isError ? 1 : 0,
+				exitCode: result.isError || result.details?.scriptError ? 1 : 0,
 				archive: readsArchive(result.details),
 			},
 			result,
@@ -410,7 +424,16 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				details: { language, languages: [language], notice },
 			});
 		}
-		const backend = await resolveBackend(session, language, { signal, timeoutMs: timeoutSec * 1000 });
+		// Backend resolution runs before any cell starts, so a refusal here is a
+		// confirmed pre-execution rejection rather than an unobserved execution.
+		// Aborts keep throwing: the runtime owns the interrupt path.
+		let backend: ExecutorBackend;
+		try {
+			backend = await resolveBackend(session, language, { signal, timeoutMs: timeoutSec * 1000 });
+		} catch (error) {
+			if (error instanceof ToolAbortError || signal?.aborted) throw error;
+			return evalRejectionResult(error);
+		}
 		const source = await prepareEvalSource(params, session, signal);
 		const sessionAbortController = new AbortController();
 		const cell: ResolvedEvalCell = {
@@ -437,7 +460,21 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			journal?: LineJournal,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
 			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, journal);
-			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
+			const tracked = session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
+			// Returning a result here is the observation, but only for a run that reached
+			// its own end: `#runCells` resolves with `isError` set when a cell errored or
+			// was cancelled, and an interrupted run may have started work whose status
+			// never reached the ledger. Those stay unset for readers, exactly like an
+			// execution that ends by throwing. A log that dropped events
+			// (`statusEventsElided`) is no longer the complete record either.
+			return tracked.then(result => {
+				const details = result.details;
+				if (details && !details.isError && !details.scriptError && details.executionObservation === undefined &&
+					!details.statusEventsElided && !details.cells?.some(cell => cell.statusEventsElided)) {
+					details.executionObservation = "observed";
+				}
+				return result;
+			});
 		};
 
 		const autoBgManager = session.asyncJobManager;
@@ -749,6 +786,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
+			const scriptError = failed && !result.cancelled && result.scriptError === true;
 			const aborted = failed && (result.cancelled || exitCode === undefined);
 			// The text around the log block: the timeout clamp notice and a cancelled cell's raw output (or "[aborted]")
 			// open the result, a nonzero exit's notice closes it.
@@ -790,11 +828,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const details = buildDetails(false);
 			// Transcripts draw changed files only after the settled cell.
 			Object.assign(details, await changes.details());
-			if (failed) details.isError = true;
+			if (failed && !scriptError) details.isError = true;
+			if (scriptError) details.scriptError = true;
 			return toolResult(details)
-				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
+				.content([{ type: "text", text: (scriptError ? "[script error] The script threw; the tool itself worked.\n" : "") + (notice ? `${notice}\n\n${outputText}` : outputText) }, ...images])
 				.truncationFromSummary(summary, { direction: "tail" })
-				.error(failed)
+				.error(failed && !scriptError)
 				.done();
 		} finally {
 			clearTimeout(updateTimer);

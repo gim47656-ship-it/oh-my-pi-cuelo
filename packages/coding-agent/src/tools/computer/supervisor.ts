@@ -18,10 +18,12 @@ import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors"
 import {
 	COMPUTER_WORKER_ARG,
 	type ComputerEscapeScope,
+	ComputerFrameReader,
 	type ComputerRunResult,
 	type ComputerSessionSnapshot,
 	type ComputerWorkerInbound,
 	type ComputerWorkerOutbound,
+	encodeComputerFrame,
 	type ControlVerdict,
 	ESCAPE_AFTER_CALL_MESSAGE,
 	ESCAPE_REFUSED_MESSAGE,
@@ -106,7 +108,14 @@ export interface ComputerEscapeStops {
 	forget(key: string): void;
 }
 
-const NATIVE_ESCAPE_STOPS: ComputerEscapeStops = { read: desktopEscapeStops, forget: forgetDesktopEscapeStops };
+const NATIVE_ESCAPE_STOPS: ComputerEscapeStops = {
+	// CUELO: a Windows host counts the user's Escape out of this process's reach (INTEROP_ESCAPE_STOPS); the larger count wins.
+	read: key => Math.max(desktopEscapeStops(key), INTEROP_ESCAPE_STOPS.get(key) ?? 0),
+	forget: key => {
+		INTEROP_ESCAPE_STOPS.delete(key);
+		forgetDesktopEscapeStops(key);
+	},
+};
 
 /** Creates an isolated computer worker handle. */
 export type ComputerWorkerFactory = () => ComputerWorkerHandle;
@@ -149,8 +158,140 @@ function wrapWorker(worker: Worker): ComputerWorkerHandle {
 
 let closesEventTapsAtExit = false;
 
+/** CUELO: names the Windows computer host executable a WSL CUELO runs through interop. */
+const WINDOWS_COMPUTER_HOST_ENV = "CUELO_WINDOWS_COMPUTER_HOST";
+/** Wait after closing the host's stdin before killing it; the host exits on EOF. */
+const INTEROP_TERMINATE_MS = 2_000;
+/** Wait for the exit status after the host closes its output, so the error names it. */
+const INTEROP_EXIT_AFTER_EOF_MS = 1_000;
+const INTEROP_STDERR_TAIL_CHARS = 2_000;
+/** CUELO: the physical-Escape stop counts the Windows host reported, by the key the supervisor gave its sessions. */
+const INTEROP_ESCAPE_STOPS = new Map<string, number>();
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * CUELO: runs the computer worker in a separate process speaking {@link encodeComputerFrame} frames on
+ * stdin/stdout. A WSL CUELO starts the Windows host executable this way through interop: only the
+ * parent's pipes connect the two (no port, no listener), and the host exits when its stdin closes. A
+ * spawn failure, an exited host, a closed pipe, or a corrupt frame surfaces once through `onError`, so
+ * the supervisor fails pending calls instead of waiting for them.
+ */
+export function spawnInteropComputerWorker(command: string[]): ComputerWorkerHandle {
+	let child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+	try {
+		child = Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+	} catch (error) {
+		throw new ToolError(`Cannot start the computer host ${command[0]}: ${errorText(error)}`);
+	}
+	const messageHandlers = new Set<(message: ComputerWorkerOutbound) => void>();
+	const errorHandlers = new Set<(error: Error) => void>();
+	let failure: Error | undefined;
+	let stderrTail = "";
+	const describe = (text: string): Error => {
+		const tail = stderrTail.trim();
+		return new Error(tail ? `${text}: ${tail}` : text);
+	};
+	const fail = (error: Error): void => {
+		if (failure) return;
+		failure = error;
+		for (const handler of [...errorHandlers]) handler(error);
+	};
+
+	void (async () => {
+		const decoder = new TextDecoder();
+		try {
+			for await (const chunk of child.stderr) {
+				const text = decoder.decode(chunk, { stream: true });
+				stderrTail = (stderrTail + text).slice(-INTEROP_STDERR_TAIL_CHARS);
+				logger.debug("Computer host stderr", { text });
+			}
+		} catch {
+			// stderr only feeds diagnostics; the exit and stdout paths report the failure.
+		}
+	})();
+	void (async () => {
+		const reader = new ComputerFrameReader();
+		try {
+			for await (const chunk of child.stdout) {
+				let messages: unknown[];
+				try {
+					messages = reader.push(chunk);
+				} catch (error) {
+					child.kill(9);
+					fail(describe(`Computer host sent an unreadable frame (${errorText(error)}); rebuild the host for this CUELO build`));
+					return;
+				}
+				for (const message of messages) {
+					// The host is built from this core's protocol, exactly like a Worker entry.
+					const outbound = message as ComputerWorkerOutbound;
+					const hostEscape = (outbound as { hostEscape?: { key: string; stops: number } }).hostEscape;
+					if (hostEscape) INTEROP_ESCAPE_STOPS.set(hostEscape.key, hostEscape.stops);
+					for (const handler of [...messageHandlers]) handler(outbound);
+				}
+			}
+		} catch (error) {
+			fail(describe(`Computer host output failed: ${errorText(error)}`));
+			return;
+		}
+		const exited = await Promise.race([child.exited.then(() => true), Bun.sleep(INTEROP_EXIT_AFTER_EOF_MS).then(() => false)]);
+		if (!exited) fail(describe("Computer host closed its output"));
+	})();
+	void child.exited.then(code => fail(describe(`Computer host exited (${code ?? child.signalCode})`)));
+
+	return {
+		send(message) {
+			if (failure) throw failure;
+			// A non-cloneable message throws here, before any byte is written, exactly like postMessage.
+			const frame = encodeComputerFrame(message);
+			try {
+				child.stdin.write(frame);
+				const flushed = child.stdin.flush();
+				if (flushed instanceof Promise) flushed.catch(error => fail(describe(`Computer host input closed: ${errorText(error)}`)));
+			} catch (error) {
+				const closed = describe(`Computer host input closed: ${errorText(error)}`);
+				fail(closed);
+				throw closed;
+			}
+		},
+		onMessage(handler) {
+			messageHandlers.add(handler);
+			return () => {
+				messageHandlers.delete(handler);
+			};
+		},
+		onError(handler) {
+			errorHandlers.add(handler);
+			const early = failure;
+			if (early) queueMicrotask(() => handler(early));
+			return () => {
+				errorHandlers.delete(handler);
+			};
+		},
+		async terminate() {
+			try {
+				await child.stdin.end();
+			} catch {
+				// Already closed: the host has its EOF.
+			}
+			const deadline = Promise.withResolvers<boolean>();
+			const timer = setTimeout(() => deadline.resolve(false), INTEROP_TERMINATE_MS);
+			const exited = await Promise.race([child.exited.then(() => true), deadline.promise]);
+			clearTimeout(timer);
+			if (!exited) child.kill(9);
+		},
+	};
+}
+
 /** Spawns the computer worker through the active CLI host when available. */
 export function spawnComputerWorker(): ComputerWorkerHandle {
+	// CUELO: a WSL CUELO drives the Windows desktop through the host executable named by
+	// CUELO_WINDOWS_COMPUTER_HOST. Linux only; without the variable nothing changes, and a host
+	// failure is reported, never replaced by the Linux (WSLg) desktop.
+	const windowsHost = process.platform === "linux" ? process.env[WINDOWS_COMPUTER_HOST_ENV]?.trim() : undefined;
+	if (windowsHost) return spawnInteropComputerWorker([windowsHost]);
 	if (!closesEventTapsAtExit) {
 		closesEventTapsAtExit = true;
 		// A macOS event tap the worker's session still holds when this process dies makes WindowServer deliver the

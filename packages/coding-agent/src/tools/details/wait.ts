@@ -17,6 +17,7 @@ export type CoordinationOp = "send" | "wait" | "cancel";
 
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
+	toolResultDetails?: unknown;
 	id: string;
 	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";

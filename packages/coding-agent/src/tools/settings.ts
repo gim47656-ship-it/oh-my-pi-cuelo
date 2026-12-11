@@ -1013,10 +1013,11 @@ export const cfgArchiveEnabled = register({
 	},
 });
 
+// CUELO: selective commit stays off unless config turns it on; commits go through git_finalize.
 export const cfgCommitEnabled = register({
 	id: "commit.enabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "tools",
 		group: "Available Tools",
@@ -1387,7 +1388,7 @@ export const cfgAsyncWidgets = register({
 /**
  * `wait.idleTimeout`: how long a wait on the caller's own background jobs or services blocks with
  * nothing new before it returns a still-running snapshot. `ladder` uses the wait tool's built-in
- * windows, a duration one fixed window (milliseconds), `none` no window at all.
+ * cache-aware window, a duration one fixed window (milliseconds), `none` no window at all.
  */
 export type WaitIdleTimeout = "ladder" | "none" | number;
 
@@ -1420,9 +1421,9 @@ export const cfgWaitIdleTimeout = register({
 		group: "Execution",
 		label: "Wait Idle Timeout",
 		description:
-			"How long `wait` blocks on the agent's own background jobs and services with nothing new before it returns a still-running snapshot. Ladder: 5s, then 4m for back-to-back waits. A duration: that one window every time. None: only a finished job or service, a message, steering, or an interrupt ends it. Waits for a reply keep the ladder",
+			"How long `wait` blocks on the agent's own background jobs and services before showing a still-running snapshot. Default: 4m, or longer to follow the prompt cache lifetime. A duration: that one window every time. None: only news or an interrupt ends it. Waits for a reply keep the cache-aware window.",
 		options: [
-			{ value: "ladder", label: "Ladder", description: "Default; 5s, then 4m back-to-back" },
+			{ value: "ladder", label: "Cache-aware", description: "Default; 4m or longer depending on the prompt cache lifetime" },
 			{ value: "1m", label: "1 minute" },
 			{ value: "5m", label: "5 minutes" },
 			{ value: "15m", label: "15 minutes" },

@@ -25,6 +25,7 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	type ToolLoadMode,
+	toolResultDidNotSucceed,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
@@ -472,7 +473,7 @@ export async function dispatchToolCommand(
 				}
 			: undefined;
 		const result = await executable.execute(toolCallId, validated, signal, innerOnUpdate, executionContext);
-		return { result, dispatch: { ...dispatch, exitCode: result.isError ? 1 : 0, inner: result.details } };
+		return { result, dispatch: { ...dispatch, exitCode: toolResultDidNotSucceed(result) ? 1 : 0, inner: result.details } };
 	} catch (error) {
 		if (
 			error instanceof ToolAbortError ||

@@ -385,6 +385,7 @@ export interface ToolSession {
 	/** Get Mnemopi runtime state for this agent session. */
 	getMnemopiSessionState?: () => MnemopiSessionState | undefined;
 	/** Agent identity used for IRC routing. Returns the registry id (e.g. "Main", "AuthLoader"). */
+	scopeMaker?: boolean;
 	getAgentId?: () => string | null;
 	/** Owning session identity for operations that change a live agent's state. */
 	getAgentSession?: () => AgentSessionHandle | undefined;
@@ -398,10 +399,16 @@ export interface ToolSession {
 	getToolByName?: (name: string) => AgentTool | undefined;
 	/** Look up an enabled tool through the eval bridge's normal permission pipeline. */
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
+	/** Wrap a manager MCP tool with the direct-call gates for eval's mcp prelude; never registers or activates it. */
+	wrapMCPToolForEval?: (tool: import("../extensibility/custom-tools/types").CustomTool) => AgentTool | undefined;
+	/** Connect a deferred per-request MCP server for eval without exposing its tools to the model. */
+	connectMCPServerForEval?: (name: string, signal?: AbortSignal) => Promise<void>;
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
 	getAdvertisedEvalToolNames?: () => readonly string[];
+	/** Names currently authorized for invocation through the eval bridge. */
+	getEvalBridgeToolNames?: () => readonly string[];
 	/** Return whether a built-in tool is active in this turn's tool set. */
 	isToolActive?: (name: string) => boolean;
 	/** Update the active built-in tool predicate when a session changes tools mid-run. */

@@ -32,7 +32,7 @@ export interface BashToolDetails {
 	wallTimeMs?: number;
 	/** False when no wall-time footer was emitted; absent on older results. */
 	wallTimeNoticeEmitted?: boolean;
-	/** Exit code of a command that ran to completion but failed (non-zero). */
+	/** Exit code of a completed command whenever the runtime observed one (0 included). */
 	exitCode?: number;
 	/** True when the command was killed by its timeout deadline (not a failure). */
 	timedOut?: boolean;
@@ -127,7 +127,7 @@ export function formatChangesOmitted(count: number): string {
 
 /** Formats the model-facing command exit status notice. */
 export function formatExitCodeNotice(exitCode: number): string {
-	return `[exit code ${exitCode}]`;
+	/* CUELO answer-status footer */ return `Command exited with code ${exitCode}`;
 }
 
 /** Shell arguments used to build a command preview. */

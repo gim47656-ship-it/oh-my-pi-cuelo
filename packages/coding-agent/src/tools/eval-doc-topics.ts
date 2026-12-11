@@ -1,6 +1,6 @@
 /** Eval description options and `help://eval/<topic>` docs; a leaf so `read` serves them without the eval tool's graph. */
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { EvalPreludeDefinition } from "../eval/preludes";
+import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
 import evalAgentsTopic from "../prompts/tools/eval-agents.md" with { type: "text" };
 import evalHelpersTopic from "../prompts/tools/eval-helpers.md" with { type: "text" };
 import evalJudgeTopic from "../prompts/tools/eval-judge.md" with { type: "text" };
@@ -65,7 +65,12 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 
 /** `help://eval/<topic>` docs: `judge`, `helpers`, `agents` (when spawning is allowed), and one per enabled prelude. */
 export function getEvalDocTopics(options: EvalToolDescriptionOptions = {}): Record<string, string> {
-	const context = evalTemplateContext(options);
+	// CUELO: optional inventories belong to the existing helpers topic.
+	const context = {
+		...evalTemplateContext(options),
+		toolNames: options.toolNames,
+		preludeSummaries: (options.preludes ?? []).map(prelude => ({ name: prelude.name, summary: evalPreludeSummary(prelude) })),
+	};
 	const topics: Record<string, string> = {
 		judge: prompt.render(evalJudgeTopic, context),
 		helpers: prompt.render(evalHelpersTopic, context),

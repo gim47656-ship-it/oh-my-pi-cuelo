@@ -1,3 +1,4 @@
+import { deserialize, serialize } from "bun:jsc";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { CaptureRegion, DesktopCapabilities, DesktopScreenState } from "@oh-my-pi/pi-natives";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -193,4 +194,79 @@ export interface ComputerWorkerTransport {
 	send(message: ComputerWorkerOutbound, transfer?: Bun.Transferable[]): void;
 	onMessage(handler: (message: ComputerWorkerInbound) => void): () => void;
 	close(): void;
+}
+
+/**
+ * CUELO: stdio framing for a computer worker hosted in another process (a WSL CUELO driving the
+ * Windows host executable through interop). Each frame is the "CMP1" magic, a big-endian u32 body
+ * length, and a Bun structured-clone body, so values cross exactly as through Worker postMessage.
+ * A wrong magic or an unreadable body throws: the stream is corrupt and the reader fails closed
+ * instead of guessing where the next frame starts.
+ */
+const COMPUTER_FRAME_MAGIC = 0x434d5031;
+const COMPUTER_FRAME_HEADER_BYTES = 8;
+
+/** Encodes one worker message as a stdio frame; a non-cloneable message throws like postMessage. */
+export function encodeComputerFrame(message: ComputerWorkerInbound | ComputerWorkerOutbound): Uint8Array {
+	const body = new Uint8Array(serialize(message));
+	const frame = new Uint8Array(COMPUTER_FRAME_HEADER_BYTES + body.byteLength);
+	const view = new DataView(frame.buffer);
+	view.setUint32(0, COMPUTER_FRAME_MAGIC);
+	view.setUint32(4, body.byteLength);
+	frame.set(body, COMPUTER_FRAME_HEADER_BYTES);
+	return frame;
+}
+
+/** Reassembles frames from stdio chunks. After a throw the stream is corrupt; drop the reader. */
+export class ComputerFrameReader {
+	#chunks: Uint8Array[] = [];
+	#buffered = 0;
+
+	/** Adds one chunk and returns every message it completes, in order. */
+	push(chunk: Uint8Array): unknown[] {
+		this.#chunks.push(chunk);
+		this.#buffered += chunk.byteLength;
+		const messages: unknown[] = [];
+		while (this.#buffered >= COMPUTER_FRAME_HEADER_BYTES) {
+			const header = this.#read(COMPUTER_FRAME_HEADER_BYTES);
+			const view = new DataView(header.buffer, header.byteOffset, COMPUTER_FRAME_HEADER_BYTES);
+			if (view.getUint32(0) !== COMPUTER_FRAME_MAGIC) throw new Error("computer frame stream is corrupt: bad magic");
+			const length = view.getUint32(4);
+			if (this.#buffered < COMPUTER_FRAME_HEADER_BYTES + length) break;
+			const frame = this.#read(COMPUTER_FRAME_HEADER_BYTES + length);
+			this.#drop(COMPUTER_FRAME_HEADER_BYTES + length);
+			messages.push(deserialize(frame.subarray(COMPUTER_FRAME_HEADER_BYTES)));
+		}
+		return messages;
+	}
+
+	/** The first `size` buffered bytes: a view when one chunk holds them, else one copy. */
+	#read(size: number): Uint8Array {
+		const first = this.#chunks[0]!;
+		if (first.byteLength >= size) return first.subarray(0, size);
+		const bytes = new Uint8Array(size);
+		let filled = 0;
+		for (const chunk of this.#chunks) {
+			const take = Math.min(chunk.byteLength, size - filled);
+			bytes.set(chunk.subarray(0, take), filled);
+			filled += take;
+			if (filled === size) break;
+		}
+		return bytes;
+	}
+
+	#drop(size: number): void {
+		this.#buffered -= size;
+		let left = size;
+		while (left > 0) {
+			const chunk = this.#chunks[0]!;
+			if (chunk.byteLength <= left) {
+				this.#chunks.shift();
+				left -= chunk.byteLength;
+			} else {
+				this.#chunks[0] = chunk.subarray(left);
+				left = 0;
+			}
+		}
+	}
 }

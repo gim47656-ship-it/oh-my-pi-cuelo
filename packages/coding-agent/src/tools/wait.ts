@@ -17,7 +17,7 @@ import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { typ
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { collectElapsedTails, type ElapsedTails, tailCursors } from "../async/wait-output";
-import { buildJobResult, describeEvictedJob, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
+import { buildJobResult, describeEvictedJob, runningAgentsOutsideJobs, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
 import {
 	hasLiveOwnedService,
 	listServicesTolerant,
@@ -37,30 +37,13 @@ import { throwIfAborted } from "./tool-errors";
 import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
 const waitSchema = type({});
-/**
- * Windows (ms) a blocking wait gives its first wake before it returns with
- * nothing new under `wait.idleTimeout: ladder` (the default; a job or service
- * wait otherwise takes the configured window, or none, every time; a reply or
- * parent wait always takes these). The first idle wait hands the agent its turn back early while
- * work warms up; a back-to-back idle wait means it has nothing else to do, so
- * it takes the top window, and keeps taking it while the waits stay
- * back-to-back. The first wait also skips the floor for a job that already
- * spent its foreground window, or for a job in the top-level interactive session.
- * Every idle return re-reads the whole prompt, and each one is a
- * request. Without a known prompt-cache lifetime, the top window stays inside
- * the shortest (5-minute) prompt-cache lifetime; when the session tracks a
- * longer cache lifetime (see {@link waitTopMs}), both job/service waits and
- * reply/parent waits stretch to `ttlMs - margin` (capped at 30m) so idle
- * returns still hit a warm cache with far fewer requests per hour of waiting
- * (live job progress still streams to the UI via `onUpdate` every 500ms).
- */
-const WAIT_SHORT_MS = 5_000;
+/** Default wait window when the caller has no known prompt-cache lifetime. */
 const WAIT_TOP_MIN_MS = 4 * 60_000;
 /** How long before its cache entry expires a wait's top window returns. */
 const WAIT_CACHE_MARGIN_MS = 60_000;
 /** Longest top window of a wait, whatever the cache lifetime. */
 const WAIT_TOP_MAX_MS = 30 * 60_000;
-/** A gap this long since the last idle wait returned means the agent worked in between: the ladder restarts at the floor. */
+/** A gap this long between idle waits ends the consecutive-wait streak. */
 const WAIT_LADDER_RESET_MS = 60_000;
 /** After one watched job settles, keep collecting briefly so near-simultaneous completions share one wait result. */
 const WAIT_SETTLE_WINDOW_MS = 1500;
@@ -92,7 +75,7 @@ interface IdleStreak {
 interface IdleSpan {
 	ms: number;
 	topMs: number;
-	kind: "short" | "long" | "fixed";
+	kind: "long" | "fixed";
 }
 
 interface WaitMessaging {
@@ -291,7 +274,6 @@ function elapsedReport(
 		what,
 		duration: formatDuration(span.ms),
 		blocking: blocking.length > 0 ? idList(blocking) : "",
-		short: span.kind === "short",
 		endTurn,
 		watchedOnly,
 		top: formatDuration(span.topMs),
@@ -382,6 +364,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		return this.#description;
 	}
 
+	earlierCallMatcher() {
+		return everyCall;
+	}
+
 	async execute(
 		_toolCallId: string,
 		_params: typeof waitSchema.infer,
@@ -469,7 +455,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// wait watched it) is exactly what this wait is for: return it now.
 		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
 		if (manager && undelivered.length > 0) {
-			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
+			// Same roster source as `read proc://`: the 6th argument (`agents`);
+			// the 5th stays the empty cancel-outcome list.
+			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], runningAgentsOutsideJobs(this.session), {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
 			});
@@ -564,7 +552,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			});
 		manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && jobs.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, jobs);
+		const span = this.#idleSpan(replyWait, jobs);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -750,7 +738,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			}
 			if (manager && jobs.length > 0) {
 				const liveJobs = watchedJobs();
-				const result = buildJobResult(this.session, manager, "wait", liveJobs, [], [], {
+				// A job-backed wait result must not hide a running agent with no job row.
+				const result = buildJobResult(this.session, manager, "wait", liveJobs, [], runningAgentsOutsideJobs(this.session), {
 					startedAtMs,
 					settledAtEntry,
 					elapsedTails:
@@ -829,21 +818,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 * parent wait always takes the ladder, since it also ends once no agent asked
 	 * can still answer.
 	 */
-	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined, jobs: readonly AsyncJob[]): IdleSpan | undefined {
+	#idleSpan(replyWait: boolean, jobs: readonly AsyncJob[]): IdleSpan | undefined {
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout, kind: "fixed" };
 
-		// Spend every watched credit on admission, even if a streak or endTurn already makes the wait long.
-		let tookCredit = false;
+		// Consume the watched jobs' foreground credit; CUELO always takes the long window anyway.
 		for (const job of jobs) {
-			if (job.foregroundWindowSpent !== true) continue;
-			job.foregroundWindowSpent = false;
-			tookCredit = true;
+			if (job.foregroundWindowSpent === true) job.foregroundWindowSpent = false;
 		}
-		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
-		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };
+		return { ms: topMs, topMs, kind: "long" };
 	}
 
 	/**
