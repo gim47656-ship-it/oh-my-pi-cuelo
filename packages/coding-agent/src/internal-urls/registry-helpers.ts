@@ -11,6 +11,7 @@ import { type AgentRef, AgentRegistry, type AgentRegistryApi, agentTranscriptSto
 import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
+import type { ToolSession } from "../tools";
 import type { ResolveContext } from "./types";
 
 /**
@@ -38,15 +39,24 @@ export function isInArtifactsTree(dir: string, rootDir: string): boolean {
 	return resolved === root || resolved.startsWith(root + path.sep);
 }
 
-const extraArtifactsDirs = new Set<string>();
+const extraArtifactsDirs = new Map<string, { registry: AgentRegistryApi; root: string } | undefined>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
 const MAX_SCAN_DEPTH = 8;
 
-export function registerArtifactsDir(dir: string): () => void {
-	extraArtifactsDirs.add(dir);
+export function registerArtifactsDir(dir: string, session?: Pick<ToolSession, "agentRegistry" | "getAgentId">): () => void {
+	const registry = session?.agentRegistry ?? AgentRegistry.global();
+	const root = callerRootId(registry, session);
+	extraArtifactsDirs.set(dir, root === undefined ? undefined : { registry, root });
 	return () => {
 		extraArtifactsDirs.delete(dir);
 	};
+}
+
+/** Unattributed process-global registrations are never visible to identified unsaved roots. */
+export function* registeredArtifactDirsForRoot(registry: AgentRegistryApi, root: string): Iterable<string> {
+	for (const [dir, owner] of extraArtifactsDirs) {
+		if (owner?.registry === registry && owner.root === root) yield dir;
+	}
 }
 
 export function resetRegisteredArtifactDirsForTests(): void {
@@ -88,7 +98,7 @@ export function artifactsDirsFromRegistry(options?: {
 		addDir(ref.session?.sessionManager?.getArtifactsDir());
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
-	for (const dir of extraArtifactsDirs) addDir(dir);
+	for (const dir of extraArtifactsDirs.keys()) addDir(dir);
 	return dirs;
 }
 

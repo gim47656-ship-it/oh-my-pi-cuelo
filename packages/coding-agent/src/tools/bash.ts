@@ -88,7 +88,7 @@ import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
 import { scopeFor } from "../exec/settings";
-import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
+import { type BashInteractiveResult, interactiveBashSandbox, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
@@ -1387,21 +1387,33 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			mounts: string;
 		},
 	): Promise<BashInteractiveResult> {
+		const scopedPty = await scopeFor(this.session);
+		const sandbox = interactiveBashSandbox(this.session.settings, run.hostCwd, scopedPty !== undefined);
 		const seed = await this.#sessionSeed(run.sessionId, run.hostCwd, run.signal);
 		const script = run.mounts + seed.script;
-		const scopedPty = await scopeFor(this.session);
-		const source = script ? path.join(os.tmpdir(), `omp-shell-seed-${crypto.randomUUID()}.sh`) : undefined;
+		const source = script && !scopedPty
+			? path.join(sandbox ? "/tmp" : os.tmpdir(), `omp-shell-seed-${crypto.randomUUID()}.sh`)
+			: undefined;
 		// Set from the pty's start callback; a holder keeps the type from narrowing to `undefined`.
 		const board: { entry?: BoardEntry } = {};
 		try {
-			if (source !== undefined) await fs.promises.writeFile(source, script, { mode: 0o600 });
-			return await runInteractiveBashPty(ui, {
+			if (source !== undefined && !sandbox) await fs.promises.writeFile(source, script, { mode: 0o600 });
+			const child = shellProcessCommand({
+				command: scopedPty ? `${script}\n${run.command}` : run.command,
+				source,
+				cwd: run.urlCwd,
+			});
+			const env = { ...seed.env, ...run.sessionEnv };
+			const prepared = sandbox ? sandbox(child, env, source ? { file: source, script } : undefined) : { ...child, env };
+			const launch = scopedPty
+				? await (await scopedPty.get()).launch([prepared.application, ...prepared.args], run.hostCwd, prepared.env)
+				: { cmd: [prepared.application, ...prepared.args], cwd: run.hostCwd, env: prepared.env };
+			const result = await runInteractiveBashPty(ui, {
 				command: run.sanitizeOutput?.(run.command) ?? run.command,
-				...(scopedPty ? await (async () => {
-					const child=shellProcessCommand({command:script+"\n"+run.command,cwd:run.urlCwd});
-					const launch=await (await scopedPty.get()).launch([child.application,...child.args],run.hostCwd,{...seed.env,...run.sessionEnv});
-					return {application:launch.cmd[0],args:launch.cmd.slice(1),cwd:launch.cwd,env:launch.env};
-				})() : {...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),cwd:run.hostCwd,env:{...seed.env,...run.sessionEnv}}),
+				application: launch.cmd[0],
+				args: launch.cmd.slice(1),
+				cwd: launch.cwd,
+				env: launch.env,
 				timeoutMs: run.timeoutMs,
 				signal: run.signal,
 				allocateArtifact: this.session.allocateOutputArtifact,
@@ -1416,10 +1428,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 				},
 			});
+			if (sandbox) result.output += checkCueloSandboxGit(run.hostCwd);
+			return result;
 		} finally {
 			// Resolves only after the pty program exited.
 			board.entry?.dispose();
-			if (source !== undefined) await fs.promises.rm(source, { force: true });
+			if (source !== undefined && !sandbox) await fs.promises.rm(source, { force: true });
 		}
 	}
 

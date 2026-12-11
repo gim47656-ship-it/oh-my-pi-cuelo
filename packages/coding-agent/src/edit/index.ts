@@ -1104,8 +1104,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	 * on the session store. Undefined, and the probes use the session store, when that cannot be
 	 * guaranteed: a non-text payload, an internal URL or home-relative target (native resolves those
 	 * elsewhere), a header tag the session store does not hold, a copy that mints another tag or other
-	 * seen lines, or a first rejected file that is not among the copied paths. CUT/PUT registers from
-	 * earlier calls are not copied (the store has no API for them).
+	 * seen lines, a first rejected file that is not among the copied paths, or a named `PUT` that
+	 * may need a register from a previous call (the store has no API to copy those registers).
 	 */
 	#seenLineProbeStore(
 		params: EditParams,
@@ -1115,6 +1115,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	): { store: EditStore; snapshots: [string, string][] } | undefined {
 		const input = (params as { input?: unknown }).input;
 		if (typeof input !== "string" || authored.some(target => target.startsWith("~") || extractUriScheme(target) !== undefined)) return undefined;
+		if (/^[^\S\r\n]*PUT[^\S\r\n]+[^\r\n]*@/m.test(input)) return undefined;
 		const cwd = this.session.cwd;
 		const named = new Map<string, Set<string>>();
 		for (const match of input.matchAll(/^\[([^\]\n#]+)#([0-9A-Fa-f]{4})\]/gm)) {

@@ -556,18 +556,17 @@ class Cascade {
 		}
 		ranking.read = selected.map(node => entries[node]!.rel);
 		const { hits, timeout, files } = await this.#readAndVerify(selected, entries, nameScore, keywords, weights, singleFile, deadlineHit);
+		const baselineUnavailable = this.stats.failed > 0 && this.stats.failed === this.stats.requests;
 		if (!singleFile) await this.#hierarchy(entries, outside, nameScore, keywords, weights, hits);
 		hits.sort((a, b) => b.contentScore - a.contentScore);
 		const threshold = this.#options.threshold ?? THRESHOLD;
 		const { requests, failed } = this.stats;
 		const coverage: FindCoverage =
 			failed > 0 && failed === requests ? "unavailable" : failed > 0 || timeout ? "partial" : "complete";
-		// Every judge request failed, or the deadline fired before any hit was
-		// verified, but the lexical pass already read the strongest files and
-		// cut keyword windows: surface those literal matches so the caller need
-		// not re-run the search with grep.
+		// A successful folder judgment alone does not rank any baseline file.
+		// Surface literal matches if those judgments failed and hierarchy found no hit.
 		const lexicalFallback =
-			coverage === "unavailable" || (timeout !== undefined && hits.length === 0)
+			hits.length === 0 && (baselineUnavailable || coverage === "unavailable" || timeout !== undefined)
 				? fallbackMatches(files, entries, keywords)
 				: [];
 		return { hits, coverage, threshold, keywords, stats: this.stats, ranking, timeout, lexicalFallback };

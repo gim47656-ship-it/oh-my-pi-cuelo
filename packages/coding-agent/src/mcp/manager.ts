@@ -999,6 +999,7 @@ export class MCPManager implements MCPManagerApi {
 	 * Connect only the named deferred servers and wait until their handshakes settle. Unknown names
 	 * are ignored. An already-aborted signal starts nothing; an abort mid-handshake drops the servers
 	 * not yet connected and restores them as deferred candidates, so no late connection survives.
+	 * A failed handshake remains selectable on a later request rather than retrying on its own.
 	 */
 	async connectDeferred(names: readonly string[], signal?: AbortSignal): Promise<MCPLoadResult> {
 		const snapshot = (): MCPLoadResult => ({
@@ -1019,7 +1020,12 @@ export class MCPManager implements MCPManagerApi {
 			if (entry.source) sources[name] = entry.source;
 			this.#selectionConnected.add(name);
 		}
-		const connect = this.connectServers(configs, sources, this.#discoverOptions?.onStatus, 0);
+		const connect = this.connectServers(configs, sources, this.#discoverOptions?.onStatus, 0).then(result => {
+			for (const [name, entry] of entries) {
+				if (result.errors.has(name) && this.#selectionConnected.delete(name)) this.#deferredServers.set(name, entry);
+			}
+			return result;
+		});
 		if (!signal) return connect;
 		const { promise: aborted, resolve } = Promise.withResolvers<"aborted">();
 		const onAbort = () => resolve("aborted");
@@ -1209,7 +1215,7 @@ export class MCPManager implements MCPManagerApi {
 		const connectionTasks: ConnectionTask[] = [];
 
 		for (const [name, config] of Object.entries(configs)) {
-			this.#deferredServers.delete(name);
+			const selectionConnect = this.#deferredServers.delete(name) && this.#selectionConnected.has(name);
 			this.#startupServers.add(name);
 			// Connecting a server by name (`/mcp enable`) ends its built-in drop.
 			this.#builtinDrops.delete(name);
@@ -1352,7 +1358,7 @@ export class MCPManager implements MCPManagerApi {
 					if (allowBackgroundLogging && !reportedErrors.has(name)) {
 						logger.error("MCP tool load failed", { path: `mcp:${name}`, error: message });
 					}
-					if (error instanceof MCPConnectionTimeoutError) {
+					if (!selectionConnect && error instanceof MCPConnectionTimeoutError) {
 						notify({ type: "reconnecting", serverName: name });
 						const stopForwarding = onStatus
 							? this.addConnectionStatusListener(event => {

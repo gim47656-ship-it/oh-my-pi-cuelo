@@ -717,7 +717,7 @@ async function leaseArtifacts(
 		`${invocationKind === "eval" ? "omp-eval-agent" : "omp-task"}-${Snowflake.next()}`,
 	);
 	await fs.mkdir(artifactsDir, { recursive: true });
-	return { sessionFile: null, artifactsDir, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
+	return { sessionFile: null, artifactsDir, temporary: true, unregister: registerArtifactsDir(artifactsDir, session) };
 }
 
 /**

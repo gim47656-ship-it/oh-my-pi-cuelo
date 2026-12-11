@@ -25,6 +25,7 @@ import {
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { phasesToMarkdown } from "../../src/tools/todo";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../../src/ui/transcript/tool-block";
 import { toolCall } from "../helpers/tool-text";
 
@@ -130,6 +131,21 @@ describe("markdownToPhases (/todo edit)", () => {
 			{ content: "second", status: "pending" },
 			{ content: "third", status: "in_progress" },
 		]);
+	});
+
+	it("round-trips the exact multiline task text used as a dependency", () => {
+		const phases: TodoPhase[] = [{
+			name: "Work",
+			tasks: [
+				{ content: "A", status: "completed" },
+				{ content: "B  \npart", status: "completed", dependsOn: ["A"] },
+				{ content: "C", status: "in_progress", dependsOn: ["B  \npart"] },
+			],
+		}];
+		const parsed = markdownToPhases(phasesToMarkdown(phases));
+		expect(parsed.errors).toEqual([]);
+		expect(parsed.phases).toEqual(phases);
+		expect(nextActionableTask(parsed.phases)?.content).toBe("C");
 	});
 });
 

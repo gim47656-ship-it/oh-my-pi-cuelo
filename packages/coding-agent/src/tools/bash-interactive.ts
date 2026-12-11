@@ -15,7 +15,7 @@ import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 // CUELO: sandbox runtime imports
 import * as path from "node:path";
 import { cfgSandboxEnabled } from "../exec/settings";
-import { prepareCueloSandboxEnv, checkCueloSandboxGit } from "@oh-my-pi/pi-utils/env";
+import { prepareCueloSandboxEnv } from "@oh-my-pi/pi-utils/env";
 import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
 import { sheetView } from "../ui/overlays/sheet";
 
@@ -95,6 +95,31 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 	};
 }
 
+/** Wrap the real shell-worker argv, never the redacted console title. */
+export function interactiveBashSandbox(settings: Settings, cwd: string, scoped: boolean) {
+	if (process.platform !== "linux") return undefined;
+	const force = cfgSandboxEnabled.get(settings);
+	const { shell, env } = settings.getShellConfig();
+	const application = force ? path.join(settings.getAgentDir(), "sandbox/bash") : shell;
+	if (!/[/\\]sandbox[/\\]bash$/.test(application)) return undefined;
+	// A directory scope disables nested user namespaces. Never drop either requested boundary.
+	if (scoped) throw new Error("Interactive Bash cannot combine the CUELO sandbox with a Maker scope.");
+	return (child: { application: string; args: string[] }, exports: Record<string, string>, seed?: { file: string; script: string }) => ({
+		application,
+		args: [
+			"-c",
+			// The sandbox overlays /tmp. Recreate the snapshot there before the embedded shell opens it.
+			// umask 077 stays inside the subshell: it protects the seed file, not the user's command.
+			seed ? '(umask 077; set -C; printf "%s" "$1" > "$2") || exit 126; shift 2; exec "$@"' : 'exec "$@"',
+			"cuelo-pty",
+			...(seed ? [seed.script, seed.file] : []),
+			child.application,
+			...child.args,
+		],
+		env: prepareCueloSandboxEnv(exports, cwd, settings.getAgentDir(), env.HOME ?? process.env.HOME ?? "", force),
+	});
+}
+
 /** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
 export async function runInteractiveBashPty(
 	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
@@ -114,10 +139,6 @@ export async function runInteractiveBashPty(
 	},
 ): Promise<BashInteractiveResult> {
 	const settings = await Settings.init();
-	const forceSandbox = process.platform === "linux" && cfgSandboxEnabled.get(settings);
-	const { shell: configuredShell, env: shellEnv } = settings.getShellConfig();
-	const resolvedShell = forceSandbox ? path.join(settings.getAgentDir(), "sandbox/bash") : configuredShell;
-	const sandbox = process.platform === "linux" && /[/\\]sandbox[/\\]bash$/.test(resolvedShell);
 	const graphics = new TerminalGraphicsDecoder();
 	const newlines = new StreamNewlineNormalizer();
 	const sink = new OutputSink({
@@ -190,11 +211,11 @@ export async function runInteractiveBashPty(
 				void session
 					.startArgv(
 						{
-							application: sandbox ? resolvedShell : options.application,
-							args: sandbox ? ["-c", options.command] : options.args,
+							application: options.application,
+							args: options.args,
 							cwd: options.cwd,
 							timeoutMs: options.timeoutMs,
-							env: sandbox ? prepareCueloSandboxEnv(terminalEnv(options.env), options.cwd, settings.getAgentDir(), shellEnv.HOME ?? process.env.HOME ?? "", forceSandbox) : terminalEnv(options.env),
+							env: terminalEnv(options.env),
 							signal: options.signal,
 							cols: grid.cols,
 							rows: grid.rows,
@@ -219,7 +240,6 @@ export async function runInteractiveBashPty(
 			},
 			{ overlay: true },
 		);
-		if (sandbox) result.output += checkCueloSandboxGit(options.cwd);
 		return result;
 	} finally {
 		teardown?.();

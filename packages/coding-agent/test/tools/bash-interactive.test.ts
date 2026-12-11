@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { runInteractiveBashPty } from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
+import { interactiveBashSandbox, runInteractiveBashPty } from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -105,6 +105,36 @@ describe("runInteractiveBashPty", () => {
 		expect(output).toContain(
 			"term=session-term ci=session-ci no_color=session-no-color git_editor=session-git-editor gpg_tty=session-gpg-tty",
 		);
+	});
+
+	it.skipIf(ptyUnavailable || process.platform !== "linux")("R1-OAI-6: keeps sandboxed argv and seed, but refuses a stacked scope", async () => {
+		const settings = Settings.isolated({ "sandbox.enabled": true });
+		const cwd = tempDir.path();
+		expect(() => interactiveBashSandbox(settings, cwd, true)).toThrow("cannot combine the CUELO sandbox with a Maker scope");
+		const wrap = interactiveBashSandbox(settings, cwd, false)!;
+		const file = tempDir.join("isolated-seed.sh");
+		const script = `seeded() { printf '%s\\n' "seed's content"; }\n`;
+		const child = {
+			application: "/bin/bash",
+			args: ["-c", 'source "$1"; seeded; printf "%s\\n" "$2"', "shell-worker", file, "real 'argument' $literal"],
+		};
+		const launch = wrap(child, { PATH: Bun.env.PATH ?? "" }, { file, script });
+		expect(launch.application).toBe(`${settings.getAgentDir()}/sandbox/bash`);
+		expect(launch.args.slice(3)).toEqual([script, file, child.application, ...child.args]);
+		expect(launch.env.CUELO_SANDBOX_FORCE).toBe("1");
+		// Exercise the generated inner Bash entry on a PTY. The namespace wrapper is asserted
+		// above rather than launched, so this test works on hosts that prohibit new namespaces.
+		const result = await runInteractiveBashPty(headlessUi(), {
+			...launch,
+			application: "/bin/bash",
+			command: "redacted display title",
+			cwd,
+			timeoutMs: 5_000,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("seed's content");
+		expect(result.output).toContain("real 'argument' $literal");
+		expect(result.output).not.toContain("redacted display title");
 	});
 	it.skipIf(ptyUnavailable)("forwards keys typed into the console to the program", async () => {
 		const started = Promise.withResolvers<void>();

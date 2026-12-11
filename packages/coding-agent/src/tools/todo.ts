@@ -479,11 +479,10 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 	}
 	if (hasDuplicate) return phases;
 
-	// HANSE: append without phase targets the active phase
+	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
 	const targetPhase =
-		entry.phase ||
-		phases.find(phase => phase.tasks.some(task => task.status === "in_progress" || task.status === "pending" || task.status === "blocked"))?.name ||
-		phases.at(-1)?.name ||
+		entry.phase ??
+		(active ? phases.find(phase => phase.tasks.includes(active))?.name : phases.at(-1)?.name) ??
 		DEFAULT_INIT_PHASE;
 	let phase = findPhaseByName(phases, targetPhase);
 	if (!phase) {
@@ -748,7 +747,7 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 		let dependsOn: string[] | undefined;
 		let invalidMetadata = false;
 		let metadata: RegExpExecArray | null;
-		while ((metadata = /^(.*)\s*<!--\s*after:\s*(.*?)\s*-->$/.exec(rawContent))) {
+		while ((metadata = /^(.*)<!--\s*after:\s*(.*?)\s*-->$/.exec(rawContent))) {
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(metadata[2]);
@@ -761,10 +760,10 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 				break;
 			}
 			if (parsed.length > 0) dependsOn = parsed;
-			rawContent = metadata[1];
+			rawContent = metadata[1].replace(/[ \t]$/, "");
 		}
 		if (invalidMetadata) continue;
-	const contentLines = [rawContent];
+		const contentLines = [rawContent];
 		while (lines[lineNum + 1]?.startsWith(TODO_CONTINUATION_INDENT)) {
 			const line = lines[lineNum + 1].slice(TODO_CONTINUATION_INDENT.length);
 			// Preserve blank separators and indented headings and checkboxes.

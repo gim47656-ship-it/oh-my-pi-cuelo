@@ -2801,6 +2801,10 @@ export class ExtensionRunner {
 		);
 		let result: ToolCallEventResult | undefined;
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
+		// Provider computer events expose a synthetic view, not revisable execution arguments.
+		const allowInputRevision = event.toolName !== "computer" ||
+			!Array.isArray(event.input.actions) ||
+			!Array.isArray(event.input.pendingSafetyChecks);
 
 		// CUELO: a later tool_call handler receives the input earlier handlers revised.
 		let handlerEvent = event;
@@ -2834,8 +2838,8 @@ export class ExtensionRunner {
 					return { ...handlerResult, refusedBy: handlerResult.refusedBy ?? ((basename === "index" ? parts.pop() : basename) || "extension") };
 				}
 				const { additionalContext: _context, input: _input, ...controlResult } = handlerResult;
-				accumulateToolCallResult(aggregated, handlerResult);
-				if (handlerResult.input !== undefined) handlerEvent = { ...handlerEvent, input: handlerResult.input } as ToolCallEvent;
+				accumulateToolCallResult(aggregated, allowInputRevision ? handlerResult : { additionalContext: _context });
+				if (allowInputRevision && _input !== undefined) handlerEvent = { ...handlerEvent, input: _input } as ToolCallEvent;
 				result = controlResult;
 			}
 		}
@@ -2853,11 +2857,24 @@ export class ExtensionRunner {
 				if (range !== undefined && !Reflect.has(target, key)) Reflect.set(target, key, range);
 			};
 			if (Array.isArray(event.input.tasks) && Array.isArray(aggregated.input.tasks)) {
-				const targets = aggregated.input.tasks;
-				event.input.tasks.forEach((source, index) => {
-					const target = targets[index];
-					if (source && typeof source === "object" && target && typeof target === "object") copy(source, target);
-				});
+				const items = (values: unknown[]): Record<string, unknown>[] =>
+					values.filter((item): item is Record<string, unknown> => item !== null && typeof item === "object");
+				const sources = items(event.input.tasks);
+				const targets = items(aggregated.input.tasks);
+				const sameItem = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+					if (a.model !== b.model || a.agent !== b.agent || a.name !== b.name) return false;
+					if (typeof a.name === "string" && a.name) return true;
+					if (typeof a.task === "string" && a.task === b.task) return true;
+					const steps = a.steps;
+					const revisedSteps = b.steps;
+					return Array.isArray(steps) && Array.isArray(revisedSteps) &&
+						steps.length === revisedSteps.length && steps.every((step, index) => step === revisedSteps[index]);
+				};
+				for (const target of targets) {
+					if (Reflect.has(target, key) || targets.some(other => other !== target && sameItem(target, other))) continue;
+					const matches = sources.filter(source => sameItem(source, target));
+					if (matches.length === 1) copy(matches[0]!, target);
+				}
 			} else if (!Array.isArray(event.input.tasks) && !Array.isArray(aggregated.input.tasks)) {
 				copy(event.input, aggregated.input);
 			}

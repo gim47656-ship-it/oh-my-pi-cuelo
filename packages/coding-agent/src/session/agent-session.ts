@@ -5240,10 +5240,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// resumption after a process restart. Only a later human message clears it.
 		const last = this.sessionManager.getBranch().findLast(entry =>
 			(entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) ||
-			(entry.type === "custom_message" && entry.customType === "cuelo-provider-safety-stop") ||
-			(entry.type === "message" && entry.message.role === "user" && entry.message.attribution === "user"),
+			(entry.type === "custom_message" &&
+				(entry.customType === "cuelo-provider-safety-stop" ||
+					(entry.customType === SKILL_PROMPT_MESSAGE_TYPE && entry.attribution === "user"))) ||
+			(entry.type === "message" &&
+				((entry.message.role === "user" && entry.message.attribution === "user") ||
+					(entry.message.role === "custom" && isUserInvokedSkillPrompt(entry.message)))),
 		);
-		return last?.type === "custom" || last?.type === "custom_message";
+		return last?.type === "custom" || (last?.type === "custom_message" && last.customType === "cuelo-provider-safety-stop");
 	}
 
 	/**
@@ -16147,6 +16151,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#ircWakeTurnObserver = observer;
 	}
 
+	/** Keep a parent-steer observer visible to waiters through its finalization, even if it throws. */
+	#trackIrcSteerFinish(finish: TurnObservation["finish"] | undefined): TurnObservation["finish"] | undefined {
+		if (!finish) return undefined;
+		const settled = Promise.withResolvers<void>();
+		this.#unsettledTurnObservations.add(settled.promise);
+		return async (...args) => {
+			try {
+				await finish(...args);
+			} finally {
+				this.#unsettledTurnObservations.delete(settled.promise);
+				settled.resolve();
+			}
+		};
+	}
+
 	/** True while some bracket already owes the steering parent this turn's
 	 *  result: the wake monitor, a continuation that started owing a steer, or an
 	 *  adoption below. One owner per turn - never two relays for one turn. */
@@ -16205,7 +16224,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// The parent's steer did not wake this turn, and it may still strand:
 			// the monitor must not claim the parent's answer up front.
-			finish = observer(entries.map(entry => entry.record), { runningTurn: true });
+			finish = this.#trackIrcSteerFinish(observer(entries.map(entry => entry.record), { runningTurn: true }));
 		} catch (error) {
 			logger.warn("IRC steer continuation observer failed to start", { error: String(error) });
 			return;
@@ -16257,7 +16276,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (observer === undefined || entries.length === 0) return undefined;
 		const records = entries.map(entry => entry.record);
 		try {
-			const finish = observer(records);
+			const finish = this.#trackIrcSteerFinish(observer(records));
 			if (finish !== undefined) this.#ircTurnBracketOpen = true;
 			return { entries, finish };
 		} catch (error) {
@@ -16770,6 +16789,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 		const previousSessionState = this.sessionManager.captureState();
 		const previousCueloSelection = this.sessionManager.getCueloToolSelection();
+		const previousExplicitToolSelection = this.explicitToolSelection;
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
@@ -17056,9 +17076,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			const nextCueloSelection = this.sessionManager.getCueloToolSelection();
 			if (this.#agentKind === "main" && (nextCueloSelection !== undefined || previousCueloSelection !== undefined)) {
-				const allowed = (nextCueloSelection ?? this.#cueloToolBaseline).filter(name => this.#cueloToolCeiling?.has(name) !== false && this.getToolByName(name) !== undefined);
-				await this.#tools.setActiveToolsByName(allowed);
+				const allowed = (nextCueloSelection ?? this.#cueloToolBaseline).filter(
+					name => this.#cueloToolCeiling?.has(name) !== false,
+				);
 				this.explicitToolSelection = nextCueloSelection === undefined ? undefined : new Set(allowed);
+				await this.#tools.setActiveToolsByName(allowed.filter(name => this.getToolByName(name) !== undefined));
 			}
 			// Keep the old reservations during rollback; the target is committed now,
 			// so the snapshotted old queues can no longer be restored.
@@ -17098,6 +17120,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(previousSessionState.sessionId, false);
 			this.#memory.rekeyForCurrentSessionId();
 			this.agent.setTools(previousTools);
+			this.explicitToolSelection = previousExplicitToolSelection;
 			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);

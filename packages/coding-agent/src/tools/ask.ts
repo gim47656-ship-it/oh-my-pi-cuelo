@@ -668,7 +668,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		// CUELO: auto-submitting the preselected answers is a positive opt-in. The call must ask for it
 		// (`autoSelectRecommended: true`) and the form must carry a valid recommendation; approvals and every
 		// other form wait indefinitely, as does plan mode.
-		const autoSubmit = params.autoSelectRecommended === true && hasValidRecommendation(params.html, form);
+		const autoSubmit = params.autoSelectRecommended === true && hasValidRecommendation(html, form);
 		const timeout = planModeEnabled || !autoSubmit ? undefined : askTimeoutMs(this.session.settings);
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are

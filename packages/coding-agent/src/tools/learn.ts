@@ -50,12 +50,24 @@ function learnProjectRoot(cwd: string): string {
 	return real;
 }
 
-function learnPathIgnored(root: string, rel: string): boolean {
+function learnPathIgnored(root: string, rel: string, label: string): boolean {
+	const checkError = () => new Error(label + ".path could not be checked against git ignore rules and cannot be cited.");
+	let check: ReturnType<typeof Bun.spawnSync>;
 	try {
-		return Bun.spawnSync(["git", "-C", root, "check-ignore", "-q", "--", rel], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+		check = Bun.spawnSync(["git", "-C", root, "check-ignore", "-q", "--", rel], {
+			env: { ...process.env, LC_ALL: "C" },
+			stdout: "ignore",
+			stderr: "pipe",
+		});
 	} catch {
-		return false;
+		throw checkError();
 	}
+	if (check.exitCode === 0) return true;
+	if (check.exitCode === 1) return false;
+	// Only "no repository anywhere above" means no ignore rules apply. A broken `.git` link reports
+	// `fatal: not a git repository: <path>`; Git never read the ignore rules there, so it stays indeterminate.
+	if (check.exitCode === 128 && check.stderr.toString().startsWith("fatal: not a git repository (or any of the parent directories)")) return false;
+	throw checkError();
 }
 
 function learnHeadings(text: string): string[] {
@@ -138,7 +150,7 @@ function resolveLearnEvidence(session: ToolSession, params: LearnParams): LearnE
 			throw new Error(label + '.path "' + relPosix + '" could not be read (' + ((error as NodeJS.ErrnoException).code ?? "error") + ").");
 		}
 		if (!stat.isFile()) throw new Error(label + '.path "' + relPosix + '" is not a file; cite a file.');
-		if (!eligibleFile(relPosix, stat.size, true) || learnPathIgnored(root, relPosix)) {
+		if (!eligibleFile(relPosix, stat.size, true) || learnPathIgnored(root, relPosix, label)) {
 			throw new Error(label + '.path "' + relPosix + '" is a secret, binary, empty, excluded or git-ignored file and cannot be cited.');
 		}
 		const anchor = citation.anchor?.trim();
@@ -414,7 +426,9 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	async #storeLesson(toolCallId: string, params: LearnParams): Promise<string> {
 		const backend = cfgMemoryBackend.get(this.session.settings);
 		// HANSE: learn evidence is validated before anything is written
-		const evidence: LearnEvidence = backend === "mnemopi" ? resolveLearnEvidence(this.session, params) : { citations: [] };
+		const evidence = backend === "mnemopi" || params.kind !== undefined || params.citations !== undefined
+			? resolveLearnEvidence(this.session, params)
+			: { citations: [] };
 		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight") {
 			throw new Error(`Global memory scope is not available with the ${backend} memory backend.`);
 		}

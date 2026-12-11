@@ -1180,7 +1180,17 @@ async function reacquire(
 	if (print.bounds) {
 		const bounds = print.bounds;
 		const near = pool.filter(node => nearBounds(node, bounds));
-		if (near.length === 1) return matched(near[0]!, [...matchedBy, "position"]);
+		if (near.length === 1) {
+			const node = near[0]!;
+			if (print.parentPath && !matchedBy.includes("parent")) {
+				const parent = await walkParentPath(session, signal, node.ref);
+				if (!parent || !samePath(parent, print.parentPath)) {
+					return { outcome: "parent-mismatch", candidates: report(near) };
+				}
+				matchedBy.push("parent");
+			}
+			return matched(node, [...matchedBy, "position"]);
+		}
 	}
 	return { outcome: "ambiguous", candidates: report(pool) };
 }
@@ -1864,7 +1874,7 @@ class Win extends WindowAccess {
 		return actionResult;
 	}
 
-	async drag(points: Array<[number, number]>, options?: DragOptions): Promise<ComputerActionResult> {
+	async drag(points: Array<[number, number]>, options?: DragOptions): Promise<ComputerActionResult | AxTextSelection> {
 		strictOptions(options, dragKeys, "drag");
 		const context = this.#guardInput("drag");
 		let selection: AxTextSelection | undefined;
@@ -1887,7 +1897,7 @@ class Win extends WindowAccess {
 			type: "text",
 			text: `drag selected "${quoted}" through accessibility instead of dragging; no mouse input was sent`,
 		});
-		return { ...actionResult, selection };
+		return selection;
 	}
 
 	async scroll(x: number, y: number, options: ScrollOptions = {}): Promise<ComputerActionResult> {

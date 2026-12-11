@@ -23,7 +23,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID, formatAgentActivityWatch, type AgentRef } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID, agentTranscriptStorage, formatAgentActivityWatch, type AgentRef } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
@@ -46,6 +46,7 @@ import {
 	callerTranscriptStorage,
 	isInArtifactsTree,
 	isTranscriptRefInScope,
+	registeredArtifactDirsForRoot,
 	rootScopedAgentId,
 	transcriptFiles,
 } from "./registry-helpers";
@@ -731,8 +732,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * parked id contributes only its nested child dir, not the root dir that
 	 * actually holds `<id>.md` — and with two coexisting roots the global
 	 * `Main` ref can belong to the other root, whose dir would otherwise win
-	 * the first-hit id map for a shared id. No caller session file: keep the
-	 * pre-existing global scan untouched.
+	 * the first-hit id map for a shared id. A caller without an agent identity
+	 * retains the process-wide fallback.
 	 */
 	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage" | "callerRoot">> {
 		const storage = callerTranscriptStorage(context);
@@ -754,26 +755,23 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			}
 			return { dirs: [...dirs], root, storage, callerRoot };
 		}
-		const dirs = artifactsDirsFromRegistry({ preferredDir, diskTranscriptsOnly: true, registry });
-		if (callerRoot === undefined) return { dirs, root };
+		if (callerRoot === undefined) return { dirs: artifactsDirsFromRegistry({ preferredDir, diskTranscriptsOnly: true, registry }), root };
 		if (preferredDir) {
+			const dirs = artifactsDirsFromRegistry({ preferredDir, diskTranscriptsOnly: true, registry });
 			return { dirs: dirs.filter(dir => isInArtifactsTree(dir, preferredDir)), root, callerRoot };
 		}
-		// An unsaved caller can use its temp artifacts but never another registered root's tree.
-		const foreignDirs = new Set<string>();
+		// An unsaved caller has no disk tree to match. Only scan dirs attributed to its root.
+		const ownedDirs = new Set<string>();
+		const callerDir = context?.localProtocolOptions?.getArtifactsDir?.();
+		if (callerDir) ownedDirs.add(callerDir);
 		for (const ref of registry.list()) {
-			if (ref.kind !== "main" || ref.id === callerRoot) continue;
+			if (registry.rootOf(ref.id) !== callerRoot || agentTranscriptStorage(ref)) continue;
 			const artifacts = ref.session?.sessionManager.getArtifactsDir();
-			if (artifacts) foreignDirs.add(artifacts);
-			for (const file of [ref.session?.sessionFile, ref.sessionFile]) {
-				if (file?.endsWith(".jsonl")) foreignDirs.add(file.slice(0, -".jsonl".length));
-			}
+			if (artifacts) ownedDirs.add(artifacts);
+			if (ref.sessionFile?.endsWith(".jsonl")) ownedDirs.add(ref.sessionFile.slice(0, -".jsonl".length));
 		}
-		const outsideForeignTrees = (dir: string): boolean => {
-			for (const foreign of foreignDirs) if (isInArtifactsTree(dir, foreign)) return false;
-			return true;
-		};
-		return { dirs: dirs.filter(outsideForeignTrees), root, callerRoot };
+		for (const dir of registeredArtifactDirsForRoot(registry, callerRoot)) ownedDirs.add(dir);
+		return { dirs: [...ownedDirs], root, callerRoot };
 	}
 
 	/**
