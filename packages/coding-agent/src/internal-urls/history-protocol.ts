@@ -52,8 +52,10 @@ import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
 	artifactsDirsFromRegistry,
+	callerRootId,
 	callerTranscriptStorage,
 	isTranscriptRefInScope,
+	rootScopedAgentId,
 	sessionFilesFromDisk,
 	transcriptFiles,
 } from "./registry-helpers";
@@ -171,6 +173,7 @@ interface RefLookup {
 	visible: AgentRef[];
 	root?: string;
 	storage?: SessionStorage;
+	callerRoot?: string;
 }
 
 /**
@@ -440,13 +443,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (current === "full") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
-		const { ref, root, storage } = await this.#lookup(agentId, context);
+		const { ref, root, storage, callerRoot } = await this.#lookup(agentId, context);
 		if (!ref && current === "bare") return null;
 		// A custom storage key is not a physical path a caller can open.
 		if (storage) return null;
 		if (ref?.sessionFile) return ref.sessionFile;
 		if (ref?.session) return null;
-		return (await this.#findTranscript(ref?.id ?? agentId, root, undefined))?.file ?? null;
+		return (await this.#findTranscript(ref?.id ?? rootScopedAgentId(agentId, callerRoot), root, undefined, callerRoot !== undefined))?.file ?? null;
 	}
 
 	/**
@@ -456,7 +459,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 */
 	async #roster(context: ResolveContext | undefined): Promise<Omit<RefLookup, "ref">> {
 		const storage = callerTranscriptStorage(context);
-		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		// A caller resolving a possibly-parked id refreshes its own root's
 		// persisted roster first: a same-named parked ref restored by another
 		// root's scan must not be served (or listed as known) in its place.
@@ -464,11 +467,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const root = context?.sessionFile
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
-		// Advisor transcripts are observability-only and never show up in agent-facing history.
-		const visible = registry
-			.list()
-			.filter(ref => ref.kind !== "advisor" && isTranscriptRefInScope(ref, root, storage));
-		return { visible, root, storage };
+		// Hide advisors and foreign roots even when the caller has no transcript file.
+		const callerRoot = callerRootId(registry, context?.session);
+		const visible = registry.list().filter(ref =>
+			ref.kind !== "advisor" &&
+			(callerRoot === undefined || registry.rootOf(ref.id) === callerRoot) &&
+			isTranscriptRefInScope(ref, root, storage),
+		);
+		return { visible, root, storage, callerRoot };
 	}
 
 	/**
@@ -476,14 +482,15 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * skipping advisor transcripts.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
-		const { visible, root, storage } = await this.#roster(context);
-		let ref = visible.find(candidate => candidate.id === agentId);
+		const { visible, root, storage, callerRoot } = await this.#roster(context);
+		const id = rootScopedAgentId(agentId, callerRoot);
+		let ref = visible.find(candidate => candidate.id === id);
 		if (!ref) {
 			// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
-			const lower = agentId.toLowerCase();
+			const lower = id.toLowerCase();
 			ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
 		}
-		return { ref, visible, root, storage };
+		return { ref, visible, root, storage, callerRoot };
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
@@ -515,8 +522,8 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (current === "full") return this.#resolveCurrentFull(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
-			const { visible, root, storage } = await this.#roster(context);
-			const content = await this.#renderIndex(visible, root, storage);
+			const { visible, root, storage, callerRoot } = await this.#roster(context);
+			const content = await this.#renderIndex(visible, root, storage, callerRoot !== undefined);
 			return {
 				url: url.href,
 				content,
@@ -525,13 +532,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			};
 		}
 
-		const { ref, visible, root, storage } = await this.#lookup(agentId, context);
+		const { ref, visible, root, storage, callerRoot } = await this.#lookup(agentId, context);
+		const onlyRoot = callerRoot !== undefined;
 		const reader = context?.session?.getActiveModel?.();
 		// No agent is named `current`: the caller means its own session's history.
 		if (!ref && current === "bare") return this.#resolveCurrentFull(url, context);
 		if (!ref) {
 			// A registry miss can still have a retained transcript in the caller's tree.
-			const retained = await this.#resolveRetained(url, agentId, root, storage, reader);
+			const retained = await this.#resolveRetained(url, rootScopedAgentId(agentId, callerRoot), root, storage, reader, onlyRoot);
 			if (retained) return { ...retained, url: url.href };
 
 			const known = visible.map(candidate => candidate.id);
@@ -550,7 +558,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		} else {
 			// No live session and no retained sessionFile: the transcript may still
 			// be present in the caller's artifacts tree.
-			const retained = await this.#resolveRetained(url, ref.id, root, storage, reader);
+			const retained = await this.#resolveRetained(url, ref.id, root, storage, reader, onlyRoot);
 			if (retained) return { ...retained, url: url.href };
 			if (ref.status === "running") {
 				// Registered before its session or JSONL exists: the worker is alive,
@@ -597,8 +605,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		root: string | undefined,
 		storage: SessionStorage | undefined,
 		reader: Model | undefined,
+		onlyRoot: boolean,
 	): Promise<InternalResource | undefined> {
-		const match = await this.#findTranscript(agentId, root, storage);
+		const match = await this.#findTranscript(agentId, root, storage, onlyRoot);
 		if (!match) return undefined;
 		const messages = await loadSessionMessagesReadOnly(match.file, storage);
 		const content = renderTranscriptMessages(
@@ -620,8 +629,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		agentId: string,
 		root: string | undefined,
 		storage: SessionStorage | undefined,
+		onlyRoot: boolean,
 	): Promise<{ id: string; file: string } | undefined> {
-		const files = await transcriptFiles(root, storage);
+		const files = await transcriptFiles(root, storage, onlyRoot);
 		const lower = agentId.toLowerCase();
 		let match: { id: string; file: string } | undefined;
 		for (const [id, file] of files) {
@@ -637,6 +647,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		refs: AgentRef[],
 		root: string | undefined,
 		storage: SessionStorage | undefined,
+		onlyRoot: boolean,
 	): Promise<string> {
 		const entries: IndexEntry[] = refs.map(ref => ({
 			id: ref.id,
@@ -647,7 +658,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}));
 		// Merge retained transcripts for agents absent from the registry.
 		const registered = new Set(refs.map(ref => ref.id));
-		for (const id of (await transcriptFiles(root, storage)).keys()) {
+		for (const id of (await transcriptFiles(root, storage, onlyRoot)).keys()) {
 			if (registered.has(id)) continue;
 			entries.push({ id, status: storage ? "stored" : "on disk", kind: "—", parent: "—", lastActivity: "—" });
 		}
@@ -668,7 +679,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const completions: UrlCompletion[] = [];
 		const seen = new Set<string>();
-		const { visible, root, storage } = await this.#roster(context);
+		const { visible, root, storage, callerRoot } = await this.#roster(context);
 		for (const ref of visible) {
 			seen.add(ref.id);
 			completions.push({
@@ -676,7 +687,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 				description: `${ref.status} · ${ref.kind}${ref.parentId ? ` · parent ${ref.parentId}` : ""}`,
 			});
 		}
-		const ids = storage ? (await transcriptFiles(root, storage)).keys() : await diskIdsForCompletion();
+		const ids = storage || callerRoot !== undefined
+			? (await transcriptFiles(root, storage, callerRoot !== undefined)).keys()
+			: await diskIdsForCompletion();
 		for (const id of ids) {
 			if (seen.has(id)) continue;
 			seen.add(id);

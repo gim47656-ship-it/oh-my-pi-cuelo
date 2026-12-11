@@ -13,9 +13,11 @@ import type {
 import type { Model, ToolExample } from "@oh-my-pi/pi-ai";
 import {
 	EditSession,
+	diffLineRuns, // HANSE: seen-line carry
 	editDescription,
 	editGrammar,
 	editInspect,
+	EditStore, // HANSE: seen-line probe scratch store
 	type EditFileOutcome,
 	type EditFilePreview,
 	type EditInspection,
@@ -59,6 +61,7 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { formatToolRefusal } from "@oh-my-pi/pi-agent-core";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode } from "../tools/details/edit";
@@ -202,7 +205,8 @@ export function resolveEditToolDescription(
 		model?.editPromptVariant === "compact"
 			? (editDescriptionCompact(mode) ?? editDescription(mode))
 			: editDescription(mode);
-	return prompt.render(source);
+	// CUELO: hashline fixed-head text only.
+	return prompt.render(source.replace("Hashline patches existing files; new files: `write`. Each file: `[PATH#TAG]`, `TAG` required 4-hex snapshot from latest `read`/`search`. Numbers: original `LINE:TEXT`, never hunk-shifted.\n\n<ops>\n`PUT N.=M:` replace inclusive N–M with `+` body (`N.=N` for one line); `PUT N*:` replace block N.\n`PUT <N:`/`PUT >N:` insert before/after N (`<1` head, `>\u0024` tail). `PUT >N*:` insert after block N at sibling depth; inside, use `PUT >M:` at closer.\n`CUT N.=M`/`CUT N*` delete and capture, optionally as `@name`.\n`PUT <N @name`/`PUT >N @name` paste at gap (omit name for anonymous CUT); `PUT N.=M @name`/`PUT N* @name` paste over range/block (name REQUIRED). Register pastes have NO body; named registers persist across calls.\n`REM` delete file; `MV DEST` rename after prior edits (quote spaced paths).\n</ops>\n\n<rules>\n- `:` ops only: body rows `+TEXT` verbatim incl. indent; lone `+` blank. Literal `- item`/`+ item` → `+- item`/`++ item`. NEVER `-`/bare context. Body length independent of range; delete with CUT, not empty PUT.\n- Touch displayed changed lines only; `…`, `..`, collapsed `N-M:` and out-of-window lines UNSEEN. Re-read first. Tight ranges: split nonadjacent changes; NEVER include keepers or start/end mid-expression/block. Pure addition uses gap PUT.\n- `*` requires multi-line opener, NEVER closer/last/inner statement; use range/gap for one statement. Anchor first decorator/attribute/doc-comment to include it; standalone comments need explicit range.\n- Markdown heading blocks run through deeper headings until next same/higher; after section `PUT >N*:`, end body with blank line.\n- NEVER restyle unrelated code. After EVERY edit tag/numbers change: use edit response or fresh `read`; stale tag/surprise → STOP, re-read.\n</rules>\n\n<example>\n```\n[greet.py#A1B2]\nPUT 1*:\n+@cache\n+def greet(name):\n+    print(name)\n[PLAN.md#3C4D]\nPUT >2:\n+- task\n```\nCross-file move: `CUT 1* @fn` in source, then `PUT <1 @fn` in destination section.\n</example>\n", "Hashline existing files; new: write. [PATH#TAG]: latest read/search 4-hex snapshot; original numbers, NEVER shifted/invented.\nPUT N.=M:/N*:/<N:/>N:/>\u0024:/ >N*: inclusive range/block/before/after/tail/after-block sibling (inside: >closer). CUT N.=M/N*: delete/capture, optional @name. PUT <N/>N/N.=M/N* @name: paste WITHOUT body; range/block REQUIRE name, gaps optional. Registers persist. REM deletes; MV DEST moves after edits (quote spaced paths).\nColon body: +verbatim indent; lone + blank, literal -/+ as +-/++; NEVER -lines/bare context/keepers. CUT deletes, NEVER empty PUT; body/range lengths independent.\nONLY shown changed lines; elisions/out-of-window UNSEEN: read first. Split nonadjacent ranges, NEVER mid-expression/block; additions: gaps. *: multiline opener, NEVER closer/last/inner; one statement: range/gap. Include first decorator/attribute/doc-comment; comments separate. Markdown blocks include deeper headings; sections end blank.\nEVERY edit changes tag/numbers: use response/fresh read. Stale/surprise: STOP, re-read. NEVER restyle unrelated code."));
 }
 
 /** Builds the LSP writethrough from the current `lsp.*` settings; called per write so changes apply immediately. */
@@ -222,6 +226,26 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 				sourcePolicy: cfgOperatorLspSources.get(session.settings),
 			})
 		: writethroughNoop;
+}
+
+// HANSE: localized seen-line rejection
+const SEEN_LINE_HEAD =
+	/^This edit anchors to lines (.+?) of (.+?) that (\[[^\]\n]+\]) never displayed \(it showed a partial range, a search hit, or a folded summary\)\. (?:Actual file content at those lines|Preview of the actual file content at the first (\d+) unseen line\(s\)):$/gm;
+const SEEN_LINE_TAIL =
+	/^Verify the content matches what you intend to touch, then re-issue the edit with the same \[path#tag\] header — a straight retry now succeeds without a re-read\. If the content does NOT match, fix your line numbers\.$/gm;
+export function localizeSeenLineRejection(text: string): string {
+	return text
+		.replace(
+			SEEN_LINE_HEAD,
+			(_match, lines: string, file: string, tag: string, preview: string | undefined) =>
+				"이 edit는 " + file + "의 " + lines + "번 줄을 기준으로 했지만, " + tag +
+				" 스냅샷은 그 줄을 온전히 보여 준 적이 없다(부분 범위·검색 결과·접힌 요약만 보였다). " +
+				(preview ? "보지 않은 줄 중 앞쪽 " + preview + "줄의 실제 내용:" : "그 줄의 실제 내용:"),
+		)
+		.replace(
+			SEEN_LINE_TAIL,
+			"건드리려던 내용과 맞는지 확인한 뒤 같은 [path#tag] 헤더로 edit를 다시 보낸다. 다시 읽지 않고 그대로 재시도해도 이제 성공한다. 내용이 다르면 줄 번호를 고친다.",
+		);
 }
 
 function operationFromNative(op: string): Operation | undefined {
@@ -522,6 +546,22 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
+function editRefusalId(kind: string | undefined, text: string): string | undefined {
+	switch (kind) {
+		case "unseen_lines": return "edit-unseen-lines";
+		case "unknown_tag":
+		case "other_file_tag":
+		case "missing_tag":
+		case "stale_tag": return "edit-snapshot";
+		case "out_of_range": return "edit-out-of-range";
+		case "plan_mode": return "edit-plan-mode";
+		case "apply":
+			if (text.startsWith("Edit rejected: the file parses now but would not after this edit")) return "edit-syntax";
+			if (/^`(?:PUT|CUT) [^`]+` rejected: the body (?:restates|ends by restating|starts by restating)/.test(text)) return "edit-overlap";
+	}
+	return undefined;
+}
+
 export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
@@ -564,6 +604,19 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	get description(): string {
 		if (this.#magic) return prompt.render(magicEditDescription);
 		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
+	}
+
+	// CUELO: fill in a missing gap PUT
+	resolveEventInput(input: string): string {
+		return !this.#magic && this.mode === "hashline"
+			? input.replace(/^([<>][1-9]\d*):([ \t]*\r?\n)(?=\+)/gm, "PUT $1:$2")
+			: input;
+	}
+
+	#normalizeGapArgs(args: unknown): unknown {
+		if (!args || typeof args !== "object" || !("input" in args) || typeof args.input !== "string") return args;
+		const input = this.resolveEventInput(args.input);
+		return input === args.input ? args : { ...args, input };
 	}
 
 	get parameters(): TInput {
@@ -737,6 +790,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		};
 	}
 
+	earlierCallMatcher(args: EditParams, context?: AgentToolContext["toolCall"]) {
+		return fileWriteOrder(this.touchedFiles(args), context);
+	}
+
 	async execute(
 		toolCallId: string,
 		params: EditParams,
@@ -769,7 +826,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		rawSnapshot?: string,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		let open = this.#sessions.get(toolCallId);
-		const argsJson = JSON.stringify(params);
+		const argsJson = JSON.stringify(this.#normalizeGapArgs(params));
 		if (open && open.finalArgsJson !== argsJson) {
 			open.native.close();
 			this.#sessions.delete(toolCallId);
@@ -829,13 +886,50 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		if (outcome.isError) {
+			const text = await this.#seenLineRejection(params, argsJson, outcome.text, signal);
+			const refusedBy = editRefusalId(outcome.errorKind, outcome.text);
+			if (refusedBy) return formatToolRefusal(refusedBy, text, { diff: "", errorKind: outcome.errorKind });
 			return {
-				content: [{ type: "text", text: outcome.text }],
+				content: [{ type: "text", text: text }],
 				details: { diff: "", errorKind: outcome.errorKind },
 				isError: true,
 			};
 		}
 
+		// HANSE: carry seen lines across the edit
+		const editInput = (params as { input?: unknown }).input;
+		if (this.mode === "hashline" && typeof editInput === "string") {
+			const store = getEditStore(this.session);
+			const pathKey = (value: string) => (process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value));
+			const baseTags = new Map<string, string>();
+			for (const match of editInput.matchAll(/^\[([^\]\n#]+)#([0-9A-Fa-f]{4})\]/gm)) {
+				baseTags.set(pathKey(path.resolve(this.session.cwd, match[1].trim())), match[2].toUpperCase());
+			}
+			for (const file of outcome.files) {
+				if (file.op !== "update" || file.moveTo) continue;
+				const baseTag = baseTags.get(pathKey(file.path));
+				const newTag = store.headHash(file.path);
+				if (!baseTag || !newTag || newTag.toUpperCase() === baseTag) continue;
+				const seen = store.seenLines(file.path, baseTag);
+				const baseText = store.byHashText(file.path, baseTag);
+				const newText = store.headText(file.path);
+				if (!seen || seen.length === 0 || baseText === null || newText === null) continue;
+				const seenSet = new Set(seen);
+				const carried: number[] = [];
+				let oldLine = 1;
+				let newLine = 1;
+				for (const run of diffLineRuns(baseText.replace(/\r\n/g, "\n"), newText.replace(/\r\n/g, "\n"))) {
+					if (run.added) newLine += run.count;
+					else if (run.removed) oldLine += run.count;
+					else {
+						for (let offset = 0; offset < run.count; offset++) if (seenSet.has(oldLine + offset)) carried.push(newLine + offset);
+						oldLine += run.count;
+						newLine += run.count;
+					}
+				}
+				if (carried.length > 0) store.recordSeenLines(file.path, newTag, carried);
+			}
+		}
 		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
 		const result: AgentToolResult<EditToolDetails, TInput> = {
 			content: [{ type: "text", text: outcome.text }],
@@ -904,6 +998,149 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return result;
 	}
 
+	// HANSE: batch-wide seen-line rejection on a scratch store
+	/**
+	 * Native apply stops at the first file whose edit anchors undisplayed lines and records only that
+	 * file's shown lines as seen, so a multi-file payload resent verbatim was rejected once per file
+	 * (2026-10-17: five identical resends, a different file each time). Re-run the same payload through
+	 * native with a writer that refuses every write: each run records the next unseen file exactly as a
+	 * verbatim resend would, until a run reaches the writer (every file now passes), rejects a file
+	 * again (past the preview cap native records nothing) or fails otherwise. Nothing is written, and only
+	 * a run that reached the writer counts as passing. The runs use a scratch store holding copies of the
+	 * targets' snapshots (see #seenLineProbeStore), so they never count toward the session store's
+	 * byte-identical no-op guard; afterwards only the lines they newly recorded as seen move to the
+	 * session store. When the copy cannot be guaranteed the runs use the session store itself and each
+	 * counts as a no-op strike. A rejection that already reports that guard is not probed, and a
+	 * single-target payload keeps the native message.
+	 */
+	async #seenLineRejection(params: EditParams, argsJson: string, text: string, signal?: AbortSignal): Promise<string> {
+		const cwd = this.session.cwd;
+		// Native no-op guard errors begin a line with these phrases. A file name or a displayed source line
+		// cannot, because the seen-line head starts with "This edit" and preview rows with their line number.
+		const noopGuard = /^(?:STOP\. Edits to .+ have been a byte-identical no-op \d+ times in a row|Edits to .+ parsed and applied cleanly, but produced no change: )/m;
+		const fileOf = (message: string) => {
+			const display = [...message.matchAll(SEEN_LINE_HEAD)][0]?.[2];
+			return display === undefined ? undefined : path.resolve(cwd, display);
+		};
+		const first = fileOf(text);
+		const authored = this.#inspect(params).paths;
+		const targets = new Set(authored.map(target => path.resolve(cwd, target)));
+		if (first === undefined || targets.size < 2 || noopGuard.test(text)) return localizeSeenLineRejection(text);
+		const session = getEditStore(this.session);
+		const scratch = this.#seenLineProbeStore(params, authored, first, session);
+		const rejections = [text];
+		const rejected = new Set([first]);
+		let passed = false;
+		let failure: string | undefined;
+		for (let run = 0; run < targets.size && !signal?.aborted; run++) {
+			let reachedWriter = false;
+			let outcome: { isError: boolean; text: string } | undefined;
+			let probe: OpenEditSession | undefined;
+			try {
+				probe = this.#openSession(false, signal, undefined, scratch?.store);
+				probe.native.setArgsJson(argsJson);
+				probe.native.finish();
+				outcome = await probe.native.apply({ lspFlush: false }, async () => {
+					reachedWriter = true;
+					throw new Error("seen-line probe writes nothing");
+				});
+			} catch (error) {
+				if (!reachedWriter) failure = error instanceof Error ? error.message : String(error);
+			} finally {
+				probe?.native.close();
+			}
+			if (reachedWriter) {
+				passed = true;
+				break;
+			}
+			// A thrown probe (failure set above) or an error-free outcome that never reached the writer
+			// proves nothing about the remaining files.
+			if (outcome === undefined || !outcome.isError) break;
+			const file = fileOf(outcome.text);
+			if (file === undefined) failure = outcome.text;
+			if (file === undefined || rejected.has(file)) break;
+			rejected.add(file);
+			rejections.push(outcome.text);
+		}
+		// Hand the session store exactly the lines the runs recorded. An empty or absent seen set is
+		// unrestricted provenance, and merging lines into it would restrict it.
+		if (scratch) {
+			for (const [file, tag] of scratch.snapshots) {
+				const before = session.seenLines(file, tag);
+				if (!before || before.length === 0) continue;
+				const known = new Set(before);
+				const added = (scratch.store.seenLines(file, tag) ?? []).filter(line => !known.has(line));
+				if (added.length > 0) session.recordSeenLines(file, tag, added);
+			}
+		}
+		if (passed && rejections.length === 1) return localizeSeenLineRejection(text);
+		// Outside cwd a relative path climbs through '..' segments, so those files are named absolutely.
+		const shown = (target: string) => {
+			const relative = path.relative(cwd, target);
+			return relative === "" || relative.startsWith("..") || path.isAbsolute(relative) ? target : relative;
+		};
+		const parts = [
+			"이 배치는 아무 파일도 쓰지 않았다. 보지 않은 줄을 기준으로 한 파일 " + rejections.length + "개: " + [...rejected].map(shown).join(", ") + ".",
+			...rejections.map(message => localizeSeenLineRejection(message.replace(SEEN_LINE_TAIL, "").trimEnd())),
+		];
+		if (failure !== undefined) parts.push("같은 배치를 다시 보내면 다음 오류로도 실패한다:\n" + localizeSeenLineRejection(failure));
+		// Past the preview cap native records nothing, and a probe that stopped early never reached the
+		// remaining files, so only a probe that reached the writer may promise the verbatim resend.
+		const unchecked = passed || failure !== undefined ? [] : [...targets].filter(target => !rejected.has(target)).map(shown);
+		parts.push(
+			passed
+				? "파일마다 건드리려던 내용과 맞는지 확인한 뒤 같은 배치를 같은 [path#tag] 헤더로 다시 보낸다. 위 줄은 모두 본 것으로 기록돼 다시 읽지 않고 그대로 재시도해도 이제 성공한다. 내용이 다르면 그 파일의 줄 번호를 고친다."
+				: "그대로 다시 보내도 성공한다는 보장은 없다." +
+						(failure !== undefined ? " 위 오류를 먼저 고친다." : "") +
+						(unchecked.length > 0 ? " 보지 않은 줄 검사를 마치지 못했을 수 있는 파일: " + unchecked.join(", ") + ". 그 파일의 대상 범위도 먼저 읽거나 배치를 파일별로 나눈다." : ""),
+		);
+		return parts.join("\n\n");
+	}
+
+	/**
+	 * A fresh store holding, for every target, the snapshots the payload's headers name and the session
+	 * store's head for that path, each with the session store's seen lines (null and empty stay as they
+	 * are: both mean unrestricted), so a native run on it resolves the same snapshots and provenance as
+	 * on the session store. Undefined, and the probes use the session store, when that cannot be
+	 * guaranteed: a non-text payload, an internal URL or home-relative target (native resolves those
+	 * elsewhere), a header tag the session store does not hold, a copy that mints another tag or other
+	 * seen lines, or a first rejected file that is not among the copied paths. CUT/PUT registers from
+	 * earlier calls are not copied (the store has no API for them).
+	 */
+	#seenLineProbeStore(
+		params: EditParams,
+		authored: string[],
+		first: string,
+		session: EditStore,
+	): { store: EditStore; snapshots: [string, string][] } | undefined {
+		const input = (params as { input?: unknown }).input;
+		if (typeof input !== "string" || authored.some(target => target.startsWith("~") || extractUriScheme(target) !== undefined)) return undefined;
+		const cwd = this.session.cwd;
+		const named = new Map<string, Set<string>>();
+		for (const match of input.matchAll(/^\[([^\]\n#]+)#([0-9A-Fa-f]{4})\]/gm)) {
+			const file = path.resolve(cwd, match[1].trim());
+			named.set(file, (named.get(file) ?? new Set<string>()).add(match[2].toUpperCase()));
+		}
+		const store = new EditStore();
+		const snapshots: [string, string][] = [];
+		for (const file of new Set(authored.map(target => path.resolve(cwd, target)))) {
+			const head = session.headHash(file)?.toUpperCase();
+			// The head goes last so the copy's head is the session store's head.
+			const tags = [...(named.get(file) ?? [])].filter(tag => tag !== head);
+			if (head !== undefined) tags.push(head);
+			for (const tag of tags) {
+				const text = session.byHashText(file, tag);
+				if (text === null) return undefined;
+				const seen = session.seenLines(file, tag);
+				if (store.recordSnapshot(file, text, seen).toUpperCase() !== tag) return undefined;
+				if (JSON.stringify(store.seenLines(file, tag)) !== JSON.stringify(seen)) return undefined;
+				snapshots.push([file, tag]);
+			}
+			if (store.headHash(file)?.toUpperCase() !== head) return undefined;
+		}
+		return snapshots.some(([file]) => file === first) ? { store, snapshots } : undefined;
+	}
+
 	/**
 	 * TTSR asks `matcherPaths` and `matcherEntries` (and approval asks again)
 	 * for the same streamed args object on every delta, and the native inspect
@@ -921,7 +1158,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
+			inspection = editInspect(this.mode, JSON.stringify(this.#normalizeGapArgs(args) ?? {}));
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [] };
 		}
@@ -944,6 +1181,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		rawInput: boolean,
 		signal?: AbortSignal,
 		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
+		// HANSE: seen-line probe store
+		store = getEditStore(this.session),
 	): OpenEditSession {
 		const resolveContext = sessionResolveContext(this.session, { signal });
 		const call: EditCall = {
@@ -955,7 +1194,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			deferred: new Set(),
 		};
 		const native = new EditSession(
-			getEditStore(this.session),
+			store,
 			this.#policy(rawInput, resolveContext),
 			onPreview,
 			(_error, url) => this.#resolveUrl(url, call),
