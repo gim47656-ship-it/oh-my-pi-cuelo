@@ -253,6 +253,28 @@ it("validates local evidence before storing it, including in a workspace without
 	expect((await evidence("checked.md")).content).toEqual([{ type: "text", text: "Lesson stored." }]);
 });
 
+it("cites local evidence when git discovery stops at a filesystem boundary", async () => {
+	using dir = TempDir.createSync("cuelo-learn-mount-");
+	const settings = Settings.isolated({ "memory.backend": "local" });
+	spyOn(settings, "getAgentDir").mockReturnValue(dir.join("agent"));
+	await Bun.write(dir.join("checked.md"), "# Local evidence\n");
+	// Below a mount point with no repository, Git names the boundary instead of "any of the parent directories".
+	const spawnSync = Bun.spawnSync;
+	const spawn = spyOn(Bun, "spawnSync").mockImplementation(((cmd: string[], options: unknown) =>
+		cmd.includes("check-ignore")
+			? ({ exitCode: 128, stdout: Buffer.alloc(0), stderr: Buffer.from("fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n") } as ReturnType<typeof Bun.spawnSync>)
+			: spawnSync(cmd, options as Parameters<typeof Bun.spawnSync>[1])) as typeof Bun.spawnSync);
+	try {
+		const result = await new LearnTool(toolSession(dir, settings)).execute("learn", {
+			kind: "evidence", memory: "Fixture lesson", citations: [{ path: "checked.md" }],
+		});
+		expect(result.content).toEqual([{ type: "text", text: "Lesson stored." }]);
+		expect(spawn.mock.calls.some(([cmd]) => (cmd as string[]).includes("check-ignore"))).toBe(true);
+	} finally {
+		spawn.mockRestore();
+	}
+});
+
 it("refuses a citation if git cannot determine whether it is ignored", async () => {
 	using dir = TempDir.createSync("cuelo-learn-ignore-");
 	const settings = Settings.isolated({ "memory.backend": "local" });

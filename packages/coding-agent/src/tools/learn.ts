@@ -64,9 +64,11 @@ function learnPathIgnored(root: string, rel: string, label: string): boolean {
 	}
 	if (check.exitCode === 0) return true;
 	if (check.exitCode === 1) return false;
-	// Only "no repository anywhere above" means no ignore rules apply. A broken `.git` link reports
+	// Only "no repository anywhere above" means no ignore rules apply. Git words it two ways: `(or any of the parent
+	// directories)`, or `(or any parent up to mount point <dir>)` when discovery stops at a filesystem boundary (a
+	// workspace on tmpfs, a separate /home or a mounted drive). A broken `.git` link reports
 	// `fatal: not a git repository: <path>`; Git never read the ignore rules there, so it stays indeterminate.
-	if (check.exitCode === 128 && check.stderr.toString().startsWith("fatal: not a git repository (or any of the parent directories)")) return false;
+	if (check.exitCode === 128 && /^fatal: not a git repository \(or any (?:of the parent directories|parent up to mount point )/.test(check.stderr.toString())) return false;
 	throw checkError();
 }
 
