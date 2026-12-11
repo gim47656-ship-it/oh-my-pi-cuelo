@@ -3,7 +3,7 @@ import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { transaction } from "../../db";
 import { toUtcIso } from "../../util/datetime";
 import { generateId } from "../../util/ids";
-import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, embed, embeddingsDisabled } from "../embeddings";
+import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, e5Prefixed, embed, embeddingsDisabled } from "../embeddings";
 import { EpisodicGraph } from "../episodic-graph";
 import { countExtractedFactCategories, extractFactCategoriesSafe } from "../extraction";
 import { getMnemopiRuntimeOptions, withMnemopiRuntimeOptions } from "../runtime-options";
@@ -16,6 +16,7 @@ import {
 	recordRefusedEmbeddings,
 	type StagedEmbedding,
 	scheduleEmbedding,
+	scheduleEmbeddingBatches,
 	vecAvailable,
 	vecInsert,
 } from "./helpers";
@@ -394,7 +395,8 @@ function rowToDict(row: Row): Row {
 
 /** Re-embedding batch size for a model-change rebuild — bounds each background
  *  embedding request instead of embedding the whole corpus in one call. */
-const EMBED_REBUILD_BATCH = 128;
+// HANSE: rebuild batch 16
+const EMBED_REBUILD_BATCH = 16;
 
 /**
  * A live memory row as an embedding rebuild reads it, before its column types are checked. The
@@ -489,9 +491,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	// Re-embed in bounded batches so a corpus-wide rebuild never issues one giant
 	// embedding request; each batch is its own tracked background task.
 	const rebuild = (items: readonly EmbedItem[]): void => {
-		for (let offset = 0; offset < items.length; offset += EMBED_REBUILD_BATCH) {
-			scheduleEmbedding(beam, items.slice(offset, offset + EMBED_REBUILD_BATCH));
-		}
+		scheduleEmbeddingBatches(beam, items, EMBED_REBUILD_BATCH);
 	};
 
 	// Stop at the first row whose stamped model differs from the active one
@@ -530,7 +530,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 				const refused: EmbedItem[] = [];
 				for (let offset = 0; offset < toEmbed.length; offset += EMBED_REBUILD_BATCH) {
 					const chunk = toEmbed.slice(offset, offset + EMBED_REBUILD_BATCH);
-					const vectors = await embed(chunk.map(item => item.content));
+					const vectors = await embed(e5Prefixed("passage", chunk.map(item => item.content)));
 					if (vectors === null || vectors.length !== chunk.length) {
 						logger.warn("mnemopi: embedding rebuild incomplete; keeping stored embeddings", {
 							to: active,
@@ -1005,9 +1005,17 @@ function getFact(beam: BeamMemoryState, memoryId: string): Row | null {
 	};
 }
 
+export const CUELO_FORGET_PROTOCOL = 1;
 export function forgetWorking(beam: BeamMemoryState, memoryId: string): boolean {
 	let deleted = 0;
 	transaction(beam.db, () => {
+		// CUELO: explicit forget receipt. Trim does not call this path. Keep no content or topic.
+		beam.db.run("CREATE TABLE IF NOT EXISTS cuelo_forgotten (id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
+		beam.db.run(`INSERT OR IGNORE INTO cuelo_forgotten(id)
+			SELECT id FROM working_memory WHERE id = ?1 AND session_id = ?2
+			UNION SELECT json_extract(metadata_json, '$.cuelo_sync_winning_id') FROM working_memory
+			WHERE id = ?1 AND session_id = ?2 AND json_type(metadata_json, '$.cuelo_sync_winning_id') = 'text'`,
+			[memoryId, beam.sessionId]);
 		const result = beam.db.run("DELETE FROM working_memory WHERE id = ? AND session_id = ?", [
 			memoryId,
 			beam.sessionId,
