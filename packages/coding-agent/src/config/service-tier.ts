@@ -100,8 +100,17 @@ export function isServiceTierInheritSettingValue(value: unknown): value is Servi
  * or empty (`null`) mapping means no overrides; any other non-mapping container is
  * a config typo that would otherwise silently disable every override.
  */
-export function validateAgentServiceTierOverrides(value: unknown): Record<string, ServiceTierInheritSettingValue> {
-	const overrides: Record<string, ServiceTierInheritSettingValue> = {};
+/**
+ * One `task.agentServiceTierOverrides` entry: a single tier for whatever family the resolved model
+ * belongs to, or (CUELO) a per-family map such as `{ openai: "priority" }`. Families missing from
+ * the map keep the tiers the agent would inherit without an override.
+ */
+export type AgentServiceTierOverride =
+	| ServiceTierInheritSettingValue
+	| Partial<Record<ServiceTierFamily, ServiceTierInheritSettingValue>>;
+
+export function validateAgentServiceTierOverrides(value: unknown): Record<string, AgentServiceTierOverride> {
+	const overrides: Record<string, AgentServiceTierOverride> = {};
 	if (value === undefined || value === null) return overrides;
 	if (typeof value !== "object" || Array.isArray(value)) {
 		throw new Error(
@@ -109,6 +118,20 @@ export function validateAgentServiceTierOverrides(value: unknown): Record<string
 		);
 	}
 	for (const [agentName, setting] of Object.entries(value)) {
+		// CUELO: per-family override entry.
+		if (setting !== null && typeof setting === "object" && !Array.isArray(setting)) {
+			const byFamily: Partial<Record<ServiceTierFamily, ServiceTierInheritSettingValue>> = {};
+			for (const [family, tier] of Object.entries(setting)) {
+				if (!isServiceTierFamily(family) || !isServiceTierInheritSettingValue(tier)) {
+					throw new Error(
+						`Invalid service tier for task.agentServiceTierOverrides.${agentName}.${family}: ${String(tier)}. Expected a family (openai, anthropic, google) mapped to one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`,
+					);
+				}
+				byFamily[family] = tier;
+			}
+			overrides[agentName] = byFamily;
+			continue;
+		}
 		if (!isServiceTierInheritSettingValue(setting)) {
 			throw new Error(
 				`Invalid service tier for task.agentServiceTierOverrides.${agentName}: ${String(setting)}. Expected one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`,
@@ -270,10 +293,17 @@ export function realizesServiceTierSetting(setting: ServiceTierInheritSettingVal
  * concrete tier yields no entry rather than a cross-family broadcast.
  */
 export function resolveAgentServiceTierOverride(
-	setting: ServiceTierInheritSettingValue,
+	setting: AgentServiceTierOverride,
 	model: Model | undefined,
 	inherited: ServiceTierByFamily,
 ): ServiceTierByFamily {
+	// CUELO: a per-family entry applies only to the resolved model's family; a family it does not
+	// list (or an unresolved model) keeps the inherited tiers, as if the agent had no override.
+	if (typeof setting === "object") {
+		const family = model ? serviceTierFamily(model) : undefined;
+		const own = family ? setting[family] : undefined;
+		return own === undefined ? inherited : resolveAgentServiceTierOverride(own, model, inherited);
+	}
 	if (setting === "inherit") return inherited;
 	const tier = serviceTierSettingToTier(setting);
 	if (!tier || !model) return {};

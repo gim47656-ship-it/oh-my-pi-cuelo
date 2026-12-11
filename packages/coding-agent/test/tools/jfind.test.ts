@@ -406,6 +406,25 @@ describe("jfind cascade", () => {
 		expect(new Set(fallback.map(match => match.rel))).toEqual(new Set(["dense.ts", "sparse.ts"]));
 	});
 
+	it("retains literal matches when only the folder judge responds", async () => {
+		const files: Record<string, string> = { "src/auth.ts": "export const refreshToken = 1;\n" };
+		for (let i = 0; i < 129; i++) files[`pkg/filler${i}.ts`] = `export const filler${i} = ${i};\n`;
+		const dir = await tree(files);
+		const judge = new FakeJudge(request => {
+			const criteria = stateOf(request).criteria;
+			return criteria && typeof criteria === "object" && "folder" in criteria && !("file" in criteria)
+				? 0
+				: new Error("file judgments unavailable");
+		});
+		const result = await cascade(dir, { query: "refresh token", extraKeywords: ["refreshToken"], judge });
+		expect(result.hits).toEqual([]);
+		expect(result.coverage).toBe("partial");
+		expect(result.stats.requests - result.stats.failed).toBe(1);
+		expect(result.lexicalFallback).toContainEqual({
+			rel: "src/auth.ts", line: 1, snippet: "export const refreshToken = 1;",
+		});
+	});
+
 	it("keeps an empty result complete when the judge answered and nothing matched", async () => {
 		const dir = await tree({ "a.ts": "export const unrelated = 1;\n" });
 		const result = await cascade(dir, { judge: new FakeJudge(() => 0.05) });

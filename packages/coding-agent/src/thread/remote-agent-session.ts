@@ -144,6 +144,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		runStartedAt: undefined,
 		ircWakesPending: false,
 		hasPendingWake: false,
+		hasPendingParkWork: false,
 		ircQueuedFrom: [],
 		isPaused: false,
 		streamMessage: null,
@@ -430,6 +431,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get hasPendingWake(): boolean {
 		return this.#state.hasPendingWake;
+	}
+
+	get hasPendingParkWork(): boolean {
+		return this.#state.hasPendingParkWork;
 	}
 
 	get messages(): AgentMessage[] {
@@ -1069,6 +1074,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			isStreaming: false,
 			runStartedAt: undefined,
 			hasPendingWake: false,
+			hasPendingParkWork: false,
 			streamMessage: null,
 		};
 		if (wasRunning) this.applyRunState("idle");

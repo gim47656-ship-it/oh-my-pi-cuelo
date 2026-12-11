@@ -41,7 +41,7 @@ import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
 import { readStepProgress } from "./steps";
-import { formatTaskResultSummary } from "./result-summary";
+import { formatTaskDeliverySummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
 import { buildWorkPoolOutputSchema } from "./workpool-yield";
 
@@ -221,7 +221,7 @@ async function startRevival(
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
 				...softRequestBudgetFor(agentName, session.settings),
 			});
-			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+			const text = formatTaskDeliverySummary(result, { totalDurationMs: result.durationMs });
 			const structuredOutput = result.structuredOutput;
 			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
 				throw new AsyncJobError(text, structuredOutput);

@@ -51,7 +51,7 @@ export function committedTodoPhases(result: AgentToolResult): TodoPhase[] | unde
 // Schema
 // =============================================================================
 
-const TodoOp = type('"init" | "start" | "done" | "rm" | "drop" | "append" | "view"');
+const TodoOp = type('"init" | "start" | "done" | "rm" | "drop" | "append" | "view" | "depend"');
 
 const InitListEntry = type({
 	phase: type("string"),
@@ -69,6 +69,7 @@ const todoSchema = type({
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
 	"items?": type("string").array().describe("tasks for flat init or append"),
+	"after?": type("string").array().describe("prerequisite task contents for depend; [] clears"),
 });
 
 type TodoParams = TodoSchema;
@@ -93,7 +94,11 @@ function findPhaseByName(phases: TodoPhase[], name: string): TodoPhase | undefin
 }
 
 function cloneTask(task: TodoItem): TodoItem {
-	return { content: task.content, status: task.status };
+	const clone: TodoItem = { content: task.content, status: task.status };
+	// CUELO: todo dependencies - prerequisites ride every clone so persist and reload keep them.
+	const dependsOn = Array.isArray(task.dependsOn) ? task.dependsOn.filter(content => typeof content === "string") : [];
+	if (dependsOn.length > 0) clone.dependsOn = dependsOn;
+	return clone;
 }
 
 function clonePhases(phases: TodoPhase[]): TodoPhase[] {
@@ -129,6 +134,10 @@ function normalizeInProgressTask(phases: TodoPhase[]): void {
 	const orderedTasks = phases.flatMap(phase => phase.tasks);
 	if (orderedTasks.length === 0) return;
 
+	// CUELO: demote active tasks whose prerequisite was reopened, removed or edited.
+	for (const task of orderedTasks) {
+		if (task.status === "in_progress" && unmetTodoDependencies(task, phases).length > 0) task.status = "pending";
+	}
 	const inProgressTasks = orderedTasks.filter(task => task.status === "in_progress");
 	if (inProgressTasks.length > 1) {
 		for (const task of inProgressTasks.slice(1)) {
@@ -138,8 +147,19 @@ function normalizeInProgressTask(phases: TodoPhase[]): void {
 
 	if (inProgressTasks.length > 0) return;
 
-	const firstPendingTask = orderedTasks.find(task => task.status === "pending");
+	// CUELO: todo dependencies - auto-start skips a task whose prerequisites are not all completed.
+	const firstPendingTask = orderedTasks.find(task => task.status === "pending" && unmetTodoDependencies(task, phases).length === 0);
 	if (firstPendingTask) firstPendingTask.status = "in_progress";
+}
+
+/** CUELO: prerequisites of `task` that are not a `completed` task in `phases`; a missing prerequisite stays unmet. */
+export function unmetTodoDependencies(task: TodoItem, phases: readonly TodoPhase[]): string[] {
+	if (!Array.isArray(task.dependsOn) || task.dependsOn.length === 0) return [];
+	const completed = new Set<string>();
+	for (const phase of phases) {
+		for (const candidate of phase.tasks) if (candidate.status === "completed") completed.add(candidate.content);
+	}
+	return task.dependsOn.filter(content => !completed.has(content));
 }
 
 /** Return the active todo task, preferring an in-progress item over the first pending item. */
@@ -147,6 +167,8 @@ export function nextActionableTask(phases: readonly TodoPhase[]): TodoItem | und
 	let firstPending: TodoItem | undefined;
 	for (const phase of phases) {
 		for (const task of phase.tasks) {
+			// CUELO: a waiting task is not the next actionable task, even after a manual edit.
+			if (unmetTodoDependencies(task, phases).length > 0) continue;
 			if (task.status === "in_progress") return task;
 			if (!firstPending && task.status === "pending") firstPending = task;
 		}
@@ -173,7 +195,8 @@ function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
 	return JSON.stringify(
 		phases.map(phase => ({
 			name: phase.name,
-			tasks: phase.tasks.map(task => ({ content: task.content, status: task.status })),
+			// CUELO: dependency-only changes invalidate a dismissed HUD snapshot.
+			tasks: phase.tasks.map(cloneTask),
 		})),
 	);
 }
@@ -184,7 +207,7 @@ function withoutBlocked(phases: TodoPhase[]): TodoPhase[] {
 		name: phase.name,
 		tasks: phase.tasks.map(task => {
 			const status: string = task.status;
-			return status === "blocked" ? { content: task.content, status: "pending" } : task;
+			return status === "blocked" ? { ...cloneTask(task), status: "pending" } : task;
 		}),
 	}));
 }
@@ -457,13 +480,13 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 	if (hasDuplicate) return phases;
 
 	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
-	const name =
+	const targetPhase =
 		entry.phase ??
 		(active ? phases.find(phase => phase.tasks.includes(active))?.name : phases.at(-1)?.name) ??
 		DEFAULT_INIT_PHASE;
-	let phase = findPhaseByName(phases, name);
+	let phase = findPhaseByName(phases, targetPhase);
 	if (!phase) {
-		phase = { name, tasks: [] };
+		phase = { name: targetPhase, tasks: [] };
 		phases.push(phase);
 	}
 
@@ -523,6 +546,40 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 			for (const task of getTaskTargets(phases, entry, errors)) {
 				task.status = "abandoned";
 			}
+			return phases;
+		}
+		case "depend": {
+			// CUELO: todo dependencies. `after` replaces the task's prerequisites; [] clears them.
+			const hit = resolveTaskOrError(phases, entry.task, errors);
+			if (!hit) return phases;
+			if (!entry.after) {
+				errors.push("depend requires after (prerequisite task contents; [] clears)");
+				return phases;
+			}
+			const after = [...new Set(entry.after)];
+			const before = errors.length;
+			for (const content of after) {
+				if (content === hit.task.content) errors.push(`Task "${content}" cannot depend on itself`);
+				else if (!findTaskByContent(phases, content)) errors.push(`Prerequisite "${content}" not found`);
+			}
+			if (errors.length > before) return phases;
+			// A cycle would leave every task in it waiting forever: walking prerequisites from `after` must not reach this task.
+			const seen = new Set<string>();
+			const stack = [...after];
+			while (stack.length > 0) {
+				const content = stack.pop() as string;
+				if (content === hit.task.content) {
+					errors.push(`Dependency cycle: "${content}" would wait on itself`);
+					return phases;
+				}
+				if (seen.has(content)) continue;
+				seen.add(content);
+				stack.push(...(findTaskByContent(phases, content)?.task.dependsOn ?? []));
+			}
+			if (after.length > 0) hit.task.dependsOn = after;
+			else delete hit.task.dependsOn;
+			// A task that now waits is no longer the work in hand; normalization picks the next ready one.
+			if (hit.task.status === "in_progress" && unmetTodoDependencies(hit.task, phases).length > 0) hit.task.status = "pending";
 			return phases;
 		}
 		case "rm":
@@ -630,7 +687,9 @@ export function phasesToMarkdown(phases: TodoPhase[]): string {
 		out.push(`# ${phases[i].name}`);
 		for (const task of phases[i].tasks) {
 			const [firstLine, ...continuations] = task.content.split("\n");
-			out.push(`- [${STATUS_TO_MARKER[task.status]}] ${firstLine}`);
+			// CUELO: todo dependencies ride a trailing comment in a trailing comment.
+			const afterNote = task.dependsOn && task.dependsOn.length > 0 ? ` <!-- after: ${JSON.stringify(task.dependsOn)} -->` : "";
+			out.push(`- [${STATUS_TO_MARKER[task.status]}] ${firstLine}${afterNote}`);
 			for (const line of continuations) {
 				// Escape heading/list prefixes and mark blank lines that belong to the task.
 				const escaped = line.replace(/^(\s*)(?=[#*+\\-]|$)/, "$1\\");
@@ -683,7 +742,28 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 			continue;
 		}
 
-		const contentLines = [taskMatch[2] ?? ""];
+		let rawContent = taskMatch[2] ?? "";
+		// CUELO: todo dependency metadata comments are order-independent in user-edited markdown.
+		let dependsOn: string[] | undefined;
+		let invalidMetadata = false;
+		let metadata: RegExpExecArray | null;
+		while ((metadata = /^(.*)<!--\s*after:\s*(.*?)\s*-->$/.exec(rawContent))) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(metadata[2]);
+			} catch {
+				parsed = undefined;
+			}
+			if (!Array.isArray(parsed) || !parsed.every(item => typeof item === "string")) {
+				errors.push(`Line ${taskLine}: unreadable after list (use a JSON array of task texts)`);
+				invalidMetadata = true;
+				break;
+			}
+			if (parsed.length > 0) dependsOn = parsed;
+			rawContent = metadata[1].replace(/[ \t]$/, "");
+		}
+		if (invalidMetadata) continue;
+		const contentLines = [rawContent];
 		while (lines[lineNum + 1]?.startsWith(TODO_CONTINUATION_INDENT)) {
 			const line = lines[lineNum + 1].slice(TODO_CONTINUATION_INDENT.length);
 			// Preserve blank separators and indented headings and checkboxes.
@@ -707,7 +787,7 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 			errors.push(`Line ${taskLine}: unknown status marker "[${marker}]" (use [ ], [x], [/], [-])`);
 			continue;
 		}
-		currentPhase.tasks.push({ content, status });
+		currentPhase.tasks.push({ content, status, ...(dependsOn ? { dependsOn } : {}) });
 	}
 
 	normalizeInProgressTask(phases);
@@ -773,7 +853,10 @@ export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnl
 		for (const task of phase.tasks) {
 			const checkbox = task.status === "completed" ? "[X]" : "[ ]";
 			const tag = task.status === "in_progress" ? " (in progress)" : task.status === "abandoned" ? " (dropped)" : "";
-			lines.push(`    - ${checkbox} ${task.content}${tag}`);
+			// CUELO: todo dependencies - name the unfinished prerequisites an open task waits on.
+			const waits = task.status === "completed" || task.status === "abandoned" ? [] : unmetTodoDependencies(task, phases);
+			const waitTag = waits.length > 0 ? ` (waits for: ${waits.join(", ")})` : "";
+			lines.push(`    - ${checkbox} ${task.content}${tag}${waitTag}`);
 		}
 	}
 	return lines.join("\n");
@@ -802,6 +885,10 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 	readonly loadMode = "discoverable";
 	constructor(private readonly session: ToolSession) {
 		this.description = prompt.render(todoDescription);
+	}
+
+	earlierCallMatcher() {
+		return everyCall;
 	}
 
 	async execute(

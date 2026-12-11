@@ -7,21 +7,56 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
+import type { ToolSession } from "../tools";
 import type { ResolveContext } from "./types";
 
-const extraArtifactsDirs = new Set<string>();
+/**
+ * CUELO: the top-level root a calling tool session belongs to, from the same
+ * agent identity `write agent://` and `proc://` use. Undefined without one:
+ * such a caller keeps the process-wide view.
+ */
+export function callerRootId(
+	registry: AgentRegistryApi,
+	session: { getAgentId?: () => string | null } | undefined,
+): string | undefined {
+	const id = session?.getAgentId?.();
+	return id ? registry.rootOf(id) : undefined;
+}
+
+/** CUELO: inside a root, `Main` names that root, as it does for `write agent://Main`. */
+export function rootScopedAgentId(agentId: string, callerRoot: string | undefined): string {
+	return callerRoot !== undefined && agentId === MAIN_AGENT_ID ? callerRoot : agentId;
+}
+
+/** CUELO: whether `dir` is a root's artifacts dir `rootDir` or lies inside it. */
+export function isInArtifactsTree(dir: string, rootDir: string): boolean {
+	const resolved = path.resolve(dir);
+	const root = path.resolve(rootDir);
+	return resolved === root || resolved.startsWith(root + path.sep);
+}
+
+const extraArtifactsDirs = new Map<string, { registry: AgentRegistryApi; root: string } | undefined>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
 const MAX_SCAN_DEPTH = 8;
 
-export function registerArtifactsDir(dir: string): () => void {
-	extraArtifactsDirs.add(dir);
+export function registerArtifactsDir(dir: string, session?: Pick<ToolSession, "agentRegistry" | "getAgentId">): () => void {
+	const registry = session?.agentRegistry ?? AgentRegistry.global();
+	const root = callerRootId(registry, session);
+	extraArtifactsDirs.set(dir, root === undefined ? undefined : { registry, root });
 	return () => {
 		extraArtifactsDirs.delete(dir);
 	};
+}
+
+/** Unattributed process-global registrations are never visible to identified unsaved roots. */
+export function* registeredArtifactDirsForRoot(registry: AgentRegistryApi, root: string): Iterable<string> {
+	for (const [dir, owner] of extraArtifactsDirs) {
+		if (owner?.registry === registry && owner.root === root) yield dir;
+	}
 }
 
 export function resetRegisteredArtifactDirsForTests(): void {
@@ -50,6 +85,7 @@ export function resetRegisteredArtifactDirsForTests(): void {
 export function artifactsDirsFromRegistry(options?: {
 	preferredDir?: string;
 	diskTranscriptsOnly?: boolean;
+	registry?: AgentRegistryApi;
 }): string[] {
 	const dirs: string[] = [];
 	const addDir = (dir: string | null | undefined) => {
@@ -57,12 +93,12 @@ export function artifactsDirsFromRegistry(options?: {
 		if (!dirs.includes(dir)) dirs.push(dir);
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
-	for (const ref of AgentRegistry.global().list()) {
+	for (const ref of (options?.registry ?? AgentRegistry.global()).list()) {
 		if (options?.diskTranscriptsOnly && agentTranscriptStorage(ref)) continue;
 		addDir(ref.session?.sessionManager?.getArtifactsDir());
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
-	for (const dir of extraArtifactsDirs) addDir(dir);
+	for (const dir of extraArtifactsDirs.keys()) addDir(dir);
 	return dirs;
 }
 
@@ -86,17 +122,17 @@ export function artifactsDirsFromRegistry(options?: {
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { preserveDuplicates: true },
+	options: { onlyPreferred?: boolean; preserveDuplicates: true },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: false },
+	options?: { onlyPreferred?: boolean; preserveDuplicates?: false },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: boolean },
+	options?: { onlyPreferred?: boolean; preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
-	const dirs = artifactsDirsFromRegistry({ diskTranscriptsOnly: true });
+	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry({ diskTranscriptsOnly: true });
 	if (preferredDir) dirs.unshift(preferredDir);
 	const listings = new Map<string, Promise<Dirent[] | null>>();
 	const list = (dir: string, depth: number): Promise<Dirent[] | null> => {
@@ -141,6 +177,14 @@ export async function sessionFilesFromDisk(
 		seenDirs.add(dir);
 		const entries = await list(dir, depth);
 		if (!entries) return;
+		if (options?.onlyPreferred) {
+			// Keep a direct transcript ahead of nested same-id copies.
+			for (const entry of entries) recordFile(dir, entry);
+			for (const entry of entries) {
+				if (entry.isDirectory()) await scan(path.join(dir, entry.name), depth + 1);
+			}
+			return;
+		}
 		for (const entry of entries) {
 			if (entry.isDirectory()) {
 				await scan(path.join(dir, entry.name), depth + 1);
@@ -157,8 +201,9 @@ export async function sessionFilesFromDisk(
 export async function transcriptFiles(
 	root: string | undefined,
 	storage: SessionStorage | undefined,
+	onlyRoot = false,
 ): Promise<Map<string, string>> {
-	if (!storage) return sessionFilesFromDisk(root?.slice(0, -6));
+	if (!storage) return sessionFilesFromDisk(root?.slice(0, -6), { onlyPreferred: onlyRoot });
 	const files = new Map<string, string>();
 	if (root) {
 		for (const { agentId, file } of await listSubSessionFiles(root, { storage })) {

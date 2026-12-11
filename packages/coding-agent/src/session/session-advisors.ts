@@ -2292,6 +2292,7 @@ export class SessionAdvisors {
 			(message): message is AssistantMessage => message.role === "assistant",
 		);
 		const assistantFailure = failedMessage?.stopReason === "error" ? failedMessage : undefined;
+		if (assistantFailure && (isClassifierRefusal(assistantFailure) || AIError.is(AIError.classifyMessage(assistantFailure), AIError.Flag.ContentBlocked))) return false;
 		if (assistantFailure?.content.some(block => block.type === "toolCall")) return false;
 
 		const currentModel = advisor.agent.state.model;

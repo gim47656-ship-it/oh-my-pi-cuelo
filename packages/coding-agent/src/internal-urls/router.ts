@@ -9,6 +9,9 @@
  * method accepts a scheme's single-slash alias (`local:/x`) and normalizes it
  * through {@link InternalUrlRouter.normalize}.
  */
+import { constants as fsConstants } from "node:fs";
+import * as fs from "node:fs/promises";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { splitUrlScheme } from "./url-scheme";
@@ -93,6 +96,79 @@ const QUERY_START_RE = /\?[\w.-]*=/;
 const WHOLE_FILE_SELECTOR_RE = /^(?:raw|conflicts)$/i;
 
 /** Process-global scheme registry; tools route internal URLs through its spec-driven API. */
+export async function openLegacyArtifactForRead(url: InternalUrl, context?: ResolveContext) {
+	const id = url.rawHost ?? url.hostname;
+	if (!/^\d+$/.test(id) || !/^artifact:\/\/\d+$/i.test(url.rawHref ?? url.href)) {
+		throw new ToolError("Legacy artifact URL requires a numeric ID: artifact://0");
+	}
+	if (process.platform !== "linux") throw new ToolError("Legacy artifact reads require Linux; the original file has not been changed");
+	const root = context?.localProtocolOptions?.getArtifactsDir?.();
+	if (!root || !path.isAbsolute(root)) throw new ToolError("No session - legacy artifacts unavailable");
+	const outside = "Legacy artifact " + id + " is not a regular file inside this session's artifacts directory";
+	const inRoot = await fs.lstat(root).catch(error => {
+		if (!isEnoent(error)) throw error;
+	});
+	if (inRoot && !inRoot.isDirectory()) throw new ToolError(outside);
+	if (!inRoot) throw new ToolError("Legacy artifact " + id + " not found in this session");
+	const canonical = await fs.realpath(root);
+	const { O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fsConstants;
+	// Pin the directory before looking up an entry; the lookup can't be
+	// redirected to a different parent even if the pathname moves.
+	const folder = await fs.open(canonical, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	const same = (a: { dev: number; ino: number }, b: { dev: number; ino: number }) => a.dev === b.dev && a.ino === b.ino;
+	try {
+		if (!same(await folder.stat(), inRoot)) throw new ToolError(outside);
+		const pinned = "/proc/self/fd/" + folder.fd;
+		const prefix = id + ".";
+		let name: string | undefined;
+		for (const entry of await fs.readdir(pinned)) {
+			if (!entry.startsWith(prefix) || !/^[A-Za-z0-9_-]{1,64}\.log$/.test(entry.slice(prefix.length))) continue;
+			if (name !== undefined) throw new ToolError("Legacy artifact " + id + " matches multiple files");
+			name = entry;
+		}
+		if (name === undefined) throw new ToolError("Legacy artifact " + id + " not found in this session");
+		const pinnedFile = path.join(pinned, name);
+		const file = path.join(canonical, name);
+		const before = await fs.lstat(pinnedFile);
+		if (!before.isFile() || before.nlink !== 1) throw new ToolError(outside);
+		const handle = await fs.open(pinnedFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		try {
+			const stat = await handle.stat();
+			const verified = await fs.realpath("/proc/self/fd/" + handle.fd) === file;
+			if (!stat.isFile() || stat.nlink !== 1 || !same(stat, before) || !same(await fs.lstat(root), inRoot) || !verified) {
+				throw new ToolError(outside);
+			}
+			return { file, handle, size: stat.size };
+		} catch (error) {
+			await handle.close();
+			throw error;
+		}
+	} finally {
+		await folder.close();
+	}
+}
+
+const legacyArtifactHandler: ProtocolHandler = {
+	scheme: "artifact",
+	spec: { backing: "virtual", selectors: "lines", immutable: true },
+	async resolve(url, context) {
+		const { handle, size } = await openLegacyArtifactForRead(url, context);
+		try {
+			if (size > 8 * 1024 * 1024) throw new ToolError("Legacy artifact exceeds the full-resource read limit");
+			const bytes = Buffer.allocUnsafe(size);
+			let offset = 0;
+			while (offset < size) {
+				const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+				if (bytesRead === 0) break;
+				offset += bytesRead;
+			}
+			return { url: url.href, content: bytes.toString("utf8", 0, offset), contentType: "text/plain", size: offset };
+		} finally {
+			await handle.close();
+		}
+	},
+};
+
 export class InternalUrlRouter {
 	static #instance: InternalUrlRouter | undefined;
 
@@ -114,6 +190,7 @@ export class InternalUrlRouter {
 		this.register(new HistoryProtocolHandler());
 		this.register(new SessionProtocolHandler());
 		this.register(new LocalProtocolHandler());
+		this.register(legacyArtifactHandler);
 		this.register(new ProcProtocolHandler());
 		this.register(new CfgProtocolHandler());
 		this.register(new SshProtocolHandler());
@@ -217,6 +294,7 @@ export class InternalUrlRouter {
 	 * (`/home/me/repo/local://x`). Other inputs pass through.
 	 */
 	normalize(input: string): string {
+		if (input === "xd://eval/computer") return "help://eval/computer";
 		if (!URL_PREFIX_RE.test(input)) {
 			// The first eligible scheme wins: later `local://` text belongs to the URL's own path.
 			for (const segment of input.matchAll(PREFIXED_URL_SEGMENT_RE)) {

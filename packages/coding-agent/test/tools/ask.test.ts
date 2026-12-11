@@ -115,6 +115,20 @@ afterEach(() => {
 });
 
 describe("AskTool form dialog", () => {
+	it("honors a recommended option on a recovered legacy form", async () => {
+		const settings = Settings.isolated({ "ask.notify": "off", "ask.timeout": 10 });
+		const params = {
+			questions: [{ id: "db", question: "Database?", options: [{ label: "pg" }, { label: "sqlite" }], recommended: 1 }],
+			autoSelectRecommended: true,
+		};
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { db: "sqlite" } }));
+		const result = await new AskTool(createSession({ settings })).execute(
+			"legacy", params as never, undefined, undefined, createContext({ formDialog }),
+		);
+		expect(formDialog).toHaveBeenCalledWith(recoverAskHtml(params), expect.objectContaining({ timeout: 10_000 }));
+		expect(result.details?.answers).toEqual([{ name: "db", question: "Database?", answer: "sqlite" }]);
+	});
+
 	it("returns JSON and field labels, keeping normalized option notes separate", async () => {
 		const data = { store: "redis", ttl: 7 };
 		const note = {

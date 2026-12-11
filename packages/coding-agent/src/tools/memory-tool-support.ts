@@ -43,6 +43,7 @@ export function rememberToolFact(
 	content: string,
 	fact: { tool: "retain" | "learn"; importance: number; context: string | undefined },
 	target: MnemopiBankTarget | undefined,
+	extraMetadata?: Record<string, unknown>,
 ): Promise<string> {
 	return state.rememberScoped(
 		content,
@@ -54,6 +55,7 @@ export function rememberToolFact(
 				cwd: state.session.sessionManager.getCwd(),
 				context: fact.context ?? null,
 				tool: fact.tool,
+				...extraMetadata,
 			},
 			scope: "bank",
 			extract: true,

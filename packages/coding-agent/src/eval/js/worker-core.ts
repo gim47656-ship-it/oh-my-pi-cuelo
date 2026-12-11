@@ -84,6 +84,7 @@ function foldFloatingRejections(active: ActiveRun, result: RunResult, hooks: Run
 	let reported = rejections;
 	if (result.ok) {
 		const error = evalErrorPayload(rejections[0]);
+		if (!error.isToolError && !error.isAbort) error.scriptError = true;
 		const message = `Unhandled rejection (missing await?): ${error.message}`;
 		if (error.stack) {
 			const name = error.name ?? "Error";
@@ -327,22 +328,27 @@ export class WorkerCore {
 			this.#omittedLateRejections = 0;
 		}
 		let result: RunResult;
+		let runningCell = false;
 		try {
 			const runtime = this.#ensureRuntime(snapshot, runId);
 			// An isolated worker owns its realm's modules; inline, the realm is the host's.
 			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
 			runtime.syncPreludes(snapshot.preludes ?? []);
+			runningCell = true;
 			const value = await runtime.run(code, filename, hooks, {
 				runId,
 				cwd: snapshot.cwd,
 				localRoots: snapshot.localRoots ?? {},
 				touchLog,
 			});
+			runningCell = false;
 			runtime.echo(value, hooks);
 			result = { type: "result", runId, ok: true };
 		} catch (error) {
-			result = { type: "result", runId, ok: false, error: evalErrorPayload(error) };
+			const payload = evalErrorPayload(error);
+			if (runningCell && !payload.isToolError && !payload.isAbort) payload.scriptError = true;
+			result = { type: "result", runId, ok: false, error: payload };
 		}
 		try {
 			// One event-loop turn so rejections the cell already floated surface

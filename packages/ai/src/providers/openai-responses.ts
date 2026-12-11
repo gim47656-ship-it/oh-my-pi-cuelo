@@ -1928,6 +1928,7 @@ function applyResponsesStableEffort(
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
 ): void {
 	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
+	if (options?.providerSessionState && Reflect.get(options.providerSessionState, Symbol.for("cuelo.localEffortRejected"))?.(model)) return;
 	const reasoning = params.reasoning;
 	if (!reasoning || !("effort" in reasoning)) return;
 	const effort = reasoning.effort;
@@ -1943,7 +1944,10 @@ function applyResponsesStableEffort(
 	);
 	params.reasoning = {
 		...reasoning,
-		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options)),
+		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options),
+			options?.providerSessionState && (!options.parentSessionId || options.parentSessionId === options.sessionId)
+				? Reflect.get(options.providerSessionState, Symbol.for("cuelo.localEffortJournal"))?.(model)
+				: undefined),
 	};
 }
 

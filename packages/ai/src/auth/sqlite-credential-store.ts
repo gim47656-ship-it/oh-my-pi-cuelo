@@ -313,6 +313,18 @@ function resolveRowCredentialIdentityKey(provider: string, row: AuthRow): string
 }
 
 /**
+ * CUELO: a tombstone that keeps its account seat (`oauth.accounts` position) — an OAuth row
+ * disabled by an auth failure. Replacement and logout tombstones give their seat up.
+ */
+function holdsOAuthSeat(row: AuthRow): boolean {
+	return (
+		row.credential_type !== "api_key" &&
+		row.disabled_cause !== null &&
+		!/^(replaced by|deleted by user)/i.test(row.disabled_cause)
+	);
+}
+
+/**
  * Whether upserting `incoming` replaces the active row holding `existing` (stored
  * under `existingIdentityKey`) instead of inserting a new row beside it.
  */
@@ -1791,6 +1803,28 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return results;
 	}
 
+	/**
+	 * CUELO: ids of `provider` tombstones that keep their account seat — auth failures whose
+	 * identity no active row has taken over (the superseded-tombstone purge's own rule).
+	 */
+	listOAuthSeatHolderIds(provider: string): number[] {
+		const active: AuthCredential[] = [];
+		for (const row of this.#activeRows(provider)) {
+			const credential = deserializeCredential(row);
+			if (credential?.type === "oauth") active.push(credential);
+		}
+		const ids: number[] = [];
+		for (const row of this.#disabledRows(provider)) {
+			if (!holdsOAuthSeat(row)) continue;
+			const credential = deserializeCredential(row);
+			if (credential === null) continue;
+			const identityKey = resolveRowCredentialIdentityKey(provider, row);
+			if (active.some(current => matchesReplacementCredential(provider, credential, identityKey, current))) continue;
+			ids.push(row.id);
+		}
+		return ids;
+	}
+
 	async listDisabledCredentials(provider?: string): Promise<DisabledCredentialSummary[]> {
 		const results: DisabledCredentialSummary[] = [];
 		for (const row of this.#disabledRows(provider)) {
@@ -1888,6 +1922,24 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					continue;
 				}
 				this.#deleteStmt.run("replaced by newer credential", row.id);
+			}
+
+			// CUELO: an auth-failed account that logs in again revives its own tombstone in place
+			// instead of getting a new row, so its credential id, account seat and the session pins
+			// that name it survive re-authentication. Upstream's replacement matcher decides identity:
+			// another member of the same org never claims the row. Blocks on the id stay as they were.
+			if (targetId === null && item.type === "oauth") {
+				for (const row of this.#disabledRows(providerName)) {
+					if (!holdsOAuthSeat(row)) continue;
+					const identityKey = resolveRowCredentialIdentityKey(providerName, row);
+					if (!matchesReplacementCredential(providerName, deserializeCredential(row), identityKey, item)) continue;
+					this.#updateRow(row.id, serialized);
+					const revived = this.#db.query("UPDATE auth_credentials SET disabled_cause = NULL WHERE id = ? AND disabled_cause IS NOT NULL").run(row.id);
+					if (revived.changes > 0) {
+						targetId = row.id;
+						break;
+					}
+				}
 			}
 
 			if (targetId === null) this.#insertRow(providerName, serialized);

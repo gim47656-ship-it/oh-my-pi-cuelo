@@ -29,7 +29,10 @@ import { throwIfAborted } from "../tool-errors";
 import { fileScore, grepIndex, idf } from "./lexical";
 import { keywords as deriveKeywords } from "./keywords";
 import { type HeatRange, mergeHeat, type Passage, plainContent, selectWindows, sketch, windows } from "./passages";
+// HANSE: find hierarchy imports (folder request builder)
 import {
+	type DirCard,
+	dirBatch,
 	entryKey,
 	nameBatch,
 	passageBatch,
@@ -85,6 +88,22 @@ const VERIFY_STATE_BYTES = 24 * 1024;
 const SCAN_TIMEOUT_MS = 30_000;
 /** Distinct failure messages retained for the report. */
 const FAILURES_KEPT = 5;
+// HANSE: find hierarchy directory pass limits (fixed by the jevgrep comparison experiment)
+/** Folder probability at or above which a folder is expanded and its capped-out files are admitted. */
+const DIR_P = 0.5;
+/** Folders per folder-judgment request. */
+const DIR_BATCH = 64;
+/** Child names shown per folder card. */
+const DIR_SAMPLE = 32;
+/** Capped-out files that receive a filename judgment. */
+const EXTRA_CANDIDATES = 128;
+/** Capped-out files whose content is read and sketched. */
+const EXTRA_FILES = 10;
+/**
+ * Budget of the Spotlight ranking request; past it the judge ranks instead,
+ * while the call's own budget still has room for it.
+ */
+const SPOTLIGHT_TIMEOUT_MS = 6_000;
 
 /** Ranks eligible filenames in one Spotlight request instead of the judge's name batches. */
 export interface CascadeSpotlight {
@@ -299,6 +318,160 @@ class Cascade {
 		if (stopped) throw stopped.reason;
 	}
 
+
+	// HANSE: find hierarchical directory pass methods
+	/**
+	 * Hierarchical directory pass, run after the lexical cascade has produced its hits. Files past the
+	 * lexical candidate cap are otherwise never judged: folders judged relevant admit their capped-out
+	 * files to a filename judgment and a few reads through the same sketch and verify stages. The
+	 * baseline `hits` are never changed. A provider failure or the overall timeout keeps them and is
+	 * reported in `stats.failures`; a user cancel keeps its existing meaning and throws.
+	 */
+	async #hierarchy(
+		entries: readonly FileEntry[],
+		outside: readonly { node: number }[],
+		nameScore: (number | undefined)[],
+		keywords: readonly string[],
+		weights: readonly number[],
+		hits: FindHit[],
+	): Promise<void> {
+		// A deadline that already cut the baseline verification short leaves no time for this pass.
+		if (outside.length === 0 || this.#options.deadline?.aborted) return;
+		try {
+			hits.push(...(await this.#extraHits(entries, outside, nameScore, keywords, weights)));
+		} catch (error) {
+			// The call deadline keeps the baseline hits; only the caller's cancel throws.
+			if (this.#options.signal?.aborted) throw error;
+			this.#fail("hierarchy", error);
+		}
+	}
+
+	async #extraHits(
+		entries: readonly FileEntry[],
+		outside: readonly { node: number }[],
+		nameScore: (number | undefined)[],
+		keywords: readonly string[],
+		weights: readonly number[],
+	): Promise<FindHit[]> {
+		const { root, query } = this.#options;
+		const project = path.basename(root.path);
+
+		// Folder model over the eligible files: eligibility, gitignore, hidden and secret rules already applied.
+		interface Folder {
+			files: number[];
+			subdirs: Set<string>;
+			total: number;
+		}
+		const folders = new Map<string, Folder>();
+		const folder = (dir: string): Folder => {
+			let found = folders.get(dir);
+			if (!found) {
+				found = { files: [], subdirs: new Set(), total: 0 };
+				folders.set(dir, found);
+			}
+			return found;
+		};
+		entries.forEach((entry, node) => {
+			const segments = entry.rel.split("/");
+			segments.pop();
+			let dir = "";
+			folder("").total++;
+			for (const segment of segments) {
+				const child = dir ? `${dir}/${segment}` : segment;
+				folder(dir).subdirs.add(child);
+				folder(child).total++;
+				dir = child;
+			}
+			folder(dir).files.push(node);
+		});
+		const baseName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
+		const card = (dir: string): DirCard => {
+			const found = folder(dir);
+			const names = [...found.subdirs]
+				.map(sub => `${baseName(sub)}/`)
+				.sort()
+				.concat(found.files.map(node => baseName(entries[node]!.rel)).sort());
+			const step = Math.max(1, names.length / DIR_SAMPLE);
+			const sample = Array.from({ length: Math.min(DIR_SAMPLE, names.length) }, (_, i) => names[Math.floor(i * step)]!);
+			const extensions: Record<string, number> = {};
+			for (const node of found.files) {
+				const ext = /\.[^./]+$/.exec(entries[node]!.rel)?.[0] ?? "(none)";
+				extensions[ext] = (extensions[ext] ?? 0) + 1;
+			}
+			const counts = Object.entries(extensions)
+				.sort((a, b) => b[1] - a[1])
+				.slice(0, 6)
+				.map(([ext, n]) => `${ext} ${n}`)
+				.join(", ");
+			return {
+				path: dir,
+				summary: `${found.total} files under it, ${found.files.length} direct, ${found.subdirs.size} subfolders; extensions: ${counts || "none"}; sample: ${sample.join(", ")}`,
+			};
+		};
+
+		// Level by level: a folder judged relevant is expanded and admits its direct files. An unusable
+		// or failed judgment admits nothing, so a failure can only lose extra coverage, never baseline hits.
+		const admitted = new Set<string>([""]);
+		let frontier = [...folder("").subdirs].sort();
+		while (frontier.length > 0) {
+			const next: string[] = [];
+			const jobs = chunks(frontier, DIR_BATCH).map(batch => ({ batch, request: dirBatch(project, query, batch.map(card)) }));
+			await this.#dispatch(this.#options.judge, jobs, (job, outcome) => {
+				if (!outcome.ok) this.#fail("folders", outcome.error);
+				job.batch.forEach((dir, k) => {
+					const p = noul(outcome, entryKey(k));
+					if (p === undefined) {
+						if (outcome.ok) this.stats.unanswered++;
+						return;
+					}
+					if (p >= DIR_P) {
+						admitted.add(dir);
+						next.push(...folder(dir).subdirs);
+					}
+				});
+			});
+			frontier = next.sort();
+		}
+
+		// `outside` is already in lexical order, so the first admitted ones are the strongest.
+		const dirOf = (rel: string) => rel.slice(0, Math.max(0, rel.lastIndexOf("/")));
+		const extra: number[] = [];
+		for (const { node } of outside) {
+			if (extra.length >= EXTRA_CANDIDATES) break;
+			if (admitted.has(dirOf(entries[node]!.rel))) extra.push(node);
+		}
+		if (extra.length === 0) return [];
+
+		const nameJobs = chunks(extra, NAME_BATCH).map(batch => ({
+			batch,
+			request: nameBatch(
+				project,
+				query,
+				batch.map(node => entries[node]!),
+			),
+		}));
+		const naming = this.#dispatch(this.#options.judge, nameJobs, (job, outcome) => {
+			if (!outcome.ok) this.#fail("extra filenames", outcome.error);
+			job.batch.forEach((node, k) => {
+				const p = noul(outcome, entryKey(k));
+				nameScore[node] = p;
+				if (p === undefined) {
+					if (outcome.ok) this.stats.unanswered++;
+				} else {
+					this.stats.judged++;
+				}
+			});
+		});
+		await this.#untilDeadline(naming);
+		// Stable sort: ties keep the lexical order of `extra`.
+		const selected = [...extra].sort((a, b) => (nameScore[b] ?? 0) - (nameScore[a] ?? 0)).slice(0, EXTRA_FILES);
+		const { hits, timeout } = await this.#readAndVerify(selected, entries, nameScore, keywords, weights);
+		// A deadline inside this pass's verification keeps the extra hits verified so far.
+		if (timeout) this.#fail("hierarchy", this.#options.deadline?.reason);
+		return hits;
+	}
+
+
 	async run(): Promise<CascadeResult> {
 		const { root, filesystem, query, includeHidden, onProgress } = this.#options;
 		const signal = this.#signal;
@@ -339,7 +512,7 @@ class Cascade {
 			);
 		}
 		// If even 20 names couldn't fit, fill the read budget from the lexical leaders as usual.
-		ranked.length = Math.max(ranking.candidates, Math.min(FILES, ranked.length));
+		const outside = ranked.splice(Math.max(ranking.candidates, Math.min(FILES, ranked.length)));
 		if (!deadlineHit && !singleFile && ranking.ranker === "judge") {
 			const project = path.basename(root.path);
 			const nameJobs = chunks(ranked, NAME_BATCH).map(batch => ({
@@ -382,6 +555,33 @@ class Cascade {
 			}
 		}
 		ranking.read = selected.map(node => entries[node]!.rel);
+		const { hits, timeout, files } = await this.#readAndVerify(selected, entries, nameScore, keywords, weights, singleFile, deadlineHit);
+		const baselineUnavailable = this.stats.failed > 0 && this.stats.failed === this.stats.requests;
+		if (!singleFile) await this.#hierarchy(entries, outside, nameScore, keywords, weights, hits);
+		hits.sort((a, b) => b.contentScore - a.contentScore);
+		const threshold = this.#options.threshold ?? THRESHOLD;
+		const { requests, failed } = this.stats;
+		const coverage: FindCoverage =
+			failed > 0 && failed === requests ? "unavailable" : failed > 0 || timeout ? "partial" : "complete";
+		// A successful folder judgment alone does not rank any baseline file.
+		// Surface literal matches if those judgments failed and hierarchy found no hit.
+		const lexicalFallback =
+			hits.length === 0 && (baselineUnavailable || coverage === "unavailable" || timeout !== undefined)
+				? fallbackMatches(files, entries, keywords)
+				: [];
+		return { hits, coverage, threshold, keywords, stats: this.stats, ranking, timeout, lexicalFallback };
+	}
+
+	async #readAndVerify(
+		selected: readonly number[],
+		entries: readonly FileEntry[],
+		nameScore: readonly (number | undefined)[],
+		keywords: readonly string[],
+		weights: readonly number[],
+		singleFile = false,
+		deadlineHit = this.#options.deadline?.aborted === true,
+	): Promise<{ hits: FindHit[]; timeout?: FindTimeout; files: FilePlan[] }> {
+		const { filesystem, query, onProgress } = this.#options;
 		onProgress?.(`reading ${selected.length} files`);
 		const plans = await Promise.all(
 			selected.map(async (node): Promise<FilePlan | undefined> => {
@@ -469,16 +669,21 @@ class Cascade {
 			else chosen.set(f, [p]);
 		}
 
-		// Wave 3: verification of complete passages, grouped per file.
-		const verifyJobs: { f: number; passages: Passage[]; request: Request }[] = [];
+		// HANSE: pack verification passages across files without reducing recall budgets.
+		const packed: { f: number; passage: Passage }[] = [];
 		for (const f of [...chosen.keys()].sort((a, b) => a - b)) {
-			const rel = entries[files[f]!.node]!.rel;
-			const ps = chosen.get(f)!.sort((a, b) => a - b);
-			for (const group of chunks(ps, Math.max(1, Math.floor(VERIFY_STATE_BYTES / WINDOW_BYTES)))) {
-				const passages = group.map(p => files[f]!.passages[p]!);
-				verifyJobs.push({ f, passages, request: passageBatch(query, rel, passages) });
+			for (const p of chosen.get(f)!.sort((a, b) => a - b)) {
+				packed.push({ f, passage: files[f]!.passages[p]! });
 			}
 		}
+		const verifyJobs = chunks(packed, Math.max(1, Math.floor(VERIFY_STATE_BYTES / WINDOW_BYTES))).map(batch => {
+			const rels = batch.map(({ f }) => entries[files[f]!.node]!.rel);
+			const request = passageBatch(query, [...new Set(rels)].join("\n"), batch.map(item => item.passage));
+			batch.forEach((_, k) => {
+				request.questions[passageKey(k)]!.instructions += ` Source file: ${JSON.stringify(rels[k])}.`;
+			});
+			return { batch, request };
+		});
 		if (!deadlineHit) onProgress?.(`verifying ${survivors.length} passages in ${chosen.size} files`);
 		const results = new Map<number, { score: number; heat: HeatRange[]; lines: number; bytes: number }>();
 		let timeout: FindTimeout | undefined = deadlineHit ? { verified: 0, passages: 0 } : undefined;
@@ -488,12 +693,12 @@ class Cascade {
 				this.#fail("verification", outcome.error);
 				return;
 			}
-			let entry = results.get(job.f);
-			if (!entry) {
-				entry = { score: 0, heat: [], lines: 0, bytes: 0 };
-				results.set(job.f, entry);
-			}
-			job.passages.forEach((passage, k) => {
+			job.batch.forEach(({ f, passage }, k) => {
+				let entry = results.get(f);
+				if (!entry) {
+					entry = { score: 0, heat: [], lines: 0, bytes: 0 };
+					results.set(f, entry);
+				}
 				const score = noul(outcome, passageKey(k));
 				if (score === undefined) {
 					this.stats.unanswered++;
@@ -518,7 +723,7 @@ class Cascade {
 
 		const threshold = this.#options.threshold ?? THRESHOLD;
 		const hits: FindHit[] = [];
-		this.stats.filesRead = files.length;
+		this.stats.filesRead += files.length;
 		for (const [f, entry] of results) {
 			const plan = files[f]!;
 			if (entry.heat.length > 0) this.stats.filesVerified++;
@@ -535,18 +740,7 @@ class Cascade {
 		}
 		this.stats.fileBytes += sketchSentBytes;
 		hits.sort((a, b) => b.contentScore - a.contentScore);
-		const { requests, failed } = this.stats;
-		const coverage: FindCoverage =
-			failed > 0 && failed === requests ? "unavailable" : failed > 0 || timeout ? "partial" : "complete";
-		// Every judge request failed, or the deadline fired before any hit was
-		// verified, but the lexical pass already read the strongest files and
-		// cut keyword windows: surface those literal matches so the caller need
-		// not re-run the search with grep.
-		const lexicalFallback =
-			coverage === "unavailable" || (timeout !== undefined && hits.length === 0)
-				? fallbackMatches(files, entries, keywords)
-				: [];
-		return { hits, coverage, threshold, keywords, stats: this.stats, ranking, timeout, lexicalFallback };
+		return { hits, timeout, files };
 	}
 
 	/** Await a judge wave; resolves true when the deadline (not the caller) cut it short, rethrows anything else. */
@@ -581,10 +775,10 @@ class Cascade {
 
 		// In addition to the client's configured timeout, leave at least half the
 		// remaining find budget for the fallback judge, sketches, and verification.
-		const ms = deadlineAt === undefined ? undefined : Math.floor((deadlineAt - performance.now()) / 2);
-		if (ms !== undefined && ms <= 0) return;
-		const timeout = ms === undefined ? undefined : AbortSignal.timeout(ms);
-		const signal = timeout && this.#signal ? AbortSignal.any([timeout, this.#signal]) : (timeout ?? this.#signal);
+		const ms = deadlineAt === undefined ? SPOTLIGHT_TIMEOUT_MS : Math.min(SPOTLIGHT_TIMEOUT_MS, Math.floor((deadlineAt - performance.now()) / 2));
+		if (ms <= 0) return;
+		const timeout = AbortSignal.timeout(ms);
+		const signal = this.#signal ? AbortSignal.any([timeout, this.#signal]) : timeout;
 		onProgress?.(`spotlight ranking ${count} files`);
 		const started = performance.now();
 		try {
@@ -604,7 +798,7 @@ class Cascade {
 			throwIfAborted(this.#options.signal);
 			const message = this.#options.deadline?.aborted
 				? "find deadline reached during Spotlight ranking"
-				: timeout?.aborted
+				: timeout.aborted
 					? `spotlight: no answer within ${ms} ms`
 					: error instanceof SpotlightError
 						? error.message

@@ -95,7 +95,7 @@ type ToolValue =
 	  };
 function toolResultHasError(result: AgentToolResult): boolean {
 	if (isRecord(result) && result.isError === true) return true;
-	return isRecord(result.details) && result.details.isError === true;
+	return isRecord(result.details) && (result.details.isError === true || result.details.scriptError === true || (isRecord(result.details.refused) && typeof result.details.refused.by === "string"));
 }
 
 function getTool(session: ToolSession, name: string): AgentTool {

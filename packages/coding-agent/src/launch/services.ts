@@ -1,5 +1,8 @@
 /** Session-owned named services: `proc` units of the omp daemon in the session's project scope. */
 import * as fs from "node:fs/promises";
+// CUELO: sandbox runtime imports
+import { cfgSandboxEnabled } from "../exec/settings";
+import { prepareCueloSandboxEnv } from "@oh-my-pi/pi-utils/env";
 import * as path from "node:path";
 import { TERMINAL_STATES } from "../cli/ps-model";
 import { formatDuration } from "@oh-my-pi/pi-utils";
@@ -29,6 +32,7 @@ import { resolveToCwd } from "../tools/path-utils";
 import { cfgLaunchEnabled, cfgLaunchOwnerNotifications, cfgLaunchPersist } from "../tools/settings";
 
 /** Unit kind of every named service. */
+import { scopeFor } from "../exec/settings";
 const SERVICE_KIND = "proc";
 const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
 const SERVICE_NAME_RULE = "Service name must be 1-48 letters, numbers, dots, underscores, or hyphens";
@@ -435,18 +439,22 @@ export async function startService(
 	}
 	if (params.notify) compileNotifyPattern(params.notify);
 	const scope = await sessionScope(session);
-	const shell = session.settings.getShellConfig();
+	const shell = { ...session.settings.getShellConfig() };
+	const forceSandbox = process.platform === "linux" && cfgSandboxEnabled.get(session.settings);
+	if (forceSandbox) shell.shell = path.join(session.settings.getAgentDir(), "sandbox/bash");
 	// The service is a shell process: the bash tool's shell, with omp's utilities and the mounts
 	// its script makes. A URL directory is entered by that shell; the process starts on the host.
 	const urlCwd = params.cwd !== undefined && isUrlPath(params.cwd) ? params.cwd : undefined;
 	const source = params.seed ? await writeServiceSeed(scope, params.name, params.seed) : undefined;
 	const proc: ProcSpec = {
-		...shellProcessCommand({
+		...(/[/\\]sandbox[/\\]bash$/.test(shell.shell)
+			? { application: shell.shell, args: ["-c", `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`] }
+			: shellProcessCommand({
 			command: `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`,
 			source,
 			cwd: urlCwd,
-		}),
-		env: { ...shell.env, ...params.env },
+		})),
+		env: /[/\\]sandbox[/\\]bash$/.test(shell.shell) ? prepareCueloSandboxEnv({ ...shell.env, ...params.env }, session.cwd, session.settings.getAgentDir(), shell.env.HOME ?? process.env.HOME ?? "", forceSandbox) : { ...shell.env, ...params.env },
 		cwd: serviceDirectory(urlCwd === undefined ? params.cwd : undefined, session.cwd),
 		pty: params.pty ?? true,
 		ready: ready
@@ -459,6 +467,12 @@ export async function startService(
 			: undefined,
 		notify: params.notify,
 	};
+	const scoped = await scopeFor(session);
+	if (scoped) {
+		const child=shellProcessCommand({command:(params.seed??"")+"\n"+(shell.prefix ? shell.prefix+" " : "")+params.command,cwd:urlCwd});
+		const launch = await (await scoped.get()).launch([child.application, ...child.args], proc.cwd, {...shell.env,...proc.env}, true);
+		[proc.application, ...proc.args] = launch.cmd; proc.cwd = launch.cwd; proc.env = launch.env;
+	}
 	const persist = cfgLaunchPersist.get(session.settings);
 	// Session services live on this process's lease; persistent ones until stopped.
 	const policy: Partial<UnitPolicy> = persist

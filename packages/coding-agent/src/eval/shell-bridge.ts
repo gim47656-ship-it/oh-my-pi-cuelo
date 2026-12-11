@@ -17,6 +17,7 @@ import { shellJobLaunch, shellJobNotice, validateShellJobTimeout } from "../exec
 import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
+import { resolveToCwd } from "../tools/path-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -64,7 +65,8 @@ export interface EvalShellResult {
  */
 export async function runEvalShell(args: unknown, options: EvalShellBridgeOptions): Promise<EvalShellResult> {
 	if (!isRecord(args) || typeof args.command !== "string") throw new ToolError("sh() expects a command string");
-	const { command, timeout } = args;
+	const { command, cwd, timeout } = args;
+	if (cwd !== undefined && typeof cwd !== "string") throw new ToolError("sh() cwd must be a string");
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
@@ -115,7 +117,8 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
 	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
 	const result = await executeBash(command, {
-		cwd: session.cwd,
+		scopeSession: session,
+		cwd: cwd ? resolveToCwd(cwd, session.cwd) : session.cwd,
 		env: {
 			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",

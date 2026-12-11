@@ -80,6 +80,10 @@ const TIMEOUT_DETECTION_TOLERANCE_MS = 1_000;
 
 const askSchema = arkType({
 	html: arkType("string").describe("one HTML <form>"),
+	"background?": arkType("boolean").describe("post to the question inbox without waiting"),
+	"autoSelectRecommended?": arkType("boolean").describe(
+		"opt-in: submit the form's preselected answers after ask.timeout with no answer; reversible implementation choices only",
+	),
 });
 
 export type AskParams = typeof askSchema.infer;
@@ -480,6 +484,34 @@ async function askFieldByField(
 	return { data, timedOut: false };
 }
 
+import { parseHTML } from "@oh-my-pi/pi-utils/dom";
+
+/**
+ * CUELO: whether the form carries a valid recommendation, the only case where `ask.timeout` may submit it.
+ * Every single-answer choice (radio group, single <select>) needs an explicitly preselected option: the
+ * parser marks a single <select>'s first enabled option when none is marked, and that guess is never the
+ * model's pick. The preselected data must also pass the field checks a user submission passes.
+ */
+function hasValidRecommendation(html: string, form: HtmlForm): boolean {
+	const document = parseHTML(html).document;
+	const unmarked = new Set<string>();
+	for (const select of (document.querySelector("form") ?? document).querySelectorAll("select")) {
+		const name = select.getAttribute("name");
+		if (!name || select.hasAttribute("multiple")) continue;
+		if (!select.querySelectorAll("option").some(option => option.hasAttribute("selected"))) unmarked.add(name);
+	}
+	const data = defaultFormData(form);
+	for (const field of form.fields) {
+		if (!field.name) continue;
+		if (field.kind === "choice" && !field.multi) {
+			const preselected = field.options.some(option => option.checked && !option.disabled);
+			if (!preselected || (field.select && unmarked.has(field.name))) return false;
+		}
+		if (fieldError(field, data[field.name]) !== undefined) return false;
+	}
+	return true;
+}
+
 // =============================================================================
 // Tool Class
 // =============================================================================
@@ -572,6 +604,10 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		return blocks;
 	}
 
+	earlierCallMatcher() {
+		return everyCall;
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: AskParams,
@@ -581,6 +617,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	): Promise<AgentToolResult<AskToolDetails>> {
 		const earlier = earlierCalls(context, signal, everyCall);
 		if (earlier) await earlier;
+		if (params?.background === true && !context?.ui?.postInboxForm) {
+			throw new ToolError("This host has no question inbox. Use a blocking ask if you need an answer.");
+		}
 		// Headless fallback
 		if (!context?.hasUI || !context.ui) {
 			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
@@ -618,10 +657,19 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		}
 
 		const extensionUi = context.ui;
+		if (params.background === true) {
+			if (params.autoSelectRecommended === true) throw new ToolError("Inbox questions require an explicit answer. Omit autoSelectRecommended.");
+			await extensionUi.postInboxForm!(html, _toolCallId, async answered => (await this.#formatAnswer(form, answered)).content, signal);
+			return { content: [{ type: "text", text: "Inbox question pending (" + _toolCallId + "). Continue independent work; the answer will arrive in this session." }], details: { answers: [] } };
+		}
 
 		// Determine timeout based on settings and plan mode
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
-		const timeout = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
+		// CUELO: auto-submitting the preselected answers is a positive opt-in. The call must ask for it
+		// (`autoSelectRecommended: true`) and the form must carry a valid recommendation; approvals and every
+		// other form wait indefinitely, as does plan mode.
+		const autoSubmit = params.autoSelectRecommended === true && hasValidRecommendation(html, form);
+		const timeout = planModeEnabled || !autoSubmit ? undefined : askTimeoutMs(this.session.settings);
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
 		// not the user's answer, so the dialog stays open for it.
@@ -668,13 +716,23 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			);
 		}
 
+		const waitForUser = async <T>(action: () => Promise<T>): Promise<T> => {
+			_onUpdate?.({ content: [], details: { answers: [], waitingForUser: true } });
+			try {
+				return await action();
+			} finally {
+				_onUpdate?.({ content: [], details: { answers: [], waitingForUser: false } });
+			}
+		};
 		let answered: ExtensionFormDialogResult | undefined;
 		try {
 			if (extensionUi.formDialog) {
 				const formDialog = extensionUi.formDialog.bind(extensionUi);
-				answered = await untilAborted(dialogSignal, () =>
+				const showRichDialog = () => untilAborted(dialogSignal, () =>
 					formDialog(html, {
 						timeout,
+						askToolCallId: _toolCallId,
+						askInterrupted: () => userSteering.signal.aborted,
 						signal: dialogSignal,
 						acceptImages: true,
 						onAbandon: partial => {
@@ -682,8 +740,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 						},
 					}),
 				);
+				answered = await waitForUser(showRichDialog);
 			} else {
-				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal);
+				answered = await waitForUser(() => askFieldByField(extensionUi, form, timeout, dialogSignal));
 			}
 		} catch (error) {
 			if (error instanceof Error && error.name === "AbortError") throw abortError();
@@ -698,6 +757,10 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			};
 		}
 
+		return this.#formatAnswer(form, answered, signal);
+	}
+
+	async #formatAnswer(form: HtmlForm, answered: ExtensionFormDialogResult, signal?: AbortSignal): Promise<AgentToolResult<AskToolDetails>> {
 		const notes = answered.notes?.length ? answered.notes : undefined;
 		// Each note and each free-text answer numbers its markers from 1; shift them so `[Image #N]`
 		// indexes every result image, in the order the images ride along in `content`.

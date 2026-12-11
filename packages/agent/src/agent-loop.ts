@@ -58,10 +58,11 @@ import {
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
-import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
+import { type AgentRunCoverage, type AgentRunSummary, formatToolRefusal, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
 	type AgentTelemetry,
@@ -133,6 +134,18 @@ export function resolveToolEffect(
 		return "write";
 	}
 	return typeof decision === "string" ? decision : (decision?.tier ?? "exec");
+}
+
+export function resolveToolConcurrency(
+	tool: (AgentTool & { concurrency?: "shared" | "exclusive" | ((args: Record<string, unknown>) => "shared" | "exclusive") }) | undefined,
+	args: Record<string, unknown>,
+): "shared" | "exclusive" {
+	try {
+		const policy = tool?.concurrency;
+		return (typeof policy === "function" ? policy(args) : policy) ?? "shared";
+	} catch {
+		return "exclusive";
+	}
 }
 
 async function waitForProcessPause(config: AgentLoopConfig, signal?: AbortSignal): Promise<void> {
@@ -242,6 +255,61 @@ export const TERMINAL_TOOL_RESULT_ABORT_REASON = Symbol.for("pi-agent-core.termi
 export const TOOL_INTERRUPT_ABORT_REASON = Symbol.for("pi-agent-core.tool-interrupt");
 
 const STEERING_INTERRUPT_POLL_MS = 250;
+
+/** CUELO P55: race token for a request-only restart requested by genuine user steering. */
+const STEER_RESTART = Symbol("steer-restart");
+
+/**
+ * CUELO P55: marks the last listener snapshot of a partial discarded for a steering restart.
+ * Agent#runLoop treats a marked partial as absent, so an exception before the next message
+ * start never commits it. Symbol keys stay out of JSON, structured clones and provider payloads.
+ */
+export const STEER_DISCARDED_PARTIAL = Symbol("pi-agent-core.steer-discarded-partial");
+
+/**
+ * CUELO P55: genuine user steering ended the in-flight request. Visible output that already
+ * reached listeners is `committed` (stop); otherwise the partial was discarded (never committed,
+ * persisted or replayed). The loop delivers the steering at this boundary and re-requests in the
+ * same run.
+ */
+class SteeringRestartInterruption extends Error {
+	constructor(readonly committed?: AssistantMessage) {
+		super("User steering restarted the in-flight model request");
+		this.name = "SteeringRestartInterruption";
+	}
+}
+
+/** CUELO P55: same predicate as `hasNewUserSteering`: user-typed, not agent-attributed, not synthetic. */
+function isGenuineUserSteer(message: AgentMessage): boolean {
+	return (
+		message.role === "user" &&
+		("attribution" in message ? message.attribution !== "agent" : true) &&
+		!("synthetic" in message && message.synthetic === true)
+	);
+}
+
+/** CUELO: only the registry-verified parent bridge stamps this process-local marker.
+ * Symbol identity cannot be supplied by an IRC body, JSON payload or persisted message. */
+export const PARENT_REQUEST_STEER = Symbol("pi-agent-core.parent-request-steer");
+
+/** Shared request-preemption eligibility; tool-dispatch user classification stays unchanged. */
+export function isRequestRestartSteer(message: AgentMessage): boolean {
+	return isGenuineUserSteer(message) || (
+		message.role === "user" &&
+		("attribution" in message && message.attribution === "agent") &&
+		!("synthetic" in message && message.synthetic === true) &&
+		Reflect.get(message, PARENT_REQUEST_STEER) === true
+	);
+}
+
+/** CUELO P55: text or a tool call already reached listeners; such a partial is committed, never discarded. */
+function hasVisibleAssistantOutput(message: AssistantMessage | null): boolean {
+	return (
+		message?.content.some(
+			block => block.type === "toolCall" || (block.type === "text" && block.text.trim().length > 0),
+		) === true
+	);
+}
 
 class HarmonyLeakInterruption extends Error {
 	constructor(
@@ -1588,6 +1656,14 @@ async function runLoopBody(
 					turnOpen = true;
 				}
 
+				// A pending user instruction (including one queued during provider
+				// preparation or behind an agent steer in one-at-a-time mode) must
+				// precede any new tool dispatch. This peek never consumes the queue.
+				const hasNewUserSteering = () => config.peekSteeringMessages?.().some(queued =>
+					queued.role === "user" &&
+					("attribution" in queued ? queued.attribution !== "agent" : true) &&
+					!("synthetic" in queued && queued.synthetic === true)
+				) ?? false;
 				// Stream assistant response
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
@@ -1632,12 +1708,14 @@ async function runLoopBody(
 							const softGateActive =
 								softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
 							return (
-								!softGateActive ||
-								finalToolCalls.every(
-									toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool,
-								)
+								!hasNewUserSteering() &&
+								(!softGateActive ||
+									finalToolCalls.every(
+										toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool,
+									))
 							);
 						},
+						hasNewUserSteering,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -1646,6 +1724,24 @@ async function runLoopBody(
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 						prep.end("failed", turnMessages.length);
 						emitTurnInputs();
+					}
+					if (err instanceof SteeringRestartInterruption) {
+						// CUELO P55: the committed visible output (if any) is already in context and was
+						// delivered with message_end; a discarded partial never reached either. Deliver the
+						// steering (plus anything the live channel took for the aborted response) at this
+						// boundary and re-request inside the same turn and run; run/goal state is untouched.
+						if (err.committed) newMessages.push(err.committed);
+						const channel = preparedProviderCall.liveSteering;
+						const taken = channel ? [...channel.accepted.splice(0), ...channel.deferred.splice(0)] : [];
+						const steering = [...taken, ...((await config.getSteeringMessages?.(signal)) || [])];
+						for (const queued of steering) {
+							currentContext.messages.push(queued);
+							newMessages.push(queued);
+							(queued as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+						}
+						emitInputMessages(stream, steering);
+						hasMoreToolCalls = true;
+						continue;
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
 					if (err.recovered) {
@@ -1806,7 +1902,41 @@ async function runLoopBody(
 				// tool requirement, the continuation of a tool call cut at the output limit, a `pause_turn`
 				// reply (with or without tool calls that ran), or the nudge after a tool call leaked as text.
 				let continuesTurn = false;
-				if (softNonCompliant && softRequiredTool !== undefined) {
+				// CUELO: do not dispatch calls from a response superseded by user steering.
+				if (hasNewUserSteering() && toolCalls.length > 0) {
+					SpeculativeOperationCoordinator.discardForMessage(message, "user steering superseded dispatch");
+					const steeringSafeContext: (string | undefined)[] = [];
+					for (const toolCall of toolCalls) {
+						if (resolveToolForCall(currentContext.tools, toolCall, config.resolveFallbackTool)?.steeringSafe === true) {
+							// CUELO: a steeringSafe tool (side-effect-free bookkeeping such as
+							// the goal lane) still runs through ordinary dispatch: validation,
+							// hooks, events and result. One call per batch keeps call order.
+							const executed = await executeToolCalls(
+								currentContext, { ...message, content: [toolCall] }, signal, stream, config, telemetry, invokeAgentSpan,
+								[...liveAccepted, ...liveDeferred],
+							);
+							for (const result of executed.toolResults) {
+								currentContext.messages.push(result);
+								newMessages.push(result);
+								toolResults.push(result);
+							}
+							steeringSafeContext.push(executed.additionalContext);
+						} else {
+							const result = createAbortedToolResult(
+								toolCall, stream, "skipped", "실행하지 않음: 이 호출이 실행되기 전에 사용자 메시지가 도착했다. 턴은 끝나지 않았다. 먼저 사용자에게 한두 문장으로 답하고, 같은 응답에서 아직 필요한 도구 호출을 다시 낸다. 사용자의 승인이나 결정이 필요할 때만 글만 남기고 턴을 끝낸다.",
+							);
+							currentContext.messages.push(result);
+							newMessages.push(result);
+							toolResults.push(result);
+							recordSkippedTool(telemetry, { toolCallId: toolCall.id, toolName: toolCall.name, status: "skipped" });
+						}
+					}
+					const steeringSafeInjected = injectExecutionAdditionalContext(
+						currentContext, newMessages, stream, joinAdditionalContext(steeringSafeContext),
+					);
+					if (steeringSafeInjected) additionalMessages.push(steeringSafeInjected);
+					hasMoreToolCalls = true;
+				} else if (softNonCompliant && softRequiredTool !== undefined) {
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
@@ -2278,14 +2408,14 @@ async function streamAssistantResponse(
 	prepared?: PreparedProviderCall,
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
+	hasNewUserSteering?: () => boolean,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
 
 	const streamFunction = streamFn || streamSimple;
 
-	const dynamicReasoning = config.getReasoning?.();
-	const dynamicDisableReasoning = config.getDisableReasoning?.();
+	// CUELO: resolve dynamic reasoning after asynchronous provider preparation.
 	// `getServiceTier` is authoritative when present (replaces the static tier
 	// for both the wire request and telemetry), so callers can scope priority
 	// per model without touching the shared session `serviceTier`.
@@ -2304,9 +2434,13 @@ async function streamAssistantResponse(
 	// `requestSignal`), so it cancels the request without tripping the loop's
 	// external-abort handling (`abortRacePromise` / `requestSignal.aborted`).
 	const promptToolAbortController = ownedDialect ? new AbortController() : undefined;
+	// CUELO P55: request-only cancel for genuine user steering. Provider signal ONLY (like
+	// promptToolAbortController), so it never trips the loop's external-abort handling.
+	const steerRestartController = config.onUserSteeringQueued ? new AbortController() : undefined;
 	const providerAbortSignals: AbortSignal[] = [];
 	if (requestSignal) providerAbortSignals.push(requestSignal);
 	if (promptToolAbortController) providerAbortSignals.push(promptToolAbortController.signal);
+	if (steerRestartController) providerAbortSignals.push(steerRestartController.signal);
 	const finalRequestSignal =
 		providerAbortSignals.length === 0
 			? undefined
@@ -2334,8 +2468,9 @@ async function streamAssistantResponse(
 		harmonyRetryAttempt > 0 && config.temperature !== undefined ? config.temperature + 0.05 : config.temperature;
 	// Owned tool calling sends no native tools, so any tool_choice would error.
 	const effectiveToolChoice = ownedDialect ? undefined : (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
-	const effectiveReasoning = dynamicReasoning ?? config.reasoning;
-	const effectiveDisableReasoning = dynamicDisableReasoning ?? config.disableReasoning;
+	const pendingReasoning = config.getReasoning?.(context.messages, model, finalRequestSignal);
+	const resolvedReasoning = pendingReasoning instanceof Promise ? await pendingReasoning : pendingReasoning;
+	const effectiveReasoning = typeof resolvedReasoning === "function" ? undefined : resolvedReasoning ?? config.reasoning;
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
@@ -2435,12 +2570,19 @@ async function streamAssistantResponse(
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
+			const dispatchReasoning = typeof resolvedReasoning === "function"
+				? resolvedReasoning() ?? config.reasoning
+				: effectiveReasoning;
+			if (typeof resolvedReasoning === "function" && typeof dispatchReasoning === "string") {
+				chatSpan?.setAttribute(OmpGenAIAttr.RequestReasoningEffort, dispatchReasoning);
+			}
+			const effectiveDisableReasoning = config.getDisableReasoning?.() ?? config.disableReasoning;
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
-				reasoning: effectiveReasoning,
+				reasoning: dispatchReasoning,
 				disableReasoning: effectiveDisableReasoning,
 				temperature: effectiveTemperature,
 				serviceTier: effectiveServiceTier,
@@ -2491,6 +2633,10 @@ async function streamAssistantResponse(
 			const speculationCoordinator = speculationConfig
 				? new SpeculativeOperationCoordinator(speculationConfig)
 				: undefined;
+			const detachSteeringFreeze = speculationCoordinator && config.onUserSteeringQueued?.(
+				() => speculationCoordinator.freezeForSteering(),
+			);
+			if (hasNewUserSteering?.()) speculationCoordinator?.freezeForSteering();
 			const speculationPlansFromStream =
 				!config.transformAssistantMessage || config.transformAssistantMessagePreservesToolCalls === true;
 
@@ -2535,13 +2681,108 @@ async function streamAssistantResponse(
 				detachAbortListener = () => requestSignal.removeEventListener("abort", onAbort);
 			}
 
+			// CUELO P55: genuine user steering ends this request unless a tool call already streamed
+			// (that turn ends at its normal boundary, tool results first). A pump attached to the channel
+			// may still take the steer live, so the request waits for its claim to settle; once the claim
+			// is accepted, rejected or deferred, the request is replaced: an accepted steer only stops the
+			// response at a server-chosen boundary that may never come.
+			const hasRequestRestartSteering = (): boolean =>
+				hasNewUserSteering?.() === true || config.peekSteeringMessages?.().some(isRequestRestartSteer) === true;
+			const steerChannel = providerCall.liveSteering;
+			let steerRestartClosed = false;
+			const requestSteerRestart = (): void => {
+				if (!steerRestartController || steerRestartClosed || steerRestartController.signal.aborted) return;
+				if (partialMessage?.content.some(block => block.type === "toolCall")) return;
+				if (
+					steerChannel?.attached &&
+					steerChannel.deferred.length === 0 &&
+					!steerChannel.accepted.some(isRequestRestartSteer)
+				) {
+					return;
+				}
+				steerRestartController.abort();
+			};
+			const detachUserSteeringRestart = steerRestartController
+				? config.onUserSteeringQueued?.(requestSteerRestart)
+				: undefined;
+			if (steerRestartController && steerChannel) {
+				steerChannel.onClaimSettled = () => {
+					if (
+						steerChannel.accepted.some(isRequestRestartSteer) ||
+						steerChannel.deferred.some(isRequestRestartSteer) ||
+						hasRequestRestartSteering()
+					) {
+						requestSteerRestart();
+					}
+				};
+			}
+			const detachSteerRestart = (): void => {
+				detachUserSteeringRestart?.();
+				if (steerChannel) steerChannel.onClaimSettled = undefined;
+			};
+			let steerRestartRace: Promise<typeof STEER_RESTART> | undefined;
+			if (steerRestartController) {
+				const { promise, resolve } = Promise.withResolvers<typeof STEER_RESTART>();
+				steerRestartController.signal.addEventListener("abort", () => resolve(STEER_RESTART), { once: true });
+				steerRestartRace = promise;
+			}
+			// Visible text stays: commit it with the reasoning that completed before it (closed, signed
+			// blocks) and drop only the still-streaming tail. Nothing visible: drop the partial without
+			// message_end, so listeners never receive it as a message and it is not committed, persisted
+			// or replayed (the next message_start replaces the live bubble).
+			const restartForSteering = async (): Promise<never> => {
+				steerRestartClosed = true;
+				try {
+					const cleanup = responseIterator.return?.();
+					if (cleanup) void cleanup.catch(() => {});
+				} catch {
+					// Provider cancellation failures cannot resurrect the discarded tail.
+				}
+				await speculationCoordinator?.close("user steering restarted the request");
+				speculationSettled = true;
+				if (addedPartial && partialMessage && hasVisibleAssistantOutput(partialMessage)) {
+					const committed = snapshotAssistantMessage({
+						...partialMessage,
+						content: partialMessage.content.filter((block, index) => {
+							if (block.type === "text") return block.text.trim().length > 0;
+							if (block.type === "thinking") return !openBlocks.has(index) && Boolean(block.thinkingSignature);
+							if (block.type === "redactedThinking") return !openBlocks.has(index);
+							return false;
+						}),
+						stopReason: "stop",
+					});
+					context.messages[context.messages.length - 1] = committed;
+					addedPartial = false;
+					stream.push({ type: "message_end", message: snapshotAssistantMessage(committed) });
+					throw new SteeringRestartInterruption(committed);
+				}
+				if (addedPartial) {
+					context.messages.pop();
+					addedPartial = false;
+				}
+				// Listeners last saw `turnSnapshot`; mark it so Agent#runLoop never resurrects it.
+				if (turnSnapshot) Reflect.set(turnSnapshot, STEER_DISCARDED_PARTIAL, true);
+				throw new SteeringRestartInterruption();
+			};
+			if (hasRequestRestartSteering()) requestSteerRestart();
+
 			try {
 				while (true) {
 					let next: IteratorResult<AssistantMessageEvent>;
-					if (abortRacePromise) {
-						const result = await Promise.race([responseIterator.next(), abortRacePromise]);
+					if (abortRacePromise || steerRestartRace) {
+						const pendingNext = responseIterator.next();
+						const result = await (steerRestartRace
+							? abortRacePromise
+								? Promise.race([pendingNext, abortRacePromise, steerRestartRace])
+								: Promise.race([pendingNext, steerRestartRace])
+							: Promise.race([pendingNext, abortRacePromise as Promise<typeof ABORTED>]));
 						if (result === ABORTED) {
 							return await finishAbortedStream();
+						}
+						// A chunk that raced the restart is dropped: it never reached listeners.
+						if (result === STEER_RESTART || steerRestartController?.signal.aborted) {
+							if (requestSignal?.aborted) return await finishAbortedStream();
+							return await restartForSteering();
 						}
 						next = result;
 					} else {
@@ -2553,7 +2794,29 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					// CUELO P55: Codex native lane rejected our live steer and dropped this response, so
+					// the boundary the tool-call guard waits for never comes. Restart for the steering as a
+					// requested restart would: visible text is committed, a tool call still streaming its
+					// arguments never completed or ran and is dropped, and the rejected steering is
+					// delivered once in this run. A completed tool call keeps the normal boundary.
+					if (
+						event.type === "error" &&
+						steerRestartController &&
+						!steerRestartClosed &&
+						!requestSignal?.aborted &&
+						completedToolCallIds.size === 0 &&
+						(steerChannel?.deferred.length ?? 0) > 0 &&
+						AIError.isCodexSteerRejection(event.error)
+					) {
+						// Without visible text only the dropped tool call reached listeners: discard the partial.
+						if (!partialMessage?.content.some(block => block.type === "text" && block.text.trim().length > 0)) {
+							partialMessage = null;
+						}
+						return await restartForSteering();
+					}
 					if (event.type === "done" || event.type === "error") {
+						// The request finished on its own; steering now waits for the normal boundary.
+						steerRestartClosed = true;
 						const result = await response.result();
 						const streamedContent = turnSnapshot?.content;
 						// The shared watchdog can finish with an empty error after the UI
@@ -2599,7 +2862,10 @@ async function streamAssistantResponse(
 						// do not run it until the outer loop has established this tool turn can
 						// actually dispatch. The same gate keeps stream sessions from reaching
 						// dispatch for truncated, expired, or soft-tool-rejected turns.
+						const userSteeredDuringGeneration = hasNewUserSteering?.() === true;
+						if (userSteeredDuringGeneration) speculationCoordinator?.freezeForSteering();
 						const finalToolCallsCanDispatch =
+							!userSteeredDuringGeneration &&
 							!requestSignal?.aborted &&
 							(canDispatchFinalToolCalls?.(finalMessage) ??
 								(finalMessage.stopReason !== "error" &&
@@ -2723,7 +2989,7 @@ async function streamAssistantResponse(
 						case "toolcall_delta":
 						case "toolcall_end":
 							if (partialMessage) {
-								if (event.type === "toolcall_start" && speculationCoordinator && speculationPlansFromStream) {
+								if (event.type === "toolcall_start" && speculationCoordinator && !speculationCoordinator.steeringFrozen && speculationPlansFromStream) {
 									// Stream sessions plan from pre-transform arguments: with a
 									// transformer that may rewrite calls, the authoritative call may
 									// differ, so any speculative work started from the original would
@@ -2823,14 +3089,19 @@ async function streamAssistantResponse(
 					}
 				}
 			} finally {
+				detachSteeringFreeze?.();
 				detachAbortListener?.();
 				cancelArgStreams();
+				detachSteerRestart();
 				if (!providerStreamSettled) {
 					await speculationCoordinator?.close("provider stream failed");
 					speculationSettled = true;
 				}
 			}
 
+			// CUELO P55: the iterator ended after a restart was requested; restart instead of finalizing.
+			if (steerRestartController?.signal.aborted && !requestSignal?.aborted) await restartForSteering();
+			steerRestartClosed = true;
 			try {
 				let trailing = recoverTransientErrorToolTurn(
 					retainCompletedToolCalls(await response.result(), completedToolCallIds),
@@ -2859,7 +3130,10 @@ async function streamAssistantResponse(
 				}
 				trailing = snapshotAssistantMessage(trailing);
 				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
+				const trailingUserSteered = hasNewUserSteering?.() === true;
+				if (trailingUserSteered) speculationCoordinator?.freezeForSteering();
 				const finalToolCallsCanDispatch =
+					!trailingUserSteered &&
 					!requestSignal?.aborted &&
 					(canDispatchFinalToolCalls?.(trailing) ??
 						(trailing.stopReason !== "error" &&
@@ -2964,7 +3238,8 @@ function recoverTransientErrorToolTurn(
 		!AIError.isStreamReadErrorText(errorText) &&
 		!AIError.isStreamEnvelopeErrorText(errorText) &&
 		!AIError.isTransientStreamParseError(message.errorMessage) &&
-		!AIError.isTransientStreamParseError(message.stopDetails?.explanation)
+		!AIError.isTransientStreamParseError(message.stopDetails?.explanation) &&
+		!AIError.isCodexSteerRejection(message)
 	)
 		return message;
 	return {
@@ -3108,6 +3383,7 @@ interface PreparedToolCall {
 	validationErrorMessage?: string;
 	blocked?: boolean;
 	blockReason?: string;
+	refusedBy?: string;
 	prepareError?: unknown;
 }
 
@@ -3412,6 +3688,7 @@ async function prepareToolCallDispatch(
 		if (beforeResult?.block) {
 			entry.blocked = true;
 			entry.blockReason = beforeResult.reason;
+			entry.refusedBy = beforeResult.refusedBy ?? "before-tool-call";
 			continue;
 		}
 		if (isNonBlankContext(beforeResult?.additionalContext)) {
@@ -3425,6 +3702,21 @@ async function prepareToolCallDispatch(
 			// precedes every consumer snapshot, so there is exactly one version of
 			// the call anywhere downstream.
 			toolCall.arguments = beforeResult.args;
+			// Validation may clone tool arguments. Keep only the internal Maker range from
+			// the trusted hook revision, never a same-named key in model-supplied JSON.
+			if (tool.name === "task" && beforeResult.args !== revised) {
+				const key = Symbol.for("cuelo.makerEffort");
+				const copy = (source: object, target: object) => {
+					const range = Reflect.get(source, key);
+					if (range !== undefined) Reflect.set(target, key, range);
+				};
+				if (Array.isArray(beforeResult.args.tasks) && Array.isArray(revised.tasks)) {
+					beforeResult.args.tasks.forEach((item, index) => {
+						const target = (revised.tasks as unknown[])[index];
+						if (item && typeof item === "object" && target && typeof target === "object") copy(item, target);
+					});
+				} else copy(beforeResult.args, revised);
+			}
 			entry.args = revised;
 		}
 	}
@@ -3603,6 +3895,7 @@ async function executeToolCalls(
 			validationErrorMessage: prepared.validationErrorMessage,
 			blocked: prepared.blocked === true,
 			blockReason: prepared.blockReason,
+			refusedBy: prepared.refusedBy,
 			prepareError: prepared.prepareError,
 			preparedContext: prepared.additionalContext,
 			reportedContext: [] as string[],
@@ -3774,7 +4067,19 @@ async function executeToolCalls(
 		flushResultMessages();
 	};
 
+	const userSteerQueued = () => config.peekSteeringMessages?.().some(queued =>
+		queued.role === "user" &&
+		("attribution" in queued ? queued.attribution !== "agent" : true) &&
+		!("synthetic" in queued && queued.synthetic === true)
+	) ?? false;
+	const skipUnstarted = (record: (typeof records)[number]) =>
+		!signal?.aborted && record.tool?.steeringSafe !== true && userSteerQueued();
+	const steeredBeforeWork = new Error("User steering arrived before the tool's dependencies settled");
 	const runTool = async (record: (typeof records)[number], index: number): Promise<void> => {
+		if (skipUnstarted(record)) {
+			record.skipped = true;
+			return;
+		}
 		// An interrupt already pending when the batch starts (live steering)
 		// preempts interruptible tools, except receivers that drain the wake
 		// with an already-aborted signal. Non-interruptible work is never
@@ -3885,7 +4190,7 @@ async function executeToolCalls(
 
 				if (record.prepareError !== undefined) throw record.prepareError;
 				if (record.blocked) {
-					throw new ToolCallBlockedError(record.blockReason);
+					throw new ToolCallBlockedError(record.blockReason, record.refusedBy);
 				}
 				if (transformFailure !== undefined) throw transformFailure.error;
 				// A transform can cancel the external run after
@@ -3904,7 +4209,9 @@ async function executeToolCalls(
 					index,
 					total: toolCalls.length,
 					toolCalls: toolCallInfos,
-					earlierSettled: matches => earlierSettled(index, matches),
+					earlierSettled: matches => earlierSettled(index, matches)?.then(() => {
+						if (skipUnstarted(record)) throw steeredBeforeWork;
+					}),
 					steeringSignal: steeringSoftController.signal,
 					detachSignal: config.detachSignal,
 					providerMetadata: toolCall.providerMetadata,
@@ -3922,6 +4229,21 @@ async function executeToolCalls(
 					const privateArgs = prepareToolExecutionArguments
 						? prepareToolExecutionArguments(observableArgs, toolCall.name, tool)
 						: observableArgs;
+					if (abortBeforeToolExecution()) return;
+					const matcher = (tool as AgentTool & {
+						earlierCallMatcher?(args: Record<string, unknown>, context: import("./types").ToolCallContext | undefined): ((call: EarlierToolCall) => boolean) | undefined;
+					}).earlierCallMatcher?.(privateArgs, toolContext?.toolCall);
+					const dependency = matcher && earlierSettled(index, matcher);
+					if (dependency) {
+						try {
+							await untilAborted(record.signal, dependency);
+						} catch (error) {
+							if (skipUnstarted(record)) throw steeredBeforeWork;
+							// A cooperative wait still has to consume its non-user wake receipt.
+							if (!record.handlesToolInterrupt || record.signal.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
+						}
+					}
+					if (skipUnstarted(record)) throw steeredBeforeWork;
 					if (abortBeforeToolExecution()) return;
 					executionStarted = true;
 					rawResult = await tool.execute(
@@ -3950,14 +4272,19 @@ async function executeToolCalls(
 				if (coerced.malformed || result.isError) isError = true;
 			} catch (e) {
 				caughtError = e;
-				result = transformResult({
-					content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
-					details: {},
-					isError: true,
-				});
-				isError = true;
+				if (e instanceof ToolCallBlockedError && e.refusedBy !== undefined) {
+					result = transformResult(formatToolRefusal(e.refusedBy, e.message));
+				} else {
+					result = transformResult({
+						content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
+						details: {},
+						isError: true,
+					});
+					isError = true;
+				}
 			}
 
+			if (caughtError === steeredBeforeWork) return;
 			if (afterToolCall && (!record.signal.aborted || completedToolExecution)) {
 				try {
 					const after = await afterToolCall(
@@ -4003,6 +4330,14 @@ async function executeToolCalls(
 			}
 		});
 
+		if (caughtError === steeredBeforeWork) {
+			record.skipped = true;
+			recordSkippedTool(telemetry, { toolCallId: toolCall.id, toolName: toolCall.name, status: "skipped" });
+			const skipped = transformResult(createSkippedToolResult("user", false));
+			emitToolResult(record, skipped, true);
+			finishExecuteToolSpan(telemetry, toolSpan, { result: skipped, isError: true, status: "aborted", toolCallId: toolCall.id, toolName: toolCall.name });
+			return;
+		}
 		const interrupted = interruptState.triggered;
 		const perToolAborted = record.signal.aborted;
 		const abortedDuringExecution = perToolAborted && isError && !completedToolExecution;
@@ -4134,13 +4469,24 @@ async function executeToolCalls(
 					STEERING_INTERRUPT_POLL_MS,
 				)
 			: undefined;
+	let beforeGroup: Promise<void> | undefined;
+	let groupStart = 0;
 	for (let index = 0; index < records.length; index++) {
-		tasks.push(
-			runTool(records[index], index).finally(() => {
-				settled[index].resolve();
-				refreshPauseState();
-			}),
-		);
+		const record = records[index];
+		const exclusive = resolveToolConcurrency(record.tool, record.args) === "exclusive";
+		const earlierGroup = exclusive ? settled.slice(groupStart, index) : [];
+		const start = earlierGroup.length > 0
+			? Promise.all(earlierGroup.map(entry => entry.promise))
+			: beforeGroup;
+		const task = start ? start.then(() => runTool(record, index)) : runTool(record, index);
+		tasks.push(task.finally(() => {
+			settled[index].resolve();
+			refreshPauseState();
+		}));
+		if (exclusive) {
+			beforeGroup = settled[index].promise;
+			groupStart = index;
+		}
 	}
 	try {
 		await Promise.allSettled(tasks);
@@ -4175,7 +4521,7 @@ async function executeToolCalls(
 	for (const record of records) {
 		if (record.skipped) continue;
 		for (const text of record.reportedContext) contextPieces.push(sanitizeToolText?.(text) ?? text);
-		if (!record.toolResultMessage?.isError && record.preparedContext !== undefined) {
+		if (!record.toolResultMessage?.isError && !record.result?.details?.refused && !record.result?.details?.scriptError && record.preparedContext !== undefined) {
 			const text = record.preparedContext;
 			contextPieces.push(sanitizeToolText?.(text) ?? text);
 		}
@@ -4288,7 +4634,8 @@ export function createSyntheticToolResultMessage(
 		role: "toolResult",
 		toolCallId: toolCall.id,
 		toolName: toolCall.name,
-		content: [{ type: "text", text: errorMessage ? `${message}: ${errorMessage}` : `${message}.` }],
+		// HANSE: skipped reason stands alone
+		content: [{ type: "text", text: reason === "skipped" && errorMessage ? errorMessage : errorMessage ? `${message}: ${errorMessage}` : `${message}.` }],
 		details,
 		isError: true,
 		timestamp: Date.now(),

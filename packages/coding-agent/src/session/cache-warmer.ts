@@ -175,7 +175,8 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
  * Retention tier a request writes under, or undefined when caching is off.
  *
  * Mirrors the Anthropic provider's retention default (`getCacheControl`):
- * OAuth subscriber seats write 1h entries where the model supports them.
+ * requests write 1h entries where the model supports them, OAuth seat or API key
+ * (CUELO, 2026-10-31); `isOAuthToken` no longer changes the default.
  * `resolveCacheRetention` keeps an explicit option or `PI_CACHE_RETENTION`
  * ahead of that fallback.
  */
@@ -184,7 +185,8 @@ export function resolvePromptCacheTier(
 	options: SimpleStreamOptions | undefined,
 	isOAuthToken = false,
 ): PromptCacheTier | undefined {
-	const longByDefault = isOAuthToken && model.api === "anthropic-messages" && supportsLongCacheRetention(model);
+	// HANSE: the warmer follows the Anthropic 1h default for API keys too
+	const longByDefault = model.api === "anthropic-messages" && supportsLongCacheRetention(model);
 	const retention = resolveCacheRetention(options?.cacheRetention, longByDefault ? "long" : "short");
 	if (retention === "none") return undefined;
 	return retention === "long" && !supportsLongCacheRetention(model) ? "short" : retention;

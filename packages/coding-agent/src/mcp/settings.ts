@@ -52,6 +52,20 @@ export const cfgMcpStartupTimeoutMs = register({
 	},
 });
 
+export const cfgMcpSelection = register({
+	id: "mcp.selection",
+	type: "enum",
+	values: ["all", "per-request"] as const,
+	default: "all",
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Connection Selection",
+		description:
+			"all: connect every enabled server at startup. per-request: connect nothing at startup; before each request an extension selects which enabled servers to connect (new sessions)",
+	},
+});
+
 export const cfgMcpShared = register({
 	id: "mcp.shared",
 	type: "boolean",

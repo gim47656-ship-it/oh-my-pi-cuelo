@@ -62,7 +62,7 @@ it("refuses a shell launch at capacity without starting untracked work", async (
 	try {
 		const tool = new BashTool({ ...session(), asyncJobManager: full });
 		const result = await tool.execute("no-slot", { command: "echo ran > marker &" });
-		expect(result.isError).toBe(true);
+		expect(result.details?.exitCode).toBe(1);
 		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("background job limit") });
 		expect(result.details?.backgroundJobs).toBeUndefined();
 		expect(full.getAllJobs().map(job => job.type)).toEqual(["task"]);

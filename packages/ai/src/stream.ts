@@ -27,6 +27,7 @@ import {
 	type ApiKey,
 	type ApiKeyResolution,
 	createAuthRetryKeyState,
+	cueloIsFallbackKeyBillingRejection,
 	isApiKeyResolver,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
@@ -770,9 +771,11 @@ function isRetryableUpstreamError(
 	error: unknown,
 	status: number | undefined,
 	message: string | undefined,
+	apiKey?: string,
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
+	if (cueloIsFallbackKeyBillingRejection(apiKey, status, message)) return true;
 	if (AIError.isAuthRetryableError(error)) return true;
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
@@ -976,6 +979,14 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
+				// Response headers carry this attempt's account quota. Name the row that
+				// actually sent it so usage ingest never re-resolves the session's current
+				// account, which a mid-request pin switch may already have moved.
+				const onResponse = requestOptions?.onResponse;
+				if (credentialId !== undefined && onResponse) {
+					attemptOptions.onResponse = (response, responseModel, responseSignal) =>
+						onResponse({ ...response, metadata: { ...response.metadata, credentialId } }, responseModel, responseSignal);
+				}
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
@@ -996,6 +1007,7 @@ function streamSimpleRequest<TApi extends Api>(
 							event.error,
 							extractStatusFromAssistantError(event.error),
 							event.error.errorMessage,
+							resolvedApiKeyBearer(resolved),
 						)
 					) {
 						return {
@@ -1024,6 +1036,7 @@ function streamSimpleRequest<TApi extends Api>(
 						error,
 						AIError.status(error),
 						error instanceof Error ? error.message : undefined,
+						resolvedApiKeyBearer(resolved),
 					)
 				) {
 					return { error: contextualizeAuthRetryError(model, error), bufferedEvents };
@@ -1567,12 +1580,17 @@ function mapOptionsForApi<TApi extends Api>(
 
 	switch (model.api) {
 		case "anthropic-messages": {
-			// Omitted summaries win; progress updates replace them where the model writes them.
-			const thinkingDisplay = options?.hideThinkingSummary
-				? "omitted"
-				: options?.thinkingProgressUpdates
+			// HANSE: progress updates win over omitted summaries where the model writes them; elsewhere omitted wins.
+			const thinkingDisplay =
+				options?.thinkingProgressUpdates &&
+				(!options.hideThinkingSummary ||
+					(model.compat !== undefined &&
+						"supportsThinkingDisplayUpdates" in model.compat &&
+						model.compat.supportsThinkingDisplayUpdates === true))
 					? "updates"
-					: undefined;
+					: options?.hideThinkingSummary
+						? "omitted"
+						: undefined;
 			// Explicitly disable thinking when reasoning is not specified, the caller
 			// disabled it, an external scratchpad replaces it, or the model doesn't
 			// support it. These SimpleStreamOptions flags never reach AnthropicOptions

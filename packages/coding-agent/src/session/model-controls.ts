@@ -16,7 +16,7 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
-import { classifyDifficulty } from "../auto-thinking/classifier";
+import { type AnswerTurnChoice, classifyAnswerTurn, classifyDifficulty } from "../auto-thinking/classifier";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -65,8 +65,36 @@ import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
-import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
+import {
+	cfgDefaultThinkingLevel,
+	cfgProvidersAutoThinkingMaxEffort,
+	cfgProvidersAutoThinkingMinEffort,
+	cfgProvidersFireworksTier,
+	cfgTiers,
+} from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
+
+/**
+ * Raise an auto-resolved effort to `providers.autoThinkingMinEffort`: the lowest
+ * supported effort at or above the floor that the auto ceiling
+ * (`providers.autoThinkingMaxEffort`) still allows. A level already at the floor,
+ * no level, or a ladder without such an effort stays unchanged, so a sparse ladder
+ * never snaps up to a tier auto may not pick. The caller's session ceiling still wins.
+ */
+function raiseToAutoThinkingFloor(model: Model, level: Effort | undefined, settings: Settings, policyFloor?: Effort, policyMax = false): Effort | undefined {
+	if (level === undefined) return undefined;
+	const floor = policyFloor ?? cfgProvidersAutoThinkingMinEffort.get(settings);
+	const floorIndex = THINKING_EFFORTS.findIndex(effort => effort === floor);
+	if (THINKING_EFFORTS.indexOf(level) >= floorIndex) return level;
+	const ceiling = policyMax || cfgProvidersAutoThinkingMaxEffort.get(settings) === Effort.Max ? Effort.Max : Effort.XHigh;
+	const ceilingIndex = THINKING_EFFORTS.indexOf(ceiling);
+	return (
+		getSupportedEfforts(model).find(effort => {
+			const index = THINKING_EFFORTS.indexOf(effort);
+			return index >= floorIndex && index <= ceilingIndex;
+		}) ?? level
+	);
+}
 
 /**
  * Role-model cycle in `roleOrder` for a session running `currentModel` whose
@@ -155,6 +183,63 @@ export interface ModelControlsHost {
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
+type LocalEffortContext = import("@oh-my-pi/pi-agent-core").AgentTurnEndContext;
+type LocalEffortMessage = import("@oh-my-pi/pi-agent-core").AgentMessage;
+type LocalEffortVerdict = { effort: Effort; raw: Effort; probabilities: readonly number[] };
+type LocalEffortBounds = { floor: Effort; cap: Effort; supported: Effort[] };
+type LocalEffortPolicy = {
+	localJudge: true; ceiling: Effort; xhighAsMax?: true;
+	hold?: boolean; holdSource?: string;
+};
+type LocalEffortRuntime = {
+	warmup(): Promise<boolean>;
+	hasWeights(): boolean;
+	judge(input: unknown, bounds: LocalEffortBounds): Promise<LocalEffortVerdict | null>;
+	startStep(build: () => unknown, bounds: LocalEffortBounds, signal: AbortSignal): Promise<LocalEffortVerdict | null> | undefined;
+	visibleText(content: string | readonly { type: string; text?: string }[], limit: number, tail?: boolean): string;
+	stepInput(request: string, step: number, content: readonly unknown[], results: LocalEffortContext["toolResults"]): unknown;
+};
+let localEffortRuntime: LocalEffortRuntime | undefined;
+let loadingLocalEffort: Promise<void> | undefined;
+function loadLocalEffort(): LocalEffortRuntime | undefined {
+	// Resolve next to the installed CUELO package, not from a task workspace.
+	loadingLocalEffort ??= import(new URL("../../../../../Tools/OMP_Global_Config/effort-judge/session.ts", import.meta.url).href)
+		.then((runtime: LocalEffortRuntime) => { localEffortRuntime = runtime; void runtime.warmup(); }, () => {});
+	return localEffortRuntime;
+}
+
+/** Share the installed local judge with the stateless code reviewer. */
+export async function judgeLocalReviewerEffort(request: string): Promise<Effort> {
+	loadLocalEffort();
+	await loadingLocalEffort;
+	try {
+		// judge() is opportunistic, unlike startStep(): it never replaces a session waiter.
+		return (await localEffortRuntime?.judge({ request }, { floor: Effort.Low, cap: Effort.XHigh }))?.effort ?? Effort.Medium;
+	} catch {
+		return Effort.Medium;
+	}
+}
+
+function localEffortRoute(model: Model): "responses" | "anthropic" | "message" | undefined {
+	if (!model.reasoning || getSupportedEfforts(model).length === 0) return undefined;
+	if (!takesPerMessageEffort(model)) return "message";
+	if (model.api === "anthropic-messages" && model.provider === "anthropic" &&
+		/^https:\/\/api\.anthropic\.com(?:\/|$)/i.test(model.baseUrl) && model.compat.supportsPerMessageEffort) return "anthropic";
+	if (model.reasoningMode === "pro" || !/^gpt-6(?:[.\-]|$)/i.test(model.id)) return "message";
+	if ((model.api === "openai-codex-responses" && model.provider === "openai-codex" && /^https:\/\/chatgpt\.com(?:\/|$)/i.test(model.baseUrl)) ||
+		(model.api === "openai-responses" && model.provider === "openai" && /^https:\/\/api\.openai\.com(?:\/|$)/i.test(model.baseUrl))) {
+		return model.compat.supportsConfigurationUpdate ? "responses" : "message";
+	}
+	return "message";
+}
+
+type LocalEffortStep = {
+	model: Model; session: string; generation: number; revision: number; result: LocalEffortContext["toolResults"][number];
+	call: string; branch: string | null; cancel: AbortController; request: string;
+	providerState: Map<string, ProviderSessionState>; providerSession: string;
+	operation?: Promise<LocalEffortVerdict | null>; verdict?: LocalEffortVerdict | null;
+};
+
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
 export class ModelControls {
 	readonly #host: ModelControlsHost;
@@ -162,6 +247,10 @@ export class ModelControls {
 	#thinkingLevel: ThinkingLevel | undefined;
 	/** Hard per-session effort ceiling (e.g. a task spawn's `task.maxEffort` cap); recovery paths re-clamp to it. */
 	readonly #thinkingLevelCeiling: ThinkingLevelCeiling | undefined;
+	/** CUELO: the user cap can only lower the per-model spawn cap. */
+	#userThinkingLevelCeiling: Effort | undefined;
+	/** CUELO: auto's last resolution before the ceiling, so a raised ceiling can restore it. */
+	#autoUncappedLevel: Effort | undefined;
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
@@ -196,6 +285,18 @@ export class ModelControls {
 				this.thinkingLevelCeilingFor(this.#model),
 			);
 		}
+		const model = this.#model;
+		if (this.#autoThinking && model && this.#localEffortPolicy(model, "", this.#host.promptGeneration(), undefined, true)) {
+			const makerEffort = Reflect.get(this.#host.settings, Symbol.for("cuelo.makerEffort")) as
+				{ start: Effort.Medium | Effort.High; max: Effort.XHigh } | undefined;
+			// Before the first verdict, expose the profile's initial value without settling Auto.
+			if (makerEffort) this.#thinkingLevel = clampThinkingLevelToCeiling(
+				model, clampAutoThinkingEffort(model, makerEffort.start), this.thinkingLevelCeilingFor(model),
+			) ?? this.#thinkingLevel;
+			loadLocalEffort();
+		}
+		Reflect.set(this.#host.providerSessionState, Symbol.for("cuelo.localEffortJournal"), (model: Model) => this.#localWireJournal(model));
+		Reflect.set(this.#host.providerSessionState, Symbol.for("cuelo.localEffortRejected"), (model: Model) => this.#localEffortRejected(model));
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
 
@@ -210,7 +311,59 @@ export class ModelControls {
 
 	/** Hard per-session effort ceiling on `model`; every thinking-level change is clamped to the active model's. */
 	thinkingLevelCeilingFor(model: Model | undefined): Effort | undefined {
-		return effortCeilingFor(this.#thinkingLevelCeiling, model);
+		const spawn = effortCeilingFor(this.#thinkingLevelCeiling, model);
+		const user = this.#userThinkingLevelCeiling;
+		return user !== undefined &&
+			(spawn === undefined || THINKING_EFFORTS.indexOf(user) < THINKING_EFFORTS.indexOf(spawn))
+			? user
+			: spawn;
+	}
+
+	get thinkingLevelCeiling(): Effort | undefined {
+		return this.thinkingLevelCeilingFor(this.#model);
+	}
+
+	/**
+	 * CUELO: replace the user effort ceiling ("auto, but at most X"); `undefined` clears it.
+	 * The construction-time (task spawn) ceiling stays a hard bound: the effective ceiling is the
+	 * lower of the two, so this path never widens a spawn cap. The current level is re-clamped;
+	 * while `auto` is configured the resolved level is re-clamped from its pre-ceiling
+	 * resolution and `auto` stays configured. `record: false` (startup restore) applies the
+	 * ceiling without appending a transcript entry.
+	 */
+	setThinkingLevelCeiling(ceiling: Effort | undefined, record: boolean = true): void {
+		this.#userThinkingLevelCeiling = ceiling;
+		const model = this.#model;
+		const effective = this.thinkingLevelCeilingFor(model);
+		const previous = this.#thinkingLevel;
+		let next: ThinkingLevel | undefined;
+		if (this.#autoThinking) {
+			const base =
+				this.#autoResolvedLevel === undefined
+					? resolveProvisionalAutoLevel(model)
+					: (this.#autoUncappedLevel ?? this.#autoResolvedLevel);
+			const capped = clampThinkingLevelToCeiling(model, base, effective);
+			if (capped === undefined) return;
+			if (this.#autoResolvedLevel !== undefined) this.#autoResolvedLevel = capped;
+			next = capped;
+		} else {
+			next = resolveThinkingLevelForModel(
+				model,
+				clampThinkingLevelToCeiling(model, previous, effective),
+			);
+		}
+		if (next === previous) return;
+		this.#thinkingLevel = next;
+		this.#applyThinkingLevelToAgent(next);
+		if (record) {
+			this.#host.clearInheritedProviderPromptCacheKey();
+			this.#host.sessionManager.appendThinkingLevelChange(next, this.configuredThinkingLevel());
+		}
+		this.#host.emit(
+			this.#autoThinking
+				? { type: "thinking_level_changed", thinkingLevel: next, configured: AUTO_THINKING }
+				: { type: "thinking_level_changed", thinkingLevel: next },
+		);
 	}
 
 	/** Configured selector, preserving `auto` while classification is active. */
@@ -250,8 +403,353 @@ export class ModelControls {
 		return this.#serviceTierByFamily;
 	}
 
+	#effortRevision = 0;
+	#rejectedLocalEffort = new Set<string>();
+	#rejectionSession?: string;
+	#holdLocalStepGeneration?: number;
+	#turnLocalEffort?: { model: Model; previous: Effort; effort: Effort; revision: number };
+	#sentLocalEffort?: { model: Model; previous: Effort; effort: Effort; revision: number; call?: string };
+	#makerTask?: { generation: number; request: string };
+	#localAnswer?: { generation: number; model: Model; pending: Promise<AnswerTurnChoice | undefined> };
+	#pendingLocalEffort?: LocalEffortStep;
+
+	#localEffortPolicy(model: Model, request: string, generation: number, input?: {
+		added?: string; solutionSpace?: string; child?: boolean; raiseOnly?: boolean; agentOrigin?: boolean;
+	}, preload = false): LocalEffortPolicy | undefined {
+		// Message verdicts need no provider state; the step path and wire journal check it themselves.
+		if (!localEffortRoute(model) || (!preload && generation !== this.#host.promptGeneration())) return undefined;
+		const policy = Reflect.get(globalThis, Symbol.for("cuelo.autoThinkingPolicy"));
+		if (typeof policy !== "function") return undefined;
+		const makerEffort = Reflect.get(this.#host.settings, Symbol.for("cuelo.makerEffort"));
+		try {
+			const decision = policy({ provider: model.provider, modelId: model.id, supportedEfforts: getSupportedEfforts(model),
+				request, ...input, localRoute: true, child: input?.child || makerEffort !== undefined,
+				makerEffort, current: this.#autoResolvedLevel, raiseOnly: input?.raiseOnly === true });
+			return decision?.localJudge === true ? decision : undefined;
+		} catch { return undefined; }
+	}
+
+	#localEffortBounds(model: Model, policy: LocalEffortPolicy): LocalEffortBounds {
+		const levels = getSupportedEfforts(model);
+		const cap = policy.ceiling ?? Effort.XHigh;
+		const maxAlias = policy.xhighAsMax && cap === Effort.XHigh && !levels.includes(Effort.XHigh);
+		const supported: Effort[] = [];
+		const ceiling = this.thinkingLevelCeilingFor(model) ?? Effort.Max;
+		for (const level of levels) {
+			if (THINKING_EFFORTS.indexOf(level) > THINKING_EFFORTS.indexOf(ceiling)) continue;
+			const mapped = maxAlias && level === Effort.Max ? Effort.XHigh : level;
+			const index = THINKING_EFFORTS.indexOf(mapped);
+			if (index >= THINKING_EFFORTS.indexOf(Effort.Low) && index <= THINKING_EFFORTS.indexOf(Effort.XHigh)) supported.push(mapped);
+		}
+		return { floor: Effort.Low, cap, supported };
+	}
+
+	#localWireEffort(model: Model, effort: Effort): Effort {
+		return effort === Effort.XHigh && !getSupportedEfforts(model).includes(Effort.XHigh) ? Effort.Max : effort;
+	}
+
+	#localEffortKey(model: Model): string {
+		return model.provider + "/" + model.id + "@" + model.baseUrl;
+	}
+
+	#localEffortRejected(model: Model): boolean {
+		const manager = this.#host.sessionManager;
+		const id = manager.getSessionId();
+		if (this.#rejectionSession !== id) {
+			this.#rejectionSession = id;
+			this.#rejectedLocalEffort.clear();
+			for (const entry of manager.getEntriesView()) {
+				if (entry.type !== "custom" || entry.customType !== "auto-thinking-decision") continue;
+				const data = entry.data as { phase?: unknown; model?: unknown } | undefined;
+				if (data?.phase === "local-rejection" && typeof data.model === "string") this.#rejectedLocalEffort.add(data.model);
+			}
+		}
+		return this.#rejectedLocalEffort.has(this.#localEffortKey(model));
+	}
+
+	#localEffortLog(data: Record<string, unknown>): boolean {
+		try { this.#host.sessionManager.appendCustomEntry("auto-thinking-decision", data); return true; }
+		catch (error) { logger.warn("auto-thinking: local decision record failed", { error: String(error) }); return false; }
+	}
+
+	#savedLocalEffort(model: Model): Effort | undefined {
+		const branch = this.#host.sessionManager.getBranchView();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i]!;
+			if (entry.type === "reset_boundary" || entry.type === "model_change") break;
+			if (entry.type === "thinking_level_change" && entry.configured !== AUTO_THINKING) break;
+			if (entry.type !== "custom" || entry.customType !== "auto-thinking-decision") continue;
+			const data = entry.data as { model?: string; applied?: Effort } | undefined;
+			if (data?.model === this.#localEffortKey(model) && data.applied && getSupportedEfforts(model).includes(data.applied)) {
+				return clampThinkingLevelToCeiling(model, data.applied, this.thinkingLevelCeilingFor(model));
+			}
+		}
+		return undefined;
+	}
+
+	async #applyLocalEffortTurn(model: Model, request: string, generation: number, policy: LocalEffortPolicy, steering: boolean, agentOrigin: boolean, makerTask: boolean): Promise<void> {
+		const revision = ++this.#effortRevision;
+		this.#clearLocalEffortStep();
+		this.#turnLocalEffort = undefined;
+		this.#autoEscalateTools = this.#autoEscalateErrors = 0;
+		const bounds = this.#localEffortBounds(model, policy);
+		const wasResolved = this.#autoResolvedLevel;
+		if (makerTask) this.#makerTask = { generation, request: request.slice(0, 600) };
+		const capped = bounds.supported.filter(level => THINKING_EFFORTS.indexOf(level) <= THINKING_EFFORTS.indexOf(bounds.cap));
+		const start = capped.includes(Effort.Medium) ? Effort.Medium : capped[0];
+		const fallback = start === undefined ? toReasoningEffort(this.#thinkingLevel) : this.#localWireEffort(model, start);
+		const previous = wasResolved ?? this.#savedLocalEffort(model);
+		const current = previous ?? fallback;
+		const key = this.#localEffortKey(model);
+		const runtime = loadLocalEffort();
+		const skip = this.#localEffortRejected(model) ? "rejected" : agentOrigin ? "agent" :
+			policy.hold ? policy.holdSource ?? "hold" : undefined;
+		if (!steering && !agentOrigin && !makerTask && !policy.hold) {
+			const route = this.#answerRouteFor(model, request);
+			if (route) this.#localAnswer = { generation, model, pending: this.#judgeAnswerOnly(model, request, route.question) };
+		}
+		let verdict: LocalEffortVerdict | null = null;
+		if (!skip && runtime) {
+			try {
+				const branch = this.#host.sessionManager.getBranchView();
+				let prev = "";
+				for (let i = branch.length - 1; i >= 0; i--) {
+					const entry = branch[i]!;
+					if (entry.type === "reset_boundary") break;
+					if (entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "error") {
+						prev = runtime.visibleText(entry.message.content, 1000, true);
+						if (prev) break;
+					}
+				}
+				verdict = await runtime.judge({ request, prev }, bounds);
+			} catch { /* A failed local judgment never fails the turn. */ }
+		}
+		if (revision !== this.#effortRevision || generation !== this.#host.promptGeneration() || !this.#autoThinking || this.#model !== model) return;
+		const effort = verdict ? this.#localWireEffort(model, verdict.effort) :
+			(!skip && previous !== undefined && runtime?.hasWeights() === false) ? fallback : current;
+		if (effort !== undefined && (!skip || wasResolved === undefined)) {
+			this.#autoUncappedLevel = effort;
+			this.#resolveAutoThinkingLevel(effort);
+		}
+		if (current && effort && current !== effort) this.#turnLocalEffort = { model, previous: current, effort, revision };
+		this.#localEffortLog({
+			path: verdict ? "classifier" : skip ? "hold" : "fallback", phase: "local-turn", model: key,
+			classifier: verdict?.raw ?? null, applied: this.#thinkingLevel ?? null, changed: current !== effort,
+			raw: verdict?.raw ?? null, probabilities: verdict?.probabilities ?? null, skipped: skip ?? (verdict ? null : "unavailable"),
+			clamped: verdict ? verdict.raw !== verdict.effort : false, steering, agentOrigin,
+		});
+	}
+
+	startLocalEffortStep(messages: readonly LocalEffortMessage[], context: LocalEffortContext): void {
+		this.#clearLocalEffortStep();
+		const model = this.#model;
+		const result = context.toolResults.at(-1);
+		if (!this.#autoThinking || !model || !result || context.message.role !== "assistant" ||
+			localEffortRoute(model) !== "responses" || this.#localEffortRejected(model) ||
+			this.#holdLocalStepGeneration === this.#host.promptGeneration()) return;
+		// A replayed assistant tail can yield a new tool result. Its durable
+		// decision, if any, wins over inference, even when it originally skipped.
+		const call = result.toolCallId;
+		const anchor = this.#localStepAnchor(call);
+		const generation = this.#host.promptGeneration();
+		let request = "";
+		let stepNumber = 0;
+		const runtime = loadLocalEffort();
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i]!;
+			if (message.role === "assistant") stepNumber++;
+			if (message.role !== "user") continue;
+			if (message.synthetic) return;
+			if ("attribution" in message && message.attribution === "agent") {
+				const makerTask = this.#makerTask;
+				if (makerTask?.generation !== generation || !makerTask.request ||
+					runtime?.visibleText(message.content, 600) !== makerTask.request) return;
+				request = makerTask.request;
+			} else {
+				request = runtime?.visibleText(message.content, 600) ?? (typeof message.content === "string" ? message.content.slice(0, 600) : "");
+			}
+			break;
+		}
+		if (!request) return;
+		const policy = this.#localEffortPolicy(model, request, generation);
+		if (!policy || policy.hold) return;
+		const providerState = this.#host.agent.providerSessionState;
+		const providerSession = this.#host.agent.sessionId;
+		if (!providerState || !providerSession) return;
+		const pending: LocalEffortStep = this.#pendingLocalEffort = {
+			model, session: this.#host.sessionId(), generation, revision: this.#effortRevision, result,
+			call, branch: anchor, cancel: new AbortController(), request, providerState, providerSession,
+		};
+		if (this.#localStepReplay(model, call, anchor) || !runtime) {
+			pending.verdict = null;
+			return;
+		}
+		const content = context.message.content;
+		try {
+			pending.operation = runtime.startStep(
+				() => runtime.stepInput(request, stepNumber, content, context.toolResults),
+				this.#localEffortBounds(model, policy), pending.cancel.signal,
+			)?.then(verdict => pending.verdict = verdict, () => pending.verdict = null);
+		} catch { pending.verdict = null; }
+		if (!pending.operation) pending.verdict = null;
+	}
+
+	#localStepReplay(model: Model, call: string, anchor: string | null): { applied?: Effort } | undefined {
+		if (anchor === null) return undefined;
+		const key = this.#localEffortKey(model);
+		const branch = this.#host.sessionManager.getBranchView();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i]!;
+			if (entry.type === "custom" && entry.customType === "auto-thinking-decision") {
+				const data = entry.data as { phase?: string; model?: string; call?: string; branch?: string | null; applied?: Effort } | undefined;
+				if (data?.phase === "local-step" && data.model === key && data.call === call && data.branch === anchor) return data;
+			}
+			if (entry.type === "reset_boundary" || (entry.type === "message" && entry.message.role === "user")) break;
+		}
+		return undefined;
+	}
+
+	#clearLocalEffortStep(): void {
+		const pending = this.#pendingLocalEffort;
+		this.#pendingLocalEffort = undefined;
+		pending?.cancel.abort();
+	}
+
+	consumeLocalEffortStep(messages: readonly LocalEffortMessage[], model: Model, signal?: AbortSignal): void | (() => void) | Promise<() => void> {
+		const pending = this.#pendingLocalEffort;
+		const turn = this.#turnLocalEffort;
+		this.#turnLocalEffort = undefined;
+		this.#sentLocalEffort = turn?.model === model && turn.revision === this.#effortRevision ? turn : undefined;
+		if (!pending) return;
+		const valid = () => {
+			if (signal?.aborted || pending.cancel.signal.aborted || this.#pendingLocalEffort !== pending ||
+				!this.#autoThinking || this.#model !== model || pending.model !== model ||
+				pending.session !== this.#host.sessionId() || pending.generation !== this.#host.promptGeneration() ||
+				pending.revision !== this.#effortRevision || this.#localEffortRejected(model) ||
+				pending.providerState !== this.#host.agent.providerSessionState || pending.providerSession !== this.#host.agent.sessionId) return false;
+			const policy = this.#localEffortPolicy(model, pending.request, pending.generation);
+			return policy !== undefined && !policy.hold;
+		};
+		if (!valid()) { this.#clearLocalEffortStep(); return; }
+		let matches = false;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i]!;
+			if (message.role === "toolResult") { matches = message === pending.result; break; }
+			if (message.role === "user" || message.role === "assistant") break;
+		}
+		const anchor = matches ? this.#localStepAnchor(pending.call) : null;
+		if (!anchor || (pending.branch && anchor !== pending.branch)) { this.#clearLocalEffortStep(); return; }
+		const replay = this.#localStepReplay(model, pending.call, anchor);
+		// Awaiting the verdict must not change session or wire state. The
+		// provider loop calls this closure synchronously at actual dispatch.
+		const commit = (verdict: LocalEffortVerdict | null | undefined, waitMs: number) => () => {
+			try {
+				if (valid() && this.#localStepAnchor(pending.call) === anchor) {
+					this.#finishLocalEffortStep(model, pending.call, anchor, replay, verdict, waitMs);
+				}
+			} finally {
+				if (this.#pendingLocalEffort === pending) this.#clearLocalEffortStep();
+			}
+		};
+		if (replay || pending.verdict !== undefined || !pending.operation) {
+			return commit(pending.verdict ?? null, 0);
+		}
+		const started = performance.now();
+		const deadline = started + 300;
+		const canceled = signal ? AbortSignal.any([signal, pending.cancel.signal]) : pending.cancel.signal;
+		return new Promise(resolve => {
+			let settled = false;
+			const done = (verdict: LocalEffortVerdict | null | undefined) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				canceled.removeEventListener("abort", abort);
+				const now = performance.now();
+				resolve(commit(now >= deadline ? undefined : verdict, now - started));
+			};
+			const abort = () => done(undefined);
+			// One absolute deadline races the whole operation, including queued
+			// work, warmup and inference. Timer delivery can lag the deadline.
+			const timer = setTimeout(() => done(undefined), Math.max(0, Math.ceil(deadline - performance.now())));
+			canceled.addEventListener("abort", abort, { once: true });
+			void pending.operation!.then(verdict => {
+				if (!canceled.aborted) done(verdict);
+			});
+		});
+	}
+
+	#finishLocalEffortStep(model: Model, call: string, anchor: string, replay: { applied?: Effort } | undefined,
+		verdict: LocalEffortVerdict | null | undefined, waitMs: number): void {
+		const previous = toReasoningEffort(this.#thinkingLevel);
+		const effort = replay ? replay.applied : verdict ? this.#localWireEffort(model, verdict.effort) : previous;
+		const applied = clampThinkingLevelToCeiling(model, effort, this.thinkingLevelCeilingFor(model));
+		if (!replay && !this.#localEffortLog({
+			path: verdict ? "classifier" : "fallback", phase: "local-step", model: this.#localEffortKey(model),
+			call, branch: anchor, classifier: verdict?.raw ?? null, raw: verdict?.raw ?? null,
+			probabilities: verdict?.probabilities ?? null, previous: previous ?? null, applied: applied ?? null, changed: previous !== applied,
+			skipped: verdict ? null : verdict === undefined ? "late" : "unavailable", late: verdict === undefined,
+			clamped: verdict ? verdict.raw !== verdict.effort : false, waitMs,
+		})) return;
+		if (applied !== undefined && applied !== previous) {
+			this.#autoUncappedLevel = applied;
+			this.#resolveAutoThinkingLevel(applied);
+			if (previous) this.#sentLocalEffort = { model, previous, effort: applied, revision: this.#effortRevision, call };
+		}
+	}
+
+	recordLocalEffortResponse(message: LocalEffortMessage): void {
+		const sent = this.#sentLocalEffort;
+		if (!sent || message.role !== "assistant" || message.provider !== sent.model.provider || message.model !== sent.model.id) return;
+		this.#sentLocalEffort = undefined;
+		if (message.stopReason !== "error" ||
+			!/configuration_update|output_config|(?:reasoning[. _-])?effort.{0,50}(?:unsupported|invalid|not supported)|(?:unsupported|invalid).{0,50}effort/i.test(message.errorMessage ?? "")) return;
+		this.#rejectedLocalEffort.add(this.#localEffortKey(sent.model));
+		if (this.#autoThinking && this.#model === sent.model && this.#thinkingLevel === sent.effort && this.#effortRevision === sent.revision) {
+			this.#autoUncappedLevel = sent.previous;
+			this.#resolveAutoThinkingLevel(sent.previous);
+		}
+		this.#localEffortLog({ path: "fallback", phase: "local-rejection", model: this.#localEffortKey(sent.model),
+			call: sent.call ?? null, raw: sent.effort, applied: this.#thinkingLevel ?? null, skipped: "rejected" });
+	}
+
+	#localStepAnchor(call: string): string | null {
+		const branch = this.#host.sessionManager.getBranchView();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i]!;
+			if (entry.type !== "message") continue;
+			if (entry.message.role === "toolResult") return entry.message.toolCallId === call ? entry.id : null;
+			if (entry.message.role === "user" || entry.message.role === "assistant") break;
+		}
+		return null;
+	}
+
+	#localWireJournal(model: Model) {
+		if (localEffortRoute(model) !== "responses" || !this.#localEffortPolicy(model, "", this.#host.promptGeneration())) return undefined;
+		const manager = this.#host.sessionManager;
+		const key = this.#localEffortKey(model);
+		return {
+			read: () => {
+				const branch = manager.getBranchView();
+				for (let i = branch.length - 1; i >= 0; i--) {
+					const entry = branch[i]!;
+					if (entry.type === "reset_boundary") break;
+					if (entry.type !== "custom" || entry.customType !== "auto-effort-wire-state") continue;
+					const data = entry.data as { model?: string; state?: unknown } | undefined;
+					if (data?.model === key) return data.state;
+				}
+				return undefined;
+			},
+			write: (state: unknown) => {
+				try { manager.appendCustomEntry("auto-effort-wire-state", { model: key, state: structuredClone(state) }); }
+				catch (error) { logger.warn("auto-thinking: wire state record failed", { error: String(error) }); }
+			},
+		};
+	}
+
 	/** Restores thinking state from a transcript without persisting a new entry. */
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+		this.#effortRevision++;
+		this.#clearLocalEffortStep();
 		this.#autoThinking = level === AUTO_THINKING;
 		this.#autoResolvedLevel = undefined;
 		this.#thinkingLevel =
@@ -270,6 +768,8 @@ export class ModelControls {
 
 	/** Restores an exact thinking snapshot after a failed session switch. */
 	restoreThinkingSnapshot(level: ThinkingLevel | undefined, auto: boolean, resolved: Effort | undefined): void {
+		this.#effortRevision++;
+		this.#clearLocalEffortStep();
 		this.#thinkingLevel = level;
 		this.#autoThinking = auto;
 		this.#autoResolvedLevel = resolved;
@@ -630,6 +1130,8 @@ export class ModelControls {
 	 * user turn. Later classifications persist only changed concrete resolutions.
 	 */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+		this.#effortRevision++;
+		this.#clearLocalEffortStep();
 		if (level === AUTO_THINKING) {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
@@ -724,8 +1226,54 @@ export class ModelControls {
 		return nextLevel;
 	}
 
+	#autoLoad = { started: false, child: false, repeat: false, tools: 0, errors: 0, escalated: false, ultrathink: false };
+	#autoEscalateTools = 0;
+	#autoEscalateErrors = 0;
+
+	/** Count actual tool executions, not model steps; never re-judge load. */
+	recordAutoThinkingToolEvent(event: { type: string; isError?: boolean }, generation: number): void {
+		const load = this.#autoLoad;
+		if (!this.#autoThinking || !load.started || (!load.repeat && load.escalated) || load.ultrathink) return;
+		const tools = event.type === "tool_execution_start";
+		const errors = event.type === "tool_execution_end" && event.isError;
+		if (tools) load.tools++;
+		else if (errors) load.errors++;
+		else return;
+		if (load.repeat
+			? (tools && this.#autoEscalateTools > 0 && load.tools % this.#autoEscalateTools === 0) ||
+				(errors && this.#autoEscalateErrors > 0 && load.errors % this.#autoEscalateErrors === 0)
+			: (this.#autoEscalateTools > 0 && load.tools >= this.#autoEscalateTools) ||
+				(this.#autoEscalateErrors > 0 && load.errors >= this.#autoEscalateErrors)) {
+			load.escalated = true;
+			void this.applyAutoThinkingLevel("", generation, undefined, { raiseOnly: true, escalate: { tools: load.tools, errors: load.errors } });
+		}
+	}
+
+	/** Previous visible exchange only: no tools, thinking, or agent coordination. */
+	#autoThinkingContext(): { user?: string; assistant?: string } | undefined {
+		let user: string | undefined;
+		let assistant: string | undefined;
+		const branch = this.#host.sessionManager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type !== "message") continue;
+			const message = entry.message;
+			if ("attribution" in message && message.attribution === "agent") continue;
+			if (message.role !== "user" && message.role !== "assistant") continue;
+			const text = typeof message.content === "string" ? message.content : message.content
+				.filter(block => block.type === "text").map(block => block.text).join("\n");
+			if (message.role === "assistant" && assistant === undefined && text.trim()) assistant = text;
+			if (message.role === "user" && user === undefined && !message.synthetic && text.trim()) user = text;
+			if (user !== undefined && assistant !== undefined) break;
+		}
+		return user || assistant ? { ...(user ? { user } : {}), ...(assistant ? { assistant } : {}) } : undefined;
+	}
+
 	/** Timeout (ms) for per-turn auto-thinking classification before falling back. */
 	static readonly #AUTO_THINKING_TIMEOUT_MS = 4000;
+	// CUELO answer route: this generation's batched judge label, and the model a routed turn replaced.
+	#answerChoice: (AnswerTurnChoice & { generation: number }) | undefined;
+	#answerRoute: { previous: Model; previousLevel: ThinkingLevel | undefined; target: Model } | undefined;
 
 	/**
 	 * Classify the current user turn and set the effective thinking level for it.
@@ -735,20 +1283,170 @@ export class ModelControls {
 	 * level, or uses the provisional concrete level before the first resolution.
 	 * Never throws into the turn, and never clears `#autoThinking`.
 	 */
-	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
+	async applyAutoThinkingLevel(
+		promptText: string,
+		generation: number,
+		solutionSpace?: string,
+		// CUELO: 실행 중 사용자 steering·follow-up 재판정은 같은 턴 안에서 강도를 올리기만 한다.
+		options?: { raiseOnly?: boolean; added?: string; agentOrigin?: boolean; child?: boolean; escalate?: { tools: number; errors: number } },
+	): Promise<void> {
 		const model = this.#model;
 		if (!model?.reasoning) return;
 		// Models with reasoning but no controllable effort surface (devin-agent
 		// Cascade routes effort via sibling model ids, not a wire param) have
 		// nothing to pick — skip classification rather than discard its result.
 		if (getSupportedEfforts(model).length === 0) return;
+		const localPolicy = this.#localEffortPolicy(model, promptText, generation, { ...options, solutionSpace });
+		const explicitMaximum = !options?.agentOrigin && this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink");
+		if (explicitMaximum) this.#holdLocalStepGeneration = generation;
+		if (localPolicy && options?.escalate) return;
+		if (localPolicy && !explicitMaximum) {
+			await this.#applyLocalEffortTurn(model, options?.added ?? promptText, generation, localPolicy, options?.raiseOnly === true, options?.agentOrigin === true, options?.child === true && !options?.raiseOnly);
+			return;
+		}
 
+		const makerEffort = Reflect.get(this.#host.settings, Symbol.for("cuelo.makerEffort")) as
+			{ start: Effort.Medium | Effort.High; max: Effort.XHigh } | undefined;
+		const initializeRoutedLoad = makerEffort !== undefined && !this.#autoLoad.started;
+		const makerHistory = initializeRoutedLoad ? this.#host.sessionManager.getBranch() : undefined;
+		const firstRouted = makerHistory !== undefined && !makerHistory.some(entry => entry.type === "message" && entry.message.role === "assistant");
+		const agentHold = options?.agentOrigin === true && !initializeRoutedLoad;
+		const ultrathink = !makerEffort && !options?.agentOrigin && this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink");
+		const beginTurn = !options?.raiseOnly && !agentHold && (!(options?.child || makerEffort) || !this.#autoLoad.started);
+		const previousLoad = this.#autoLoad;
+		if (beginTurn) {
+			this.#autoLoad = { started: true, child: options?.child === true || makerEffort !== undefined, repeat: makerEffort !== undefined, tools: 0, errors: 0, escalated: false, ultrathink };
+			if (makerHistory && !firstRouted) {
+				for (const entry of makerHistory) {
+					if (entry.type === "custom" && entry.customType === "tool_execution_start") this.#autoLoad.tools++;
+					if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.isError) this.#autoLoad.errors++;
+				}
+			}
+		} else if (ultrathink) this.#autoLoad.ultrathink = true;
+		let raiseAt = 0.5;
+		let holdSource: string | undefined;
+		let classifierDecision: { probabilities: Record<string, number> | null; argmax: string; chosen: string; raiseAt: number; contextUsed: boolean } | undefined;
+		let policyFloor: Effort | undefined;
+		let policyCeiling: Effort | undefined;
+		let policyHold = false;
+		let policyXhighAsMax = false;
+		// The explicit maximum keyword bypasses the optional harness policy too.
+		if (!ultrathink) {
+			this.#autoEscalateTools = this.#autoEscalateErrors = 0;
+			try {
+				const autoPolicy = Reflect.get(globalThis, Symbol.for("cuelo.autoThinkingPolicy"));
+				if (typeof autoPolicy === "function") {
+					const decision = autoPolicy({
+						provider: model.provider, modelId: model.id,
+						supportedEfforts: getSupportedEfforts(model),
+						request: promptText, added: options?.added, solutionSpace,
+						raiseOnly: options?.raiseOnly === true, current: this.#autoResolvedLevel,
+						child: this.#autoLoad.child, ...(makerEffort === undefined ? {} : { makerEffort }), agentOrigin: options?.agentOrigin === true,
+					});
+					if (decision !== undefined) {
+						if (decision === null || typeof decision !== "object") {
+							logger.debug("auto-thinking: ignoring invalid policy result");
+						} else {
+							const { floor, ceiling, hold, xhighAsMax } = decision;
+							if (Number.isFinite(decision.raiseAt) && decision.raiseAt > 0 && decision.raiseAt <= 1) raiseAt = decision.raiseAt;
+							if (decision.holdSource === "agent" || decision.holdSource === "prefix" || decision.holdSource === "notice") holdSource = decision.holdSource;
+							this.#autoEscalateTools = Number.isSafeInteger(decision.escalateTools) && decision.escalateTools >= 0 ? decision.escalateTools : 0;
+							this.#autoEscalateErrors = Number.isSafeInteger(decision.escalateErrors) && decision.escalateErrors >= 0 ? decision.escalateErrors : 0;
+							if (floor === Effort.Low || floor === Effort.Medium || floor === Effort.High || floor === Effort.XHigh) {
+								policyFloor = floor;
+							} else if (floor !== undefined) {
+								logger.debug("auto-thinking: ignoring invalid policy floor");
+							}
+							if (ceiling === Effort.Low || ceiling === Effort.Medium || ceiling === Effort.High || ceiling === Effort.XHigh) {
+								policyCeiling = ceiling;
+							} else if (ceiling !== undefined) {
+								logger.debug("auto-thinking: ignoring invalid policy ceiling");
+							}
+							if (typeof hold === "boolean") policyHold = hold;
+							else if (hold !== undefined) logger.debug("auto-thinking: ignoring invalid policy hold");
+							if (xhighAsMax === true) policyXhighAsMax = true;
+							else if (xhighAsMax !== undefined) logger.debug("auto-thinking: ignoring invalid policy xhighAsMax");
+						}
+					}
+				} else if (autoPolicy !== undefined) {
+					logger.debug("auto-thinking: ignoring non-function policy");
+				}
+			} catch (error) {
+				raiseAt = 0.5;
+				this.#autoEscalateTools = this.#autoEscalateErrors = 0;
+				policyFloor = undefined;
+				policyCeiling = undefined;
+				policyHold = false;
+				policyXhighAsMax = false;
+				logger.debug("auto-thinking: policy failed; using core policy", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		const policyMax = policyXhighAsMax && getSupportedEfforts(model).includes(Effort.Max) &&
+			!getSupportedEfforts(model).includes(Effort.XHigh);
+		if (beginTurn && previousLoad.started && (holdSource === "prefix" || holdSource === "notice")) this.#autoLoad = previousLoad;
+		if (makerEffort) {
+			policyFloor = makerEffort.start;
+			const supported = getSupportedEfforts(model);
+			const promoteMax = policyXhighAsMax && supported.includes(Effort.Max) && !supported.includes(Effort.XHigh);
+			policyCeiling = promoteMax ? undefined : makerEffort.max;
+		}
+		policyHold ||= firstRouted || options?.agentOrigin === true;
 		let resolved: Effort | undefined;
-		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
+		if (agentHold) {
+			resolved = this.#thinkingLevel as Effort | undefined;
+		} else if (options?.escalate) {
+			const ceiling = policyCeiling ?? (policyMax || cfgProvidersAutoThinkingMaxEffort.get(this.#host.settings) === Effort.Max ? Effort.Max : Effort.XHigh);
+			const current = THINKING_EFFORTS.indexOf(this.#thinkingLevel as Effort);
+			resolved = getSupportedEfforts(model).find(effort => THINKING_EFFORTS.indexOf(effort) > current &&
+				THINKING_EFFORTS.indexOf(effort) <= THINKING_EFFORTS.indexOf(ceiling));
+			if (resolved === undefined) return;
+		} else if (ultrathink) {
 			// The user explicitly asked for maximum thinking; bypass the classifier
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.
 			resolved = clampAutoThinkingEffort(model, Effort.Max);
+		} else if (policyHold) {
+			const autoCeiling = policyCeiling ?? (policyMax || cfgProvidersAutoThinkingMaxEffort.get(this.#host.settings) === Effort.Max ? Effort.Max : Effort.XHigh);
+			const floorIndex = THINKING_EFFORTS.indexOf(policyFloor ?? cfgProvidersAutoThinkingMinEffort.get(this.#host.settings));
+			const ceilingIndex = THINKING_EFFORTS.indexOf(autoCeiling);
+			const firstHeld = getSupportedEfforts(model).find(effort => {
+				const index = THINKING_EFFORTS.indexOf(effort);
+				return index >= floorIndex && index <= ceilingIndex;
+			}) ?? resolveProvisionalAutoLevel(model);
+			// A session loaded from its file has no in-memory resolution. Once it has a user turn,
+			// the level it was working at is the last auto level its transcript recorded, or the
+			// provisional level when no change was ever recorded. A new session starts at the floor.
+			let recorded: Effort | undefined;
+			if (this.#autoResolvedLevel === undefined) {
+				let hasUserTurn = false;
+				let change: { level?: string | null; auto: boolean } | undefined;
+				const branch = this.#host.sessionManager.getBranch();
+				for (let index = branch.length - 1; index >= 0 && !(hasUserTurn && change !== undefined); index--) {
+					const entry = branch[index];
+					if (entry.type === "message" && entry.message.role === "user") hasUserTurn = true;
+					else if (change === undefined && entry.type === "thinking_level_change") {
+						change = { level: entry.thinkingLevel, auto: entry.configured === AUTO_THINKING };
+					}
+				}
+				if (hasUserTurn) {
+					const level = change?.auto ? change.level : undefined;
+					recorded = change === undefined
+						? resolveProvisionalAutoLevel(model)
+						: THINKING_EFFORTS.find(effort => effort === level);
+				}
+			}
+			// A keyword's maximum bypass applies to that turn, not later holds.
+			resolved = raiseToAutoThinkingFloor(
+				model,
+				this.#autoResolvedLevel === undefined
+					? recorded === undefined ? firstHeld : clampAutoThinkingEffort(model, recorded, autoCeiling)
+					: clampAutoThinkingEffort(model, this.#autoUncappedLevel ?? this.#autoResolvedLevel, autoCeiling),
+				this.#host.settings,
+				policyFloor,
+				policyMax,
+			);
 		} else {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
@@ -758,10 +1456,13 @@ export class ModelControls {
 			};
 			try {
 				resolved = await classifyDifficulty(
-					{ request: promptText, solutionSpace },
+					{ request: promptText, solutionSpace, context: !options?.raiseOnly && !options?.child && !solutionSpace?.trim() ? this.#autoThinkingContext() : undefined },
 					{
 						settings: this.#host.settings,
 						registry: this.#host.modelRegistry,
+						raiseAt,
+						onDecision: decision => { classifierDecision = decision; },
+						xhighAsMax: policyMax,
 						model,
 						sessionId: this.#host.sessionId(),
 						signal: controller.signal,
@@ -771,6 +1472,9 @@ export class ModelControls {
 							if (entryId) usageOwner.parentId = entryId;
 						},
 						telemetry: this.#host.agent.telemetry,
+						...(beginTurn && !options?.child && !options?.agentOrigin && makerEffort === undefined && !solutionSpace?.trim()
+							? this.#answerJudgeDeps(model, promptText, generation)
+							: {}),
 					},
 				);
 			} catch (error) {
@@ -787,14 +1491,66 @@ export class ModelControls {
 		if (this.#host.promptGeneration() !== generation || !this.#autoThinking || !modelsAreEqual(this.#model, model)) {
 			return;
 		}
+		// CUELO: Auto 판정 기록용 — 확정 직전의 강도.
+		const decisionBefore = this.#thinkingLevel;
 
-		const effort = clampThinkingLevelToCeiling(
+		const effort = agentHold ? this.#thinkingLevel as Effort | undefined : clampThinkingLevelToCeiling(
 			model,
-			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
+			clampThinkingLevelToCeiling(model, raiseToAutoThinkingFloor(
+				model,
+				resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
+				this.#host.settings,
+				policyFloor,
+				policyMax,
+			), policyCeiling),
 			this.thinkingLevelCeilingFor(model),
 		);
 		if (effort === undefined) return;
-		this.#resolveAutoThinkingLevel(effort);
+		// CUELO: raise-only — 같은 턴의 재판정은 현재보다 높을 때만 반영한다(상태·기록·이벤트 모두 그대로).
+		if (
+			options?.raiseOnly &&
+			this.#thinkingLevel !== undefined &&
+			THINKING_EFFORTS.indexOf(effort) <= THINKING_EFFORTS.indexOf(this.#thinkingLevel as Effort)
+		) {
+			if (policyCeiling !== undefined) {
+				this.#autoUncappedLevel = clampThinkingLevelToCeiling(model, this.#autoUncappedLevel ?? this.#autoResolvedLevel, policyCeiling);
+			}
+			return;
+		}
+		// CUELO: remember the pre-ceiling resolution so raising the ceiling can restore it.
+		if (!agentHold) this.#autoUncappedLevel = clampThinkingLevelToCeiling(model, raiseToAutoThinkingFloor(
+			model,
+			resolved ??
+				(this.#autoResolvedLevel === undefined ? undefined : (this.#autoUncappedLevel ?? this.#autoResolvedLevel)) ??
+				resolveProvisionalAutoLevel(model),
+			this.#host.settings,
+			policyFloor,
+			policyMax,
+		), policyCeiling);
+		if (!agentHold) this.#resolveAutoThinkingLevel(effort);
+		// CUELO: Auto 판정 기록 — 분류 결과와 적용 강도를 컨텍스트 밖 custom 항목으로 남긴다.
+		try {
+			this.#host.sessionManager.appendCustomEntry("auto-thinking-decision", {
+				path: options?.escalate ? "escalate" : ultrathink ? "ultrathink" : policyHold ? "hold" : resolved === undefined ? "fallback" : "classifier",
+				classifier: ultrathink || policyHold ? null : (resolved ?? null),
+				floor: policyFloor ?? null,
+				ceiling: policyCeiling ?? null,
+				sessionCeiling: this.thinkingLevelCeilingFor(model) ?? null,
+				applied: effort,
+				changed: decisionBefore !== effort,
+				raiseOnly: options?.raiseOnly === true,
+				probabilities: classifierDecision?.probabilities ?? null,
+				argmax: classifierDecision?.argmax ?? null,
+				raiseAt,
+				chosen: classifierDecision?.chosen ?? null,
+				contextUsed: classifierDecision?.contextUsed ?? false,
+				agentOrigin: options?.agentOrigin === true || holdSource === "agent",
+				...(holdSource === "prefix" || holdSource === "notice" ? { holdSource } : {}),
+				...(options?.escalate ? { counters: options.escalate } : {}),
+			});
+		} catch (error) {
+			logger.warn("auto-thinking: decision record failed", { error: error instanceof Error ? error.message : String(error) });
+		}
 	}
 
 	/**
@@ -807,12 +1563,18 @@ export class ModelControls {
 	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
 	 */
 	applyChillax(promptText: string): boolean {
+		if (this.#autoThinking && Reflect.has(this.#host.settings, Symbol.for("cuelo.makerEffort"))) return false;
 		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
 		const model = this.#model;
 		if (!model?.reasoning || !takesPerMessageEffort(model)) return false;
 		const floor = getSupportedEfforts(model)[0];
 		if (floor === undefined) return false;
+		this.#holdLocalStepGeneration = this.#host.promptGeneration();
+		this.#effortRevision++;
+		this.#clearLocalEffortStep();
 		if (this.#autoThinking) {
+			// CUELO: chillax is this turn's pre-ceiling auto resolution.
+			this.#autoUncappedLevel = floor;
 			this.#resolveAutoThinkingLevel(floor);
 			return true;
 		}
@@ -823,6 +1585,166 @@ export class ModelControls {
 		return true;
 	}
 
+	/** CUELO answer route: the configured route for a human Main turn on the session's default-role model. */
+	#answerRouteFor(model: Model, request: string): { model: string; question: Parameters<typeof classifyAnswerTurn>[1] } | undefined {
+		try {
+			const policy = Reflect.get(globalThis, Symbol.for("cuelo.answerRoute"));
+			if (typeof policy !== "function") return undefined;
+			const route = policy({ provider: model.provider, modelId: model.id, request });
+			if (!route || typeof route.model !== "string" || route.question?.type !== "choice") return undefined;
+			// A model the user switched this session to is theirs; only the default-role model is routed.
+			const defaultModel = this.resolveRoleModel("default");
+			return defaultModel && modelsAreEqual(defaultModel, model) ? route : undefined;
+		} catch (error) {
+			logger.debug("answer-route: ignoring failed route policy", { error: error instanceof Error ? error.message : String(error) });
+			return undefined;
+		}
+	}
+
+	#answerJudgeDeps(model: Model, request: string, generation: number): { answerQuestion?: Parameters<typeof classifyAnswerTurn>[1]; onAnswer?: (answer: AnswerTurnChoice) => void } {
+		const route = this.#answerRouteFor(model, request);
+		return route ? { answerQuestion: route.question, onAnswer: answer => { this.#answerChoice = { ...answer, generation }; } } : {};
+	}
+
+	/** CUELO answer route: true while a routed turn's model is live; the session then refuses model fallback. */
+	get answerRouteActive(): boolean {
+		return this.#answerRoute !== undefined && modelsAreEqual(this.#model, this.#answerRoute.target);
+	}
+
+	/** CUELO answer route: every assistant message the routed run appended must carry the routed model's identity. */
+	answerRouteIdentityFailure(messages: readonly { role: string; provider?: string; model?: string }[], prior: ReadonlySet<object>): string | undefined {
+		const route = this.#answerRoute;
+		if (!route) return undefined;
+		const target = route.target.provider + "/" + route.target.id;
+		for (const message of messages) {
+			if (message.role !== "assistant" || prior.has(message)) continue;
+			const answered = message.provider + "/" + message.model;
+			if (answered !== target) return "Answer route: " + target + " had to answer this question, but " + answered + " answered. Treat that answer as unverified.";
+		}
+		return undefined;
+	}
+
+	/**
+	 * CUELO answer route: move a human Main turn the judge labels `answer` to the configured model. Uses the label
+	 * batched into this turn's auto-thinking request; a pinned-effort session asks one standalone judge question. An
+	 * auto session whose classification gave no label is not routed. Returns a
+	 * user-visible error when the configured model cannot take the turn; it never answers on another model.
+	 */
+	async routeAnswerTurn(promptText: string, generation: number, signal?: AbortSignal): Promise<string | undefined> {
+		const batched = this.#answerChoice?.generation === generation ? this.#answerChoice : undefined;
+		this.#answerChoice = undefined;
+		const model = this.#model;
+		const route = model ? this.#answerRouteFor(model, promptText) : undefined;
+		if (!model || !route) return undefined;
+		let answer: AnswerTurnChoice | undefined = batched;
+		const local = this.#localAnswer;
+		this.#localAnswer = undefined;
+		if (!answer && local?.generation === generation && local.model === model) answer = await local.pending;
+		const usedLocalEffort = local?.generation === generation && local.model === model;
+		if (!answer && !this.#autoThinking) answer = await this.#judgeAnswerOnly(model, promptText, route.question, signal);
+		if (this.#host.promptGeneration() !== generation || !modelsAreEqual(this.#model, model) || answer?.choice !== "answer") return undefined;
+		const failure = (reason: string) =>
+			"Answer route: " + route.model + " must answer this question, but " + reason + ". The question was not sent to another model.";
+		const slash = route.model.indexOf("/");
+		const target = this.#host.modelRegistry.find(route.model.slice(0, slash), route.model.slice(slash + 1));
+		if (!target) return failure("it is not in the model registry");
+		const auto = this.#autoThinking;
+		const previousLevel = auto ? undefined : this.#thinkingLevel;
+		const classified = this.#autoUncappedLevel ?? this.#autoResolvedLevel;
+		try {
+			await this.setModelTemporary(target, undefined, { ephemeral: true }, "automatic");
+		} catch (error) {
+			return failure(error instanceof Error ? error.message : String(error));
+		}
+		if (!modelsAreEqual(this.#model, target)) return failure("the model switch did not land");
+		this.#answerRoute = { previous: model, previousLevel, target };
+		if (auto && (!usedLocalEffort || localEffortRoute(target)) && target.reasoning && getSupportedEfforts(target).length > 0) {
+			// Keep this turn's classification and apply the routed model's own floor and cap.
+			const levels: readonly string[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
+			let floor: Effort | undefined;
+			let ceiling: Effort | undefined;
+			try {
+				const policy = Reflect.get(globalThis, Symbol.for("cuelo.autoThinkingPolicy"));
+				const decision = typeof policy === "function"
+					? policy({ provider: target.provider, modelId: target.id, supportedEfforts: getSupportedEfforts(target), localRoute: localEffortRoute(target) !== undefined, request: promptText, raiseOnly: false, child: false, agentOrigin: false })
+					: undefined;
+				if (levels.includes(decision?.floor)) floor = decision.floor;
+				if (levels.includes(decision?.ceiling)) ceiling = decision.ceiling;
+			} catch (error) {
+				logger.debug("answer-route: effort policy failed", { error: error instanceof Error ? error.message : String(error) });
+			}
+			const effort = clampThinkingLevelToCeiling(
+				target,
+				clampThinkingLevelToCeiling(target, raiseToAutoThinkingFloor(
+					target,
+					classified === undefined ? resolveProvisionalAutoLevel(target) : clampAutoThinkingEffort(target, classified),
+					this.#host.settings,
+					floor,
+				), ceiling),
+				this.thinkingLevelCeilingFor(target),
+			);
+			if (effort !== undefined) {
+				this.#autoUncappedLevel = effort;
+				this.#resolveAutoThinkingLevel(effort);
+			}
+		}
+		try {
+			this.#host.sessionManager.appendCustomEntry("answer-route", {
+				from: model.provider + "/" + model.id,
+				model: route.model,
+				path: batched ? "batched" : "standalone",
+				probability: answer.probability,
+				thinkingLevel: this.#thinkingLevel ?? null,
+			});
+		} catch (error) {
+			logger.warn("answer-route: record failed", { error: error instanceof Error ? error.message : String(error) });
+		}
+		return undefined;
+	}
+
+	async #judgeAnswerOnly(model: Model, promptText: string, question: Parameters<typeof classifyAnswerTurn>[1], signal?: AbortSignal): Promise<AnswerTurnChoice | undefined> {
+		const controller = new AbortController();
+		const abort = () => controller.abort();
+		signal?.addEventListener("abort", abort, { once: true });
+		const timer = setTimeout(abort, ModelControls.#AUTO_THINKING_TIMEOUT_MS);
+		const usageOwner = { sessionId: this.#host.sessionManager.getSessionId(), parentId: this.#host.sessionManager.getLeafId() };
+		try {
+			return await classifyAnswerTurn({ request: promptText, context: this.#autoThinkingContext() }, question, {
+				settings: this.#host.settings,
+				registry: this.#host.modelRegistry,
+				model,
+				sessionId: this.#host.sessionId(),
+				signal: controller.signal,
+				metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
+				onUsage: usage => {
+					const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
+					if (entryId) usageOwner.parentId = entryId;
+				},
+				telemetry: this.#host.agent.telemetry,
+			});
+		} catch (error) {
+			logger.debug("answer-route: classification failed; the turn stays on the session model", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+		}
+		return undefined;
+	}
+
+	/** CUELO answer route: give the next prompt back to the model a routed turn replaced. */
+	async restoreAnswerRoute(): Promise<void> {
+		const route = this.#answerRoute;
+		this.#answerChoice = undefined;
+		if (!route) return;
+		// Keep the record until the switch lands, so a failed restore is retried by the next prompt.
+		if (modelsAreEqual(this.#model, route.target)) {
+			await this.setModelTemporary(route.previous, route.previousLevel, { ephemeral: true }, "automatic");
+		}
+		this.#answerRoute = undefined;
+	}
+
 	/**
 	 * Settle auto on the level a starting run thinks at when no classification
 	 * resolved it (IRC wakes, resumed runs, agent-originated and synthetic turns),
@@ -831,7 +1753,9 @@ export class ModelControls {
 	 */
 	settleAutoThinkingLevel(): void {
 		if (!this.#autoThinking || this.#autoResolvedLevel !== undefined) return;
-		const effort = toReasoningEffort(this.#thinkingLevel);
+		const model = this.#model;
+		const saved = model && localEffortRoute(model) ? this.#savedLocalEffort(model) : undefined;
+		const effort = saved ?? toReasoningEffort(this.#thinkingLevel);
 		if (effort !== undefined) this.#resolveAutoThinkingLevel(effort);
 	}
 

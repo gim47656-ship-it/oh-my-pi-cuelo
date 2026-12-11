@@ -29,7 +29,9 @@ import {
 	cfgMnemopiPolyphonicRecall,
 	cfgMnemopiProactiveLinking,
 	cfgMnemopiRecallContextTurns,
+	cfgMnemopiRecallDenseGate,
 	cfgMnemopiRecallLimit,
+	cfgMnemopiRecallDenseBand,
 	cfgMnemopiRecallMaxQueryChars,
 	cfgMnemopiRetainEveryNTurns,
 	cfgMnemopiScoping,
@@ -59,7 +61,11 @@ export interface MnemopiBackendConfig {
 	proactiveLinking: boolean;
 	retainEveryNTurns: number;
 	recallLimit: number;
+	/** HANSE: per-result dense band; the automatic injection drops results whose raw dense cosine trails the best by more than this. 0 disables. */
+	recallDenseBand: number;
 	recallContextTurns: number;
+	/** HANSE: turn-level dense gate; best raw dense cosine below this skips the automatic injection. 0 disables. */
+	recallDenseGate: number;
 	recallMaxQueryChars: number;
 	injectionTokenLimit: number;
 	debug: boolean;
@@ -72,15 +78,23 @@ export interface MnemopiBackendConfig {
 
 export function loadMnemopiConfig(settings: Settings, agentDir: string): MnemopiBackendConfig {
 	const configuredDbPath = cfgMnemopiDbPath.get(settings);
-	const cwd = settings.getCwd();
+	// HANSE: a linked worktree resolves its memory banks from the main checkout
+	const cwd = mainCheckoutPath(settings.getCwd());
 	const scoping = cfgMnemopiScoping.get(settings);
 	// Separators only: `path.normalize` would also collapse `..`, which names another directory after a symlink.
 	const dbPath = configuredDbPath?.trim()
 		? expandTilde(configuredDbPath.trim()).replaceAll("/", path.sep)
 		: path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db");
 	const scope = computeMnemopiBankScope(cfgMnemopiBank.get(settings), cwd, scoping);
+	// HANSE: a repository subfolder also recalls the repository root's project bank
 	const recallBanks =
-		scoping === "global" ? scope.recallBanks : extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd);
+		scoping === "global"
+			? scope.recallBanks
+			: extendRecallWithLegacyBanks(
+					withRepoRootBank(scope.recallBanks, cfgMnemopiBank.get(settings), dbPath, cwd),
+					dbPath,
+					cwd,
+				);
 	const llmMode = cfgMnemopiLlmMode.get(settings);
 	const embeddingOverride = cfgMnemopiEmbeddingModel.get(settings);
 	const embeddingVariant = cfgMnemopiEmbeddingVariant.get(settings);
@@ -105,7 +119,9 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 		proactiveLinking: cfgMnemopiProactiveLinking.get(settings),
 		retainEveryNTurns: Math.max(1, Math.floor(cfgMnemopiRetainEveryNTurns.get(settings))),
 		recallLimit: Math.max(1, Math.floor(cfgMnemopiRecallLimit.get(settings))),
+		recallDenseBand: Math.min(1, Math.max(0, Number(cfgMnemopiRecallDenseBand.get(settings)) || 0)),
 		recallContextTurns: Math.max(1, Math.floor(cfgMnemopiRecallContextTurns.get(settings))),
+		recallDenseGate: Math.min(1, Math.max(0, Number(cfgMnemopiRecallDenseGate.get(settings)) || 0)),
 		recallMaxQueryChars: Math.max(256, Math.floor(cfgMnemopiRecallMaxQueryChars.get(settings))),
 		injectionTokenLimit: Math.max(256, Math.floor(cfgMnemopiInjectionTokenLimit.get(settings))),
 		debug: cfgMnemopiDebug.get(settings),
@@ -195,6 +211,39 @@ export function computeMnemopiBankScope(
 	}
 }
 
+/**
+ * HANSE: the main checkout path matching a cwd inside a linked git worktree, else cwd unchanged. A worktree's .git file
+ * names its admin dir (<common>/worktrees/<name>), whose commondir file leads back to the common git dir; the main
+ * checkout is that dir's parent when it is named .git and git does not call it bare (a bare repository has none, even one
+ * stored as <dir>/.git). Asking git reads quoted values, comments and includes in its config the way git does, in about a
+ * millisecond, and only for a cwd inside a linked worktree. A session in <repo>-worktrees/<branch> then uses the banks of
+ * the same folder in the main checkout instead of a new bank per worktree. A pointer this platform cannot open (dangling,
+ * or a Windows drive path read from WSL), a submodule's .git file (no commondir) and a failed git call keep cwd.
+ */
+function mainCheckoutPath(cwd: string): string {
+	try {
+		const start = path.resolve(cwd || ".");
+		let dir = start;
+		while (!fs.existsSync(path.join(dir, ".git"))) {
+			const parent = path.dirname(dir);
+			if (parent === dir) return cwd;
+			dir = parent;
+		}
+		const dotGit = path.join(dir, ".git");
+		if (!fs.statSync(dotGit).isFile()) return cwd;
+		const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf8"))?.[1];
+		if (!gitdir) return cwd;
+		const admin = path.resolve(dir, gitdir);
+		const common = path.resolve(admin, fs.readFileSync(path.join(admin, "commondir"), "utf8").trim());
+		if (path.basename(common) !== ".git" || path.dirname(admin) !== path.join(common, "worktrees")) return cwd;
+		const bare = Bun.spawnSync(["git", "--git-dir", common, "rev-parse", "--is-bare-repository"], { stdout: "pipe", stderr: "ignore" });
+		if (bare.exitCode !== 0 || bare.stdout.toString().trim() !== "false") return cwd;
+		return path.join(path.dirname(common), path.relative(dir, start));
+	} catch {
+		return cwd;
+	}
+}
+
 function sharedBank(configured: string | undefined): string {
 	return sanitizeBankName(configured) ?? DEFAULT_SHARED_BANK;
 }
@@ -254,36 +303,101 @@ export function extendRecallWithLegacyBanks(
 		const have = new Set(resolved);
 		const extras: string[] = [];
 		let scanned = 0;
+		// HANSE: legacy scan counts only banks that hold working memory
 		for (const entry of entries) {
 			if (!entry.isDirectory() || have.has(entry.name)) continue;
 			if (scanned >= LEGACY_BANK_SCAN_LIMIT) break;
-			scanned++;
 			const candidate = path.join(banksDir, entry.name, "mnemopi.db");
-			if (bankOnlyHasCwd(candidate, cwdAbs)) extras.push(entry.name);
+			const signature = legacyBankSignature(candidate);
+			if (signature === undefined || emptyLegacyBanks.get(candidate) === signature) continue;
+			const probe = probeLegacyBank(candidate, cwdAbs);
+			if (probe === "empty") {
+				// Memoize only when nothing wrote to the bank while it was probed; a changed signature is probed again next scan.
+				if (legacyBankSignature(candidate) === signature) emptyLegacyBanks.set(candidate, signature);
+				continue;
+			}
+			// An unreadable bank (corrupt, locked, no working_memory table) holds no readable working memory either.
+			if (probe === "unreadable") continue;
+			scanned++;
+			if (probe === "safe") extras.push(entry.name);
 		}
 		return extras.length === 0 ? resolved : [...resolved, ...extras];
 	});
 }
 
-function bankOnlyHasCwd(dbPath: string, cwd: string): boolean {
-	try {
-		try {
-			return probeBankCwd(dbPath, cwd, true);
-		} catch (error) {
-			if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CANTOPEN") throw error;
-			// Recreate missing WAL sidecars without ignoring concurrent WAL rows or
-			// creating a database that has disappeared since directory enumeration.
-			return probeBankCwd(dbPath, cwd, false);
-		}
-	} catch (error) {
-		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
-		return false;
+/**
+ * HANSE: recall-only addition for a session opened below a repository root: the root's project bank (the bank a
+ * session at the root writes to) joins the recall set when its database already exists. The nearest directory
+ * holding `.git` (a directory, or a worktree's file) is the root. Writes stay on the cwd's own bank, and a root bank
+ * that was never written is not opened, so no new bank database appears.
+ */
+function withRepoRootBank(
+	resolved: readonly string[],
+	configured: string | undefined,
+	dbPath: string,
+	cwd: string,
+): readonly string[] {
+	const start = path.resolve(cwd || ".");
+	let dir = start;
+	while (!fs.existsSync(path.join(dir, ".git"))) {
+		const parent = path.dirname(dir);
+		if (parent === dir) return resolved;
+		dir = parent;
 	}
+	if (dir === start) return resolved;
+	const rootBank = projectBank(configured, dir);
+	if (resolved.includes(rootBank)) return resolved;
+	if (!fs.existsSync(path.join(path.dirname(dbPath), "banks", rootBank, "mnemopi.db"))) return resolved;
+	return [...resolved, rootBank];
 }
 
-function probeBankCwd(dbPath: string, cwd: string, readonly: boolean): boolean {
-	const db = new Database(dbPath, readonly ? { readonly: true } : { readwrite: true, create: false });
+/**
+ * HANSE: banks found without working memory in this process, keyed by bank database path, valued by
+ * {@link legacyBankSignature} at that time. An unchanged signature means no write reached the bank since, so the
+ * session-start scan skips it with two `stat` calls instead of reopening it.
+ */
+const emptyLegacyBanks = new Map<string, string>();
+
+/** Size and mtime of a bank database and its WAL (any write changes one of them); undefined when the database is missing. */
+function legacyBankSignature(dbPath: string): string | undefined {
+	let db: fs.Stats;
 	try {
+		db = fs.statSync(dbPath);
+	} catch {
+		return undefined;
+	}
+	let wal = "-";
+	try {
+		const stat = fs.statSync(`${dbPath}-wal`);
+		wal = `${stat.size}:${stat.mtimeMs}`;
+	} catch {
+		// No WAL file: the database file alone carries the state.
+	}
+	return `${db.size}:${db.mtimeMs}:${wal}`;
+}
+
+/**
+ * "empty" = no working_memory row; "unreadable" = row existence could not be read (not a database, locked, no
+ * working_memory table). Neither can qualify, and neither counts toward the scan cap. Once rows are known to exist:
+ * "safe" = every working_memory row carries `cwd` (and at least one does); "unsafe" = anything else, including a
+ * qualification query that fails on malformed metadata.
+ */
+function probeLegacyBank(dbPath: string, cwd: string, readonly = true): "empty" | "safe" | "unsafe" | "unreadable" {
+	let db: Database | undefined;
+	try {
+		try {
+			db = new Database(dbPath, readonly ? { readonly: true } : { readwrite: true, create: false });
+			using holding = db.prepare<{ holds: number }, []>("SELECT EXISTS(SELECT 1 FROM working_memory) AS holds");
+			if (holding.get()?.holds !== 1) return "empty";
+		} catch (error) {
+			if (readonly && error instanceof Error && "code" in error && error.code === "SQLITE_CANTOPEN") {
+				// Recreate missing WAL sidecars without ignoring concurrent WAL rows or
+				// creating a database that has disappeared since directory enumeration.
+				return probeLegacyBank(dbPath, cwd, false);
+			}
+			logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
+			return "unreadable";
+		}
 		// "Safe" = no row with a different/missing cwd AND at least one matching row. Both probes stop at
 		// the first hit, and CASE skips the matching probe once an unsafe row disqualifies the bank.
 		using statement = db.prepare<{ safe: number }, [string]>(`
@@ -292,10 +406,16 @@ function probeBankCwd(dbPath: string, cwd: string, readonly: boolean): boolean {
 					ELSE EXISTS(SELECT 1 FROM working_memory WHERE json_extract(metadata_json, '$.cwd') = ?1)
 				END AS safe
 		`);
-		const row = statement.get(cwd);
-		return row?.safe === 1;
+		return statement.get(cwd)?.safe === 1 ? "safe" : "unsafe";
+	} catch (error) {
+		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
+		return "unsafe";
 	} finally {
-		db.close();
+		try {
+			db?.close();
+		} catch {
+			// nothing to do: the handle is already gone.
+		}
 	}
 }
 

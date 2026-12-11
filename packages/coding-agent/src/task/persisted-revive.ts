@@ -23,7 +23,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -31,6 +31,8 @@ import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
+import { cfgScopeWorkerEnabled, type ScopeGrant } from "../exec/settings";
+import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
@@ -41,6 +43,7 @@ import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
+	MAKER_EFFORT_ENTRY,
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
@@ -96,6 +99,7 @@ export interface PersistedReviveSpec {
 	readonly id: string;
 	readonly displayName: string;
 	readonly parentId: string | undefined;
+	readonly makerScope?: { grant: ScopeGrant; sessionId: string; cwd: string };
 	readonly sessionFile: string;
 	/** Backend that supplied the child's persisted session contract. */
 	readonly sessionStorage?: SessionStorage;
@@ -164,6 +168,21 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 	};
 }
 
+/** HANSE: depth of a cold-revived subagent from its persisted parent chain; a top-level (`main`) parent ends the climb. */
+export function revivedTaskDepth(ref: { parentId?: string }, registry: Pick<AgentRegistryApi, "get">): number {
+	let taskDepth = 1;
+	let parentId = ref.parentId;
+	const seen = new Set<string>();
+	while (parentId && parentId !== MAIN_AGENT_ID && !seen.has(parentId)) {
+		const parent = registry.get(parentId);
+		if (parent?.kind === "main") break;
+		seen.add(parentId);
+		taskDepth++;
+		parentId = parent?.parentId;
+	}
+	return taskDepth;
+}
+
 /**
  * Build the factory the {@link AgentLifecycleManager} uses to cold-revive a
  * `parked` subagent ref restored from disk (Agent Hub scan, collab mirror, or a
@@ -210,17 +229,26 @@ export function createPersistedSubagentReviverFactory(
 		// taskDepth drives real capability gating (task-spawn allowance, memory
 		// startup, …); derive it from the persisted parent chain rather than
 		// assuming a fixed level.
-		let taskDepth = 1;
-		let parentId = ref.parentId;
-		const seen = new Set<string>();
-		while (parentId && parentId !== MAIN_AGENT_ID && !seen.has(parentId)) {
-			seen.add(parentId);
-			taskDepth++;
-			parentId = registry.get(parentId)?.parentId;
-		}
+		const taskDepth = revivedTaskDepth(ref, registry);
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
+			let makerScope: PersistedReviveSpec["makerScope"];
+			if (process.platform === "linux" && persistedAgentName(ref.displayName, peek.init!) === "maker"
+				&& cfgScopeWorkerEnabled.get(ctx.settings.grantAuthority())) {
+				const parent = ref.parentId === (ctx.session.getAgentId?.() ?? MAIN_AGENT_ID)
+					? ctx.session : registry.get(ref.parentId ?? "")?.session;
+				const parentFile = parent?.sessionManager.getSessionFile();
+				const cwd = ctx.session.sessionManager.getCwd();
+				const restore = Reflect.get(globalThis, Symbol.for("@cuelo/scope-worker/restore"));
+				const grant = parentFile && sessionFile !== parentFile && sessionFileBelongsToRoot(sessionFile, parentFile)
+					&& peek.cwd === cwd && parent?.sessionManager.getCwd() === cwd
+					? restore?.(ctx.settings.getAgentDir(), {
+						parentSessionId: parent.sessionManager.getSessionId(), sessionId: peek.id, file: sessionFile, id: ref.id, cwd,
+					}) : undefined;
+				if (!grant) throw new Error("Scope worker: no trusted grant for this subagent session");
+				makerScope = { grant, sessionId: peek.id, cwd };
+			}
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -231,6 +259,7 @@ export function createPersistedSubagentReviverFactory(
 				root,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
+				makerScope,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
@@ -403,6 +432,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// them); expanding again is a no-op for those and only resolves aliases
 	// in files written before that. Absent = unadvised (the
 	// createSubagentSettings default).
+	const savedMakerEffort = init.agent === "maker"
+		? entries.findLast(entry => entry.type === "custom" && entry.customType === MAKER_EFFORT_ENTRY)?.data
+		: undefined;
+	const range = savedMakerEffort as { start?: unknown; max?: unknown } | undefined;
+	const makerEffort = (range?.start === "medium" || range?.start === "high") && range.max === "xhigh"
+		? { start: range.start, max: range.max } as const
+		: undefined;
 	const subagentSettings = createSubagentSettings(spec.settings, {
 		...subagentLspWritethroughSettings(spec.settings),
 		...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
@@ -422,7 +458,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 		...cacheRetentionSettings(init.cacheRetention),
-	});
+	}, undefined, makerEffort);
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
 	// inherited role chains are resolved only at spawn).
@@ -447,6 +483,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		: sessionLocalModel
 			? [sessionLocalModel, ...(spawnModelPattern === undefined ? [] : [spawnModelPattern].flat())]
 			: spawnModelPattern;
+	const makerScope = spec.makerScope;
+	if (process.platform === "linux" && persistedAgentName(ref.displayName, init) === "maker"
+		&& cfgScopeWorkerEnabled.get(spec.settings.grantAuthority())
+		&& (!makerScope || makerScope.sessionId !== reopened.getSessionId() || makerScope.cwd !== reopened.getCwd()
+			|| makerScope.cwd !== spec.root.sessionManager.getCwd() || init.isolated)) {
+		await reopened.close();
+		throw new Error("Scope worker: no trusted grant for this subagent session");
+	}
 	const artifactManager = spec.artifactManager;
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
 	// A restricted persisted contract must not consult process-global MCP
@@ -488,6 +532,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
+			...(makerEffort ? { thinkingLevel: "auto" as const } : {}),
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
@@ -585,6 +630,23 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	if (init.taskEffortCeiling && session.model) {
 		try {
 			assertModelFitsTaskEffortCeiling(session.model, taskEffortCeiling(spec.settings));
+		} catch (error) {
+			mcpFollower?.dispose();
+			await session.dispose();
+			throw error;
+		}
+	}
+	if (makerScope) {
+		try {
+			const profile = subagentSettings.getAgentDir();
+			const runtime = await import(profile + "/sandbox/scope-runtime.mjs");
+			const { daemonDir } = await import("../daemon/paths");
+			await runtime.findScope(makerScope.sessionId)?.finish();
+			const record = await runtime.bindScope(makerScope.sessionId, {
+				...makerScope.grant, cwd: makerScope.cwd, profile, artifacts: reopened.getArtifactsDir(), daemonDir: daemonDir(),
+			});
+			session.finishRevivedScope = record.finish;
+			await record.rest();
 		} catch (error) {
 			mcpFollower?.dispose();
 			await session.dispose();

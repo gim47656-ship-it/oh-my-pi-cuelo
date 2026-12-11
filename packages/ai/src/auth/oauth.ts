@@ -287,8 +287,9 @@ export class OAuthAccounts implements OAuthApi {
 
 	/**
 	 * Read-only list of stored OAuth accounts for `provider` in stable storage
-	 * order, WITHOUT refreshing any token. The array position (0-based) is the
-	 * selector displayed by a "pick the Nth account" UI as `position + 1`.
+	 * order, WITHOUT refreshing any token. Each account's `position` (0-based) is its
+	 * account seat, displayed by a "pick the Nth account" UI as `position + 1`. CUELO: an
+	 * auth-failed account keeps its seat empty, so positions can have gaps.
 	 *
 	 * When `sessionId` is supplied, the session-sticky OAuth credential is marked
 	 * `active`. No account is active before that session has resolved or pinned a
@@ -304,10 +305,13 @@ export class OAuthAccounts implements OAuthApi {
 				? this.#deps.pool.entries(provider)[sessionCredential.index]?.id
 				: undefined;
 		const activeLastUsedAtMs = activeCredentialId !== undefined ? sessionCredential?.lastUsedAtMs : undefined;
-		return this.#getStoredOAuthSelections(provider).map((selection, position) => {
+		// CUELO: `position` is the account seat (CredentialPool.oauthSeatIds), not the index in this
+		// active-only list, so a later account is never renumbered into an auth-failed account's seat.
+		const seats = this.#deps.pool.oauthSeatIds(provider);
+		return this.#getStoredOAuthSelections(provider).map(selection => {
 			const active = selection.credentialId === activeCredentialId;
 			return {
-				position,
+				position: seats.indexOf(selection.credentialId),
 				credentialId: selection.credentialId,
 				accountId: selection.credential.accountId,
 				email: selection.credential.email,

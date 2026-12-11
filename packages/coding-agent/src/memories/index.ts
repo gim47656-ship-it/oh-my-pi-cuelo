@@ -449,7 +449,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
 			session,
-			fallbackRole: "default",
+			fallbackRole: "smol",
 		});
 		if (!phase1Model) {
 			logger.debug("Phase1 skipped: no model available");

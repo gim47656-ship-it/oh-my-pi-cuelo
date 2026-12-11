@@ -128,7 +128,18 @@ export class TodoTracker {
 		return this.#clonePhases(this.#phases);
 	}
 
-	/** Replaces todo phases with a defensive clone. */
+	/**
+	 * Replaces todo phases with a defensive clone and publishes the new list.
+	 *
+	 * Every tracker mutation funnels through here, so this is also where a
+	 * subscriber learns that the canonical list moved. The `todo` tool result only
+	 * covers tool calls: `/todo`, an RPC `set_todos`, a TUI reconciliation and a
+	 * branch rehydrate change the list with no record of their own. The payload is a
+	 * second clone, so a subscriber cannot reach the tracker's copy and a later
+	 * `setPhases` cannot rewrite a list someone already holds. Dispatch is
+	 * fire-and-forget: this method stays synchronous and never re-enters the
+	 * tracker, and a failing listener only leaves the notification undelivered.
+	 */
 	setPhases(phases: TodoPhase[]): void {
 		this.#phases = this.#clonePhases(phases);
 		// Every state write lands here — the native tool, a Cursor sync, or a
@@ -136,6 +147,11 @@ export class TodoTracker {
 		// rations. Views, failed batches, and unchanged reads never arrive.
 		this.#midRunNudgeCount = 0;
 		this.#host.phasesChanged?.();
+		this.#host
+			.emitSessionEvent({ type: "todo_changed", phases: this.#clonePhases(this.#phases) })
+			.catch(error => {
+				logger.debug("Todo change notification failed", { error: String(error) });
+			});
 	}
 
 	/** Rehydrates todo phases from the current transcript branch. */
@@ -401,7 +417,12 @@ export class TodoTracker {
 	#clonePhases(phases: TodoPhase[]): TodoPhase[] {
 		return phases.map(phase => ({
 			name: phase.name,
-			tasks: phase.tasks.map(task => ({ content: task.content, status: task.status })),
+			// CUELO: todo dependencies ride the tracker clone, so `todo_changed` and state snapshots carry them.
+			tasks: phase.tasks.map(task => {
+				const clone: TodoPhase["tasks"][number] = { content: task.content, status: task.status };
+				if (Array.isArray(task.dependsOn) && task.dependsOn.length > 0) clone.dependsOn = [...task.dependsOn];
+				return clone;
+			}),
 		}));
 	}
 }

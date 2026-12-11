@@ -155,7 +155,7 @@ if "__omp_prelude_loaded__" not in globals():
             self.output = output
             self.exit_code = exit_code
 
-    def sh(command: str, timeout: float | None = None) -> str:
+    def sh(command: str, timeout: float | None = None, *, cwd: str | Path | None = None) -> str:  # CUELO explicit sh cwd
         """Run ``command`` on the embedded bash engine and return its output.
 
         The host side lives in ``eval/shell-bridge.ts``. Raises ShellError on a
@@ -164,6 +164,8 @@ if "__omp_prelude_loaded__" not in globals():
         if not isinstance(command, str):
             raise TypeError(f"sh() expects a command string (got {type(command).__name__})")
         args = {"command": command}
+        if cwd is not None:  # CUELO explicit sh cwd args
+            args["cwd"] = str(cwd)
         if timeout is not None:
             args["timeout"] = timeout
         result = _bridge_call("__shell__", args)
@@ -400,32 +402,33 @@ if "__omp_prelude_loaded__" not in globals():
 
         return current
 
-    def _tool_proxy_from_env() -> tuple[str, str, str]:
+    def _tool_proxy_from_env(_bridge_failure) -> tuple[str, str, str]:
         base = os.environ.get("PI_TOOL_BRIDGE_URL")
         token = os.environ.get("PI_TOOL_BRIDGE_TOKEN")
         session = os.environ.get("PI_TOOL_BRIDGE_SESSION")
         if not base or not token or not session:
-            raise RuntimeError("tool bridge is unavailable in this kernel")
+            raise _bridge_failure(RuntimeError("tool bridge is unavailable in this kernel"))
         return (base.rstrip("/"), token, session)
 
     def _tool_bridge_available() -> bool:
         """Whether this kernel runs under a host session with an executing cell (`_bridge_call` can reach it)."""
-        try:
-            _tool_proxy_from_env()
-        except RuntimeError:
+        if not all(os.environ.get(key) for key in (
+            "PI_TOOL_BRIDGE_URL", "PI_TOOL_BRIDGE_TOKEN", "PI_TOOL_BRIDGE_SESSION",
+        )):
             return False
         getter = globals().get("__omp_current_run_id__")
         return not callable(getter) or bool(getter())
 
-    import urllib.error, urllib.request
+    import http.client, urllib.error, urllib.request
 
     # urllib discovers environment and macOS SystemConfiguration proxies. This
     # host-owned loopback endpoint must always connect directly.
     _BRIDGE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def _bridge_call(name: str, args: dict):
+    @globals().pop("__omp_bind_bridge__", lambda call: lambda name, args: call(name, args, lambda exc: exc))
+    def _bridge_call(name: str, args: dict, _bridge_failure):
         """POST one request to the host tool bridge and return its `value`."""
-        base, token, session = _tool_proxy_from_env()
+        base, token, session = _tool_proxy_from_env(_bridge_failure)
         _run_id_getter = globals().get("__omp_current_run_id__")
         _run_id = (
             _run_id_getter()
@@ -455,19 +458,23 @@ if "__omp_prelude_loaded__" not in globals():
             },
         )
         try:
-            with _BRIDGE_OPENER.open(req) as resp:
-                body = resp.read()
-        except urllib.error.HTTPError as exc:
-            body = exc.read()
+            try:
+                with _BRIDGE_OPENER.open(req) as resp:
+                    body = resp.read()
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    body = exc.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise _bridge_failure(exc)
         try:
             data = json.loads(body)
         except json.JSONDecodeError:
-            raise RuntimeError(
+            raise _bridge_failure(RuntimeError(
                 f"bridge call {name!r}: non-JSON response: {body[:200]!r}"
-            ) from None
+            )) from None
         if not isinstance(data, dict) or not data.get("ok"):
             msg = (data or {}).get("error") if isinstance(data, dict) else None
-            raise RuntimeError(msg or f"bridge call {name!r} failed")
+            raise _bridge_failure(RuntimeError(msg or f"bridge call {name!r} failed"))
         return data.get("value")
 
     def _surface_bridged_tool_images(value):
@@ -871,13 +878,15 @@ if "__omp_prelude_loaded__" not in globals():
     # Async in the JS prelude; the runner drops a stray `await` on direct calls.
     __omp_register_sync_helpers(read, write, output, wait, sh)  # type: ignore[name-defined]
 
-    def completion(prompt, *, model="default", system=None, schema=None):
+    def completion(prompt, *, model="default", system=None, schema=None, effort=None):
         """Start a stateless completion and return its handle."""
         args = {"prompt": prompt, "model": model}
         if system is not None:
             args["system"] = system
         if schema is not None:
             args["schema"] = schema
+        if effort is not None:
+            args["effort"] = effort
         result = _bridge_call("__completion__", args)
         if not isinstance(result, dict) or not isinstance(result.get("id"), str):
             raise RuntimeError("completion() did not return a handle")
