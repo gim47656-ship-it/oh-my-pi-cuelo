@@ -115,8 +115,9 @@ import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
-import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
+import { createMcpEvalPrelude, createSkillScriptsEvalPrelude, getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
 import { disposeAllKernelSessions, disposeKernelSessionsByOwner } from "./eval/py/executor";
+import { cfgScopeWorkerEnabled } from "./exec/settings";
 import { defaultEvalSessionId } from "./eval/session-id";
 import type { EditMode } from "./tools/details/edit";
 import {
@@ -501,6 +502,7 @@ import {
 	cfgMcpNotificationDebounceMs,
 	cfgMcpNotifications,
 	cfgMcpIdleStopMinutes,
+	cfgMcpSelection,
 	cfgMcpShared,
 	cfgMcpStartupTimeoutMs,
 } from "./mcp/settings";
@@ -704,6 +706,8 @@ export interface CreateAgentSessionOptions {
 	 * @internal
 	 */
 	credentialSourceSessionId?: string;
+	/** 부모 affinity 중 새로 선택할 provider만 제외하며 OAuth pool 제한은 유지한다. */
+	credentialInheritSkipProviders?: readonly string[];
 	/**
 	 * OAuth account pools for this session: provider id → identity keys (see
 	 * `AuthStorage.sessions.restrict`). A listed provider authenticates only with
@@ -748,6 +752,15 @@ export interface CreateAgentSessionOptions {
 	 * resolve to no model, or to one without credentials.
 	 */
 	modelPatternParentFallback?: string;
+	/**
+	 * The caller already replaced the resolved pattern with a model other than the
+	 * request — an approved `retry.fallbackChains` candidate, or (upstream
+	 * behaviour) the parent session model. Recorded on the new session's initial
+	 * `model_change` entry so the transcript can tell a substitution from a request.
+	 */
+	modelPatternAuthFallbackUsed?: boolean;
+	/** Selector the caller explicitly requested, when it named one (task spawn `model`, `--model`). */
+	modelPatternRequested?: string;
 	/** Role name used to install retry fallbacks after deferred subagent patterns resolve. */
 	modelPatternFallbackRole?: string;
 	/** Validated inherited retry chain for a deferred singleton pattern; empty explicitly disables fallbacks. */
@@ -1547,6 +1560,7 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 		// legacy `deny`/`prompt` policies; RegisteredToolAdapter re-exposes it.
 		legacyName: tool.legacyName,
 		sourcePath,
+		...("concurrency" in tool ? { concurrency: tool.concurrency } : {}),
 		execute: (toolCallId, params, signal, onUpdate, ctx) =>
 			tool.execute(toolCallId, params, onUpdate, createCustomToolContext(ctx), signal),
 		onSession: tool.onSession ? (event, ctx) => tool.onSession?.(event, createCustomToolContext(ctx)) : undefined,
@@ -1824,6 +1838,8 @@ export interface AutoLearnCaptureRunnerOptions {
 	onPayload?: SimpleStreamOptions["onPayload"];
 	onResponse?: SimpleStreamOptions["onResponse"];
 	createSessionId?: () => string;
+	/** Receives the capture run's successful `learn`/`manage_skill` saves so the session can show them. */
+	onCaptured?: (saved: string[]) => void;
 	/**
 	 * Reports a successful skill mutation performed by the capture turn. The capture runs on a
 	 * detached agent with no UI event bridge, so its tool cards are invisible; a host uses this to
@@ -1831,6 +1847,48 @@ export interface AutoLearnCaptureRunnerOptions {
 	 */
 	onSkillMutated?: (mutation: { name: string; action: "create" | "update" | "delete" }) => void;
 }
+
+/**
+ * Summarize a capture run's successful `learn`/`manage_skill` calls. Each call is paired with its
+ * result, so a rejected or failed save is never reported as stored.
+ */
+export function summarizeAutoLearnSaved(messages: readonly AgentMessage[], from: number): string[] {
+	const text = (value: unknown): string => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
+	const calls = new Map<string, { name: string; args: Record<string, unknown> }>();
+	const saved: string[] = [];
+	for (const message of messages.slice(from)) {
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type === "toolCall") {
+					calls.set(block.id, { name: block.name, args: (block.arguments ?? {}) as Record<string, unknown> });
+				}
+			}
+			continue;
+		}
+		if (message.role !== "toolResult" || message.isError) continue;
+		const call = calls.get(message.toolCallId);
+		if (!call) continue;
+		if (call.name === "learn") {
+			const memory = text(call.args.memory);
+			const skill = call.args.skill as { action?: unknown; name?: unknown } | undefined;
+			const skillNote = skill ? " (스킬 " + text(skill.action) + " " + text(skill.name) + ")" : "";
+			saved.push("교훈: " + autoLearnHeadline(memory) + skillNote);
+		} else if (call.name === "manage_skill") {
+			saved.push("스킬 " + text(call.args.action) + ": " + text(call.args.name));
+		}
+	}
+	return saved;
+}
+
+/** The notice headline: the lesson's first sentence, shortened at a word boundary past 120 chars. */
+function autoLearnHeadline(memory: string): string {
+	const first = /^.+?[.!?](?=\s|$)/.exec(memory)?.[0] ?? memory;
+	if (first.length <= 120) return first;
+	const cut = first.slice(0, 120);
+	const space = cut.lastIndexOf(" ");
+	return (space > 60 ? cut.slice(0, space) : cut).replace(/[\s,;:(]+$/, "") + "…";
+}
+
 
 /** A tool the provider runs itself (a refused copy could not stop it); resolved headers can switch one on. */
 function hostRunsTool(model: Model, name: string): boolean {
@@ -1856,6 +1914,62 @@ function skillMutationFromDetails(
 		return undefined;
 	}
 	return { name, action };
+}
+
+/**
+ * What a capture run's own assistant responses reported. A total is null (unknown, never 0) unless
+ * every response reported that field, so a partial sum is never presented as complete.
+ */
+interface AutoLearnCaptureUsage {
+	/** Assistant responses the capture agent produced; each one is one provider request. */
+	requests: number;
+	/** Responses that ended aborted or error, whose usage is partial. */
+	incompleteRequests: number;
+	lastStopReason: string | null;
+	input: number | null;
+	output: number | null;
+	cacheRead: number | null;
+	cacheWrite: number | null;
+	costUsd: number | null;
+}
+
+/** Aggregate usage over the messages a capture run added after its source snapshot (`from`). */
+function summarizeAutoLearnUsage(messages: readonly AgentMessage[], from: number): AutoLearnCaptureUsage {
+	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+	const unknown = new Set<keyof typeof totals>();
+	const add = (key: keyof typeof totals, value: unknown): void => {
+		if (typeof value === "number" && Number.isFinite(value)) totals[key] += value;
+		else unknown.add(key);
+	};
+	let requests = 0;
+	let incompleteRequests = 0;
+	let lastStopReason: string | null = null;
+	for (let index = from; index < messages.length; index++) {
+		const message = messages[index];
+		if (message?.role !== "assistant") continue;
+		requests++;
+		lastStopReason = message.stopReason ?? null;
+		if (message.stopReason === "aborted" || message.stopReason === "error") incompleteRequests++;
+		const usage = message.usage as
+			| { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; cost?: { total?: unknown } }
+			| undefined;
+		add("input", usage?.input);
+		add("output", usage?.output);
+		add("cacheRead", usage?.cacheRead);
+		add("cacheWrite", usage?.cacheWrite);
+		add("costUsd", usage?.cost?.total);
+	}
+	const total = (key: keyof typeof totals): number | null => (requests > 0 && !unknown.has(key) ? totals[key] : null);
+	return {
+		requests,
+		incompleteRequests,
+		lastStopReason,
+		input: total("input"),
+		output: total("output"),
+		cacheRead: total("cacheRead"),
+		cacheWrite: total("cacheWrite"),
+		costUsd: total("costUsd"),
+	};
 }
 
 /** Build a private capture runner over a detached message snapshot and provider session. */
@@ -1990,6 +2104,8 @@ export function createAutoLearnCaptureRunner(
 		};
 		const abortCapture = () => captureAgent.abort(signal?.reason);
 		signal?.addEventListener("abort", abortCapture, { once: true });
+		const startedAt = performance.now();
+		let thrown = false;
 		try {
 			if (signal?.aborted) {
 				abortCapture();
@@ -1997,9 +2113,32 @@ export function createAutoLearnCaptureRunner(
 			}
 			await captureAgent.prompt(captureMessage);
 		} catch (error) {
-			if (!signal?.aborted) throw error;
+			if (!signal?.aborted) {
+				thrown = true;
+				throw error;
+			}
 		} finally {
 			signal?.removeEventListener("abort", abortCapture);
+			try {
+				const { lastStopReason, ...usage } = summarizeAutoLearnUsage(captureAgent.state.messages, captureMessages.length);
+				logger.info("Auto-learn capture usage", {
+					provider: captureModel.provider,
+					model: captureModel.id,
+					outcome:
+						thrown || lastStopReason === "error"
+							? "failed"
+							: signal?.aborted || lastStopReason === "aborted"
+								? "aborted"
+								: "completed",
+					elapsedMs: Math.round(performance.now() - startedAt),
+					...usage,
+				});
+			} catch {
+				// Static text only: the failure may carry the very content this row must not contain.
+				logger.warn("Failed to record auto-learn capture usage");
+			}
+			const saved = summarizeAutoLearnSaved(captureAgent.state.messages, captureMessages.length);
+			if (saved.length > 0) options.onCaptured?.(saved);
 			for (const [providerKey, state] of captureProviderSessionState) {
 				try {
 					state.close();
@@ -2059,7 +2198,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
 	}
 	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
-	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
+	let resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
 	// A fresh spawn (`expectedAgentRef: null`) refuses an id another agent holds
 	// before it writes anything: the transcript it was handed is then the holder's,
 	// and the header rewrites below would land in it.
@@ -2414,7 +2553,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		modelRegistry.authStorage.sessions.inherit(
 			options.credentialSourceSessionId,
 			providerSessionId,
-			(provider, explicit) => explicit || !ownPins.has(provider),
+			(provider, explicit) => !options.credentialInheritSkipProviders?.includes(provider) && (explicit || !ownPins.has(provider)),
 		);
 	}
 	// From here on the session resolves every key through its pools; see
@@ -2833,7 +2972,69 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 	}
 	const scopedAsyncJobManager = asyncJobManager ?? options.asyncJobManager;
+	const startCustomToolJob: import("./extensibility/custom-tools/types").CustomToolAPI["startBackgroundJob"] =
+		scopedAsyncJobManager && ((label, run) => scopedAsyncJobManager.register("eval", label, async ({ signal, reportProgress }) => {
+			await reportProgress("", { customToolJob: true });
+			let cancelRefusal: string | undefined;
+			const result = await run(signal, async reason => {
+				signal.throwIfAborted();
+				cancelRefusal = reason;
+				await reportProgress(reason, { customToolJob: true, cancelRefusal });
+				signal.throwIfAborted();
+			});
+			await reportProgress("", { customToolJob: true, cancelRefusal, toolResultDetails: result.details });
+			return result.text;
+		}, { ownerId: resolvedAgentId }));
 
+	/**
+	 * External SDK callers (omp-web, embedders) pass neither `agentId` nor
+	 * `expectedAgentRef`, so with the default global registry the constant
+	 * `Main` would be one process-wide slot shared by every top-level session.
+	 * Claim a distinct id and reserve it in the registry in the same synchronous
+	 * step. Checking first and registering seconds later let roots that started
+	 * together (after a restart) all claim `Main`: the last `register()`
+	 * replaced the others, and a live root kept running as `Main` with no ref
+	 * of its own, so its children, `wait` slot and `Main` alias resolved to
+	 * another root. An id is free only when no ref holds it and no ref outside
+	 * this session's own transcript tree still names it as parent, so a new
+	 * root never adopts a disposed root's children. Explicit `agentId`,
+	 * subagents (`parentTaskPrefix`) and guarded registrations
+	 * (`expectedAgentRef` supplied) keep their requested id.
+	 */
+	let reservedTopLevelRef: AgentRef | undefined;
+	const reserveTopLevelAgentId = (): string => {
+		if (options.agentId) return options.agentId;
+		if (options.parentTaskPrefix) return options.parentTaskPrefix;
+		if (options.expectedAgentRef !== undefined) return MAIN_AGENT_ID;
+		const ownFile = sessionManager.getSessionFile();
+		const ownTree =
+			typeof ownFile === "string" && ownFile.endsWith(".jsonl")
+				? `${path.resolve(ownFile).slice(0, -".jsonl".length)}${path.sep}`
+				: undefined;
+		const refs = agentRegistry.list();
+		const foreignChildOf = (id: string): boolean =>
+			refs.some(
+				ref =>
+					ref.parentId === id &&
+					!(ownTree !== undefined && typeof ref.sessionFile === "string" && path.resolve(ref.sessionFile).startsWith(ownTree)),
+			);
+		for (let n = 1; n < 1000; n++) {
+			const candidate = n === 1 ? MAIN_AGENT_ID : `${MAIN_AGENT_ID}#${n}`;
+			if (agentRegistry.get(candidate) || foreignChildOf(candidate)) continue;
+			reservedTopLevelRef = agentRegistry.register({
+				id: candidate,
+				displayName: options.agentDisplayName ?? agentKind,
+				kind: agentKind,
+				parentId: options.parentAgentId,
+				session: null,
+				sessionFile: ownFile ?? null,
+				status: "running",
+			});
+			return candidate;
+		}
+		throw new Error("No free top-level agent id: Main..Main#999 are all held or still parent another session's agents.");
+	};
+	resolvedAgentId = reserveTopLevelAgentId();
 	/** This agent's identity in the session tree's change journal. */
 	const journalAgent = { agent: resolvedAgentId, parent: options.parentAgentId };
 	/** The session tree's change journal; `null` while the session keeps no artifacts. */
@@ -2842,7 +3043,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		return dir ? ChangeJournal.at(dir) : null;
 	};
 	const resolvedAgentDisplayName = options.agentDisplayName ?? agentKind;
-	let registeredAgentRef: AgentRef | undefined;
+	let registeredAgentRef: AgentRef | undefined = reservedTopLevelRef;
+	if (reservedTopLevelRef) hasRegistered = true;
 	/**
 	 * Forget the agent ref on teardown — unless it is a retained terminal ref.
 	 * Parking disposes the session but keeps the ref addressable (history://,
@@ -2968,12 +3170,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get prewalkOwnsTodo() {
 				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
 			},
+			scopeMaker: options.agentName === "maker" && (options.taskDepth ?? 0)>0,
 			taskDepth: options.taskDepth ?? 0,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
-			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
+			getEvalSessionId: () => {
+				if (process.platform==="linux" && toolSession.scopeMaker && cfgScopeWorkerEnabled.get(settings.grantAuthority())) {
+					const id=sessionManager.getSessionId();
+					return "scope:"+id+":"+(Reflect.get(globalThis,Symbol.for("@cuelo/scope-worker/eval-key"))?.(id) ?? "unbound");
+				}
+				return session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession);
+			},
 			assertEvalExecutionAllowed: () => session?.assertEvalExecutionAllowed(),
 			trackEvalExecution: (execution, abortController) =>
 				session ? session.trackEvalExecution(execution, abortController) : execution,
@@ -2994,7 +3203,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
 			getToolByName: name => session?.getToolByName(name),
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
+			wrapMCPToolForEval: tool => session?.wrapMCPToolForEval(tool),
+			connectMCPServerForEval: async (name, signal) => {
+				if (!session) throw new Error("The session is still starting; try again.");
+				await session.connectMCPServerForEval(name, signal);
+			},
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
+			getEvalBridgeToolNames: () => session?.getEvalBridgeToolNames() ?? [],
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
 			// onto a caller-supplied registry would report a cancel while releasing an
@@ -3121,6 +3336,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let computerPrelude: EvalPreludeDefinition | undefined;
 		let ratchetPrelude: EvalPreludeDefinition | undefined;
 		let archivePrelude: EvalPreludeDefinition | undefined;
+		let mcpPrelude: EvalPreludeDefinition | undefined;
+		let skillScriptsPrelude: EvalPreludeDefinition | undefined;
 		let commitPrelude: EvalPreludeDefinition | undefined;
 		let dsmPrelude: EvalPreludeDefinition | undefined;
 		// `mcp.evalNamespaces`: MCP servers as eval globals. The catalog is built with the skill
@@ -3155,6 +3372,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				commitPrelude ??= createCommitPrelude(toolSession);
 				builtins.push(commitPrelude);
 			}
+			if (toolSession.mcpManager) {
+				mcpPrelude ??= createMcpEvalPrelude(toolSession);
+				builtins.push(mcpPrelude);
+			}
+			skillScriptsPrelude ??= createSkillScriptsEvalPrelude(toolSession);
+			builtins.push(skillScriptsPrelude);
 			if (cfgDisasmBackend.get(settings) !== undefined) {
 				dsmPrelude ??= createDsmPrelude(toolSession);
 				builtins.push(dsmPrelude);
@@ -3272,6 +3495,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (event.type === "connecting" && event.serverNames.length === 0) return;
 			eventBus.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event);
 		};
+		// Per-request selection (opt-in): only the owning session's fresh manager defers connects.
+		const mcpSelectionPerRequest = cfgMcpSelection.get(settings) === "per-request";
 		const mcpDiscoverOptions = {
 			onStatus: onMCPStatus,
 			startupTimeoutMs: cfgMcpStartupTimeoutMs.get(settings),
@@ -3289,9 +3514,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
 				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
+				deferredMCPManager.setSelectionStorage(settings.getStorage());
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
+				deferredMCPManager.setDeferConnect(mcpSelectionPerRequest);
 				toolSession.mcpManager = deferredMCPManager;
 
 				if (cfgMcpNotifications.get(settings)) {
@@ -3345,7 +3572,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const mcpResult = await logger.time("discoverAndLoadMCPTools", discoverAndLoadMCPTools, cwd, {
 					...mcpDiscoverOptions,
 					idleStopMs: mcpIdleStopMs,
+					selectionStorage: settings.getStorage(),
 					authStorage,
+					deferConnect: mcpSelectionPerRequest,
 				});
 				const discoveredMCPManager = mcpResult.manager;
 				// Its servers hold host leases from here on; a startup that fails before a
@@ -3395,7 +3624,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			customToolPaths = await (customToolPathsPromise ?? Promise.resolve<ToolPathWithSource[]>([]));
 			if (customToolPaths.length > 0) await hydrateFullStartupModelCaches();
 			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
-				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
+				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action), startCustomToolJob),
 			);
 			for (const { path, error } of customToolsLoadResult.errors) {
 				logger.error("Custom tool load failed", { path, error });
@@ -4222,7 +4451,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			localProtocolOptions,
 			{
-				getSnapshot: () => (hasSession ? session.getAsyncJobSnapshot() : null),
+				getSnapshot: options => (hasSession ? session.getAsyncJobSnapshot(options) : null),
 				cancel: id => hasSession && session.cancelAsyncJob(id),
 				manager: scopedAsyncJobManager,
 				agents: toolSession.agentOutputManager && {
@@ -4550,15 +4779,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						name === "checkpoint" ||
 						name === "rewind"
 					: native.hidden !== true;
-				added.push({ name, builtIn: true, activate });
+				added.push({ name, builtIn: true, activate: activate && session.explicitToolSelection?.has(name) !== false });
 			}
 			const custom = await reconcileSettingsGatedCustomTools();
 			removed.push(...custom.removed);
 			for (const entry of custom.added) {
-				added.push({ name: entry.name, builtIn: false, activate: entry.hidden !== true });
+				added.push({ name: entry.name, builtIn: false, activate: entry.hidden !== true && session.explicitToolSelection?.has(entry.name) !== false });
 			}
 			syncToolCommandState();
-			return { added, removed, toolCommands: toolSession.toolCommands };
+			return { added, removed, toolCommands: toolSession.toolCommands, cueloToolBaseline: startupToolBaseline, cueloToolCeiling: ceiling };
 		};
 
 		// oxlint-disable-next-line prefer-const -- captured by tool command closures before assignment
@@ -5070,7 +5299,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return tool?.defaultInactive === true || tool?.hidden === true;
 			}),
 		);
-		const requestedActiveToolNames = normalizedRequested.filter(name => name !== "goal");
+		const requestedActiveToolNames = normalizedRequested.filter(name =>
+			name !== "goal" &&
+			(options.toolNames !== undefined || !toolSession.toolCommands || (name !== "find" && name !== "grep")),
+		);
 		const explicitlyRequestedToolNameSet = explicitlyRequestedToolNames
 			? new Set(explicitlyRequestedToolNames)
 			: undefined;
@@ -5096,13 +5328,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...sdkCustomTools.map(t => t.name),
 					...registeredTools.map(t => t.definition.name),
 					...settingsGatedCustomEntries.keys(),
-				].filter(name => !defaultInactiveToolNames.has(name));
+				].filter(name => !defaultInactiveToolNames.has(name) &&
+					// HANSE: main-only tools excluded from Maker alwaysInclude
+					!(taskDepth > 0 && ["git_finalize", "git_integrate", "maker_route", "ci_chain", "routing_verdict", "deploy_verify"].includes(name)));
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
 			}
 		}
 		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
+		const requestedSelection = !isSubagentSession && !restrictToolNames &&
+			options.toolNames !== undefined && !options.mountedToolNames?.length
+			? normalizeToolNames(options.toolNames)
+			: undefined;
+		const selectAtStartup = requestedSelection !== undefined && requestedSelection.every(name => toolRegistry.has(name));
+		const savedToolSelection = isSubagentSession ? undefined : sessionManager.getCueloToolSelection();
+		const startupToolBaseline = initialToolNames;
+		const ceiling = new Set(startupToolBaseline);
+		let coreToolSelection: ReadonlySet<string> | undefined;
+		if (selectAtStartup) {
+			if (requestedSelection.length === 0) initialToolNames = [];
+			coreToolSelection = new Set(initialToolNames.filter(name => requestedSelection.includes(name)));
+		} else if (savedToolSelection !== undefined) {
+			coreToolSelection = new Set(savedToolSelection.filter(name => ceiling.has(name)));
+			initialToolNames = initialToolNames.filter(name => coreToolSelection!.has(name));
+		}
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
@@ -5123,8 +5373,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined,
 			status: "running" as const,
 		};
-		registeredAgentRef =
-			options.expectedAgentRef === undefined
+		// A top-level id reserved at claim time is already this session's ref:
+		// keep it, never re-register over whoever holds the id now, and fail
+		// closed (below) if another session replaced the reservation meanwhile.
+		registeredAgentRef = reservedTopLevelRef
+			? agentRegistry.get(resolvedAgentId) === reservedTopLevelRef
+				? reservedTopLevelRef
+				: undefined
+			: options.expectedAgentRef === undefined
 				? agentRegistry.register(registrationInput)
 				: agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
 		if (!registeredAgentRef && options.expectedAgentRef === null) {
@@ -5688,7 +5944,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// so chain lookup prefers the role's chain while resume still restores this model as the default.
 		const retryRole = options.modelRole ?? modelPatternRetryFallbackRole;
 		const recordInitialModelChange = (initialModel: string) => {
-			sessionManager.appendModelChange(initialModel);
+			sessionManager.appendModelChange(initialModel, undefined, {
+				resolvedModelIsFallback: options.modelPatternAuthFallbackUsed === true ? true : undefined,
+				requestedModel: options.modelPatternRequested ??
+					(typeof options.modelPattern === "string" ? options.modelPattern : options.modelPattern?.[0]),
+			});
 			if (retryRole && retryRole !== "default") sessionManager.appendModelChange(initialModel, retryRole);
 		};
 
@@ -6082,6 +6342,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		session.initializeCueloToolSelection(startupToolBaseline, coreToolSelection, ceiling);
+		if (selectAtStartup && coreToolSelection) {
+			await sessionManager.setCueloToolSelection([...coreToolSelection]);
+		}
 		session.captureInitialToolSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
@@ -6234,7 +6498,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					// Re-registration refreshes the implementation, but it must not reverse an
 					// explicit setActiveTools() decision that disabled the previous definition.
-					if ((existingTool && !alreadyEnabled) || !activates) return;
+					if (!activates || (!alreadyEnabled && (existingTool || session.explicitToolSelection?.has(name) === false))) return;
 					const shouldMount =
 						!explicitlyRequested &&
 						toolSession.toolCommands !== undefined &&
@@ -6326,8 +6590,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					ambient: roots.mode !== "explicit-only",
 					extensionRoots: roots,
 				});
-				const loaded = await loadCustomTools(paths, scopeCwd, builtInToolNames, action =>
-					queueResolveHandler(toolSession, action),
+				const loaded = await loadCustomTools(paths, scopeCwd, builtInToolNames, action => queueResolveHandler(toolSession, action),
+					startCustomToolJob,
 				);
 				for (const { path: toolPath, error } of loaded.errors) {
 					logger.error("Custom tool load failed", { path: toolPath, error });
@@ -6567,10 +6831,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
 					if (agentKind === "main") {
-						// Top-level teardown owns the global agent lifecycle: park timers,
-						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
+						// Top-level teardown owns only its registered root's children.
+						// Other roots retain their timers and revivers. Release while shared
+						// resources are still live; subagent disposal does not tear down roots.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
@@ -6582,7 +6845,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						await AgentLifecycleManager.global().dispose();
+						const lifecycle = AgentLifecycleManager.global();
+						if (registeredAgentRef && lifecycle.manages(agentRegistry)) {
+							await lifecycle.dispose(undefined, registeredAgentRef);
+						}
 					}
 					await originalDispose(disposeOptions);
 				} finally {
@@ -6774,6 +7040,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
 			sourceAgent: agent,
+			onCaptured: saved => {
+				const shown = saved.slice(0, 3).map(line => "- " + line);
+				if (saved.length > 3) shown.push("- 외 " + (saved.length - 3) + "건");
+				const content = ["[교훈 자동 저장] " + saved.length + "건", ...shown].join("\n");
+				void session
+					.sendCustomMessage(
+						{ customType: "autolearn-saved", content, display: true, attribution: "agent" },
+						session.isStreaming ? { deliverAs: "nextTurn" } : undefined,
+					)
+					.catch(error => logger.warn("Failed to show auto-learn capture result", { error: String(error) }));
+			},
 			settings,
 			primaryPromptCacheKey: model => session.getPromptCacheKeyForModel(model),
 			captureTools: () =>
@@ -6969,6 +7246,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (owningSession.isDisposed) return;
 				await owningSession.refreshMCPTools(ownedMCPManager.getTools());
 			});
+			// Only the owning session selects deferred servers; subagents reuse the parent's
+			// manager and inherit its connections without connecting or disconnecting.
+			if (mcpSelectionPerRequest) owningSession.setMCPSelectionManager(ownedMCPManager);
 		}
 
 		if (ownedMcpManager && !deferMCPDiscoveryForUI) {

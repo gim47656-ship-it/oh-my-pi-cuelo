@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
+import { hostNextServerEnvUnsets } from "@oh-my-pi/pi-utils/env";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -216,6 +217,7 @@ function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const cwd = spawn.cwd ?? daemonDir();
 	const env = filterChildShellEnv(Bun.env, getDotenvProjectDir());
+	for (const name of hostNextServerEnvUnsets(Bun.env, {})) delete env[name];
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });

@@ -5,7 +5,7 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 describe("IrcBus receivers", () => {
 	function busWithRemoteAgent(): IrcBus {
 		const registry = new AgentRegistry();
-		registry.register({ id: "Remote", displayName: "Remote", kind: "sub", session: null, status: "running" });
+		registry.register({ id: "Remote", displayName: "Remote", kind: "sub", parentId: "Main", session: null, status: "running" });
 		return new IrcBus(registry);
 	}
 

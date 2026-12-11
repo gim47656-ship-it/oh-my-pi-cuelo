@@ -1269,6 +1269,8 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			// CUELO: the auto-learn notice is for the person reading the transcript, never model context.
+			if (m.customType === "autolearn-saved") return [];
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];

@@ -93,6 +93,7 @@ export type AsyncJobSnapshotItem = Pick<
 	AsyncJob,
 	"id" | "type" | "status" | "label" | "intent" | "startTime" | "endTime" | "agentId" | "ownerId"
 > & {
+	toolResultDetails?: unknown;
 	/** Full command line of a job that runs a process; `label` is cut to 120 characters. */
 	command?: string;
 	/** One line on what the command does and when it ends, while widgets are on (`JobWidgetRegistry.caption`). */
@@ -137,11 +138,24 @@ export interface AsyncJobInspection {
 	streams?: readonly ShellStream[];
 }
 
+/** Options for an {@link AsyncJobSnapshot} read. */
+export interface AsyncJobSnapshotOptions {
+	/** Settled rows listed in `recent`, newest first (default 5). */
+	recentLimit?: number;
+	/**
+	 * Exact job ids to look up regardless of the `recent` window. Rows this session owns and lists (same owner
+	 * filter; foreground-backed jobs stay hidden) are returned in `jobs`; unknown, evicted or foreign ids are omitted.
+	 */
+	jobIds?: readonly string[];
+}
+
 /** Snapshot of running, recent, and pending-delivery asynchronous jobs. */
 export interface AsyncJobSnapshot {
 	running: AsyncJobSnapshotItem[];
 	recent: AsyncJobSnapshotItem[];
 	delivery: AsyncJobDeliveryState;
+	/** Present only when `jobIds` was requested: the exact rows found for those ids, in request order. */
+	jobs?: AsyncJobSnapshotItem[];
 }
 
 /** Jobs of an agent and every subagent below it, with the lineage that nests them (see `AgentSession.getAsyncJobTree`). */

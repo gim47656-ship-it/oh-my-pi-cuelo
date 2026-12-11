@@ -107,7 +107,7 @@ export function requestedSpawns(args: Partial<TaskParams> | undefined): Requeste
 			agent: agentOf(args.agent),
 			brief: flatBrief,
 			steps: stepCount(args.steps),
-			isolated: args.isolated === true,
+			isolated: args.isolated === true || args.isolated === "capture",
 			item: false,
 		});
 	}
@@ -120,7 +120,7 @@ export function requestedSpawns(args: Partial<TaskParams> | undefined): Requeste
 				agent: agentOf(entry?.agent),
 				brief: taskPreviewText(entry?.task, entry?.steps),
 				steps: stepCount(entry?.steps),
-				isolated: entry?.isolated === true,
+				isolated: entry?.isolated === true || entry?.isolated === "capture",
 				item: true,
 			});
 		});

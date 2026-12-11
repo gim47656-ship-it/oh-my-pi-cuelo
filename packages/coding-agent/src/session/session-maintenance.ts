@@ -8010,12 +8010,26 @@ export class SessionMaintenance {
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
 			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+			const contextWindow = this.#model?.contextWindow ?? 0;
+			const compactionSettings = this.#compactionSettings;
+			let minSavings = DEFAULT_SHAKE_CONFIG.minSavings;
+			// A non-idle auto-shake should not commit a partial pass that cannot reach recovery.
+			if (action === "shake" && reason !== "idle" && contextWindow > 0) {
+				const threshold = resolveThresholdTokens(contextWindow, compactionSettings);
+				const required =
+					typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
+						? triggerContextTokens - Math.floor(threshold * COMPACTION_RECOVERY_BAND)
+						: (this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) - threshold;
+				minSavings = Math.max(minSavings, required);
+			}
 			const shakeConfig =
 				action === "spotlight"
 					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
 					: reason === "idle"
 						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-						: DEFAULT_SHAKE_CONFIG;
+						: minSavings > DEFAULT_SHAKE_CONFIG.minSavings
+							? { ...DEFAULT_SHAKE_CONFIG, minSavings }
+							: DEFAULT_SHAKE_CONFIG;
 			const tokensBefore =
 				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
 					? Math.max(0, Math.round(triggerContextTokens))
@@ -8061,8 +8075,6 @@ export class SessionMaintenance {
 			// any supersede/drop-useless pruning that already rewrote the next prompt;
 			// without that pre-shake savings, shake can advance to the next preference
 			// even though the post-prune history is already inside the recovery band.
-			const contextWindow = this.#model?.contextWindow ?? 0;
-			const compactionSettings = this.#compactionSettings;
 			let stillOverThreshold = false;
 			if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {
