@@ -1843,7 +1843,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-codex-responses":
 			return castApi<"openai-codex-responses">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: options?.codexPersistent ? "persistent" : resolveOpenAiReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				preferWebsockets: options?.preferWebsockets,

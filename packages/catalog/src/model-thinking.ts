@@ -8,6 +8,14 @@
  */
 import { Effort, THINKING_EFFORTS } from "./effort";
 import type { Api, Model, ModelSpec, ThinkingConfig } from "./types";
+import { isOfficialCodexApiUrl } from "./wire/codex";
+
+/** An explicit live list wins over the bundled Astra default, including an empty list. */
+export function supportsCodexPersistent(model: Model): boolean {
+	return model.provider === "openai-codex" && model.api === "openai-codex-responses" &&
+		model.reasoning && isOfficialCodexApiUrl(model.baseUrl) &&
+		(model.supportsPersistentThinking ?? (model.id === "gpt-6.3-astra" || model.id === "gpt-6.3-astra-wm"));
+}
 
 /** Default positive Google thinking budgets, shared by request sizing and unknown-model probes. */
 export const GOOGLE_THINKING_BUDGETS: Readonly<Record<Effort, number>> = {

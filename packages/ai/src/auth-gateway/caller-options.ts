@@ -107,6 +107,7 @@ const OPTION_TIERS = {
 	fallbacks: "server",
 	disableServerSideFallback: "server",
 	textVerbosity: "server",
+	codexPersistent: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;

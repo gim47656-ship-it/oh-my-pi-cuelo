@@ -1,5 +1,6 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { supportsCodexPersistent } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $env } from "@oh-my-pi/pi-utils";
 import type { Model } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
@@ -27,7 +28,7 @@ const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
 };
 
 export interface ReasoningConfig {
-	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled";
 	summary?: "auto" | "concise" | "detailed";
 	context?: CodexReasoningContext;
 	/** Pro reasoning serving mode (gpt-5.6+ catalog pro aliases). */
@@ -35,8 +36,8 @@ export interface ReasoningConfig {
 }
 
 export interface CodexRequestOptions {
-	/** User-facing effort; maps 1:1 onto the wire tier of the same name. */
-	reasoningEffort?: CodexCallerEffort | "none";
+	/** Persistent is a turn selector; it maps to disabled, not none. */
+	reasoningEffort?: CodexCallerEffort | "none" | "persistent";
 	/** Suppress native reasoning by sending `reasoning.effort: "none"`. */
 	reasoningOff?: boolean;
 	reasoningSummary?: ReasoningConfig["summary"] | null;
@@ -166,9 +167,12 @@ function getReasoningConfig(
 	effort: NonNullable<CodexRequestOptions["reasoningEffort"]>,
 	options: CodexRequestOptions,
 ): ReasoningConfig {
+	if (effort === "persistent" && !supportsCodexPersistent(model)) {
+		throw new Error(`Persistent reasoning is unavailable for ${model.provider}/${model.id}`);
+	}
 	const config: ReasoningConfig = {
 		// Clamp the caller's effort to the model's ladder before remapping it.
-		effort:
+		effort: effort === "persistent" ? "disabled" :
 			effort === "none" ? "none" : codexWireEffort(model, requireSupportedEffort(model, EFFORT_BY_NAME[effort])),
 	};
 	// The backend only emits reasoning summaries when `reasoning.summary` is

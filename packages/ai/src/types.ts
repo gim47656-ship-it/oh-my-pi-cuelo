@@ -942,6 +942,8 @@ export interface LiveSteerClaim {
 
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
+	/** Turn-local Codex selector, independent of the ordered automatic depth ladder. */
+	codexPersistent?: boolean;
 	/**
 	 * API key for the request: either a static bearer string, or an
 	 * {@link ApiKeyResolver} that mints/rotates the key across the central

@@ -181,7 +181,7 @@ import {
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
-	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: CodexRequestOptions["reasoningEffort"];
 	/**
 	 * Run with the least reasoning the model allows; takes precedence over
 	 * `reasoning`. Sends the `none` tier where the catalog's disable mode is
@@ -1476,7 +1476,8 @@ function applyCodexStableEffort(
 	if (!model.compat.supportsConfigurationUpdate || (options?.codexCompaction && !options.forkEffortControls)) return;
 	if (options?.providerSessionState && Reflect.get(options.providerSessionState, Symbol.for("cuelo.localEffortRejected"))?.(model)) return;
 	const effort = body.reasoning?.effort;
-	if (effort === undefined || effort === "none" || !body.input) return;
+	// Persistent must neither inherit nor seed the ordinary session effort journal.
+	if (effort === undefined || effort === "none" || effort === "disabled" || !body.input) return;
 	const providerState = getCodexProviderSessionState(options?.providerSessionState);
 	const sessionId = normalizeOpenAIPromptCacheKey(options?.sessionId);
 	if (!providerState || !sessionId) return;
