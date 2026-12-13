@@ -1,8 +1,12 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { $env, $envExact, getAgentDir, logger } from "@oh-my-pi/pi-utils";
 import {
 	type ApiKeyResolver,
 	createOAuthProvenance,
+	cueloIsFallbackKeyBillingRejection,
+	cueloNoteFallbackKey,
 	type ResolvedApiKey,
 	refreshReasonFor,
 	resolveAfterRotation,
@@ -531,6 +535,83 @@ export class KeyCascade implements KeysApi {
 		);
 	}
 
+	/** CUELO: `<agentDir>/anthropic-fallback-api-key`, the weekly fallback's only key source. */
+	#cueloFallbackKeyPath(): string {
+		return path.join(getAgentDir(), "anthropic-fallback-api-key");
+	}
+
+	/**
+	 * CUELO: an Anthropic session that may leave OAuth for the fallback key file — not
+	 * restricted, no exact character pin, and the file exists (stat only; the key is read
+	 * after the weekly decision). Without the file every path stays upstream.
+	 */
+	#cueloWeeklyFallbackAllowed(provider: string, sessionId: string | undefined): boolean {
+		if (provider !== "anthropic") return false;
+		if (this.#deps.affinity.isRestricted(provider, sessionId)) return false;
+		if (this.#deps.affinity.exactLabel(provider, sessionId)) return false;
+		return fs.existsSync(this.#cueloFallbackKeyPath());
+	}
+
+	/**
+	 * CUELO: the fallback key file's one trimmed line. Undefined when missing, empty, unreadable or parked after a
+	 * billing rejection. Read per decision, never cached and never copied into the process environment.
+	 */
+	#cueloReadFallbackKeyFile(): string | undefined {
+		let key: string | undefined;
+		try {
+			key = fs.readFileSync(this.#cueloFallbackKeyPath(), "utf8").trim() || undefined;
+		} catch {
+			return undefined;
+		}
+		if (key === undefined) return undefined;
+		// The stream retry driver recognizes a failure of this bearer as a fallback key failure.
+		cueloNoteFallbackKey(key);
+		// A key Anthropic rejected for billing reads as no key until its park ends.
+		return (KeyCascade.#cueloParkedKeys.get(key) ?? 0) > Date.now() ? undefined : key;
+	}
+
+	/** CUELO: process-wide; each fallback key Anthropic rejected for billing -> until when it stays unused. */
+	static #cueloParkedKeys = new Map<string, number>();
+
+	/**
+	 * CUELO: true when previousKey is the fallback key file's key and Anthropic rejected it for billing (credits used
+	 * up, spend limit or cap reached). That key is parked for an hour: every fallback decision then reads the file as
+	 * no key, so the caller's re-resolve of this request and later turns stay on OAuth. A parked key is not re-parked.
+	 */
+	cueloFallbackKeyRejected(provider: string, previousKey: string | undefined, error: unknown): boolean {
+		if (provider !== "anthropic" || previousKey === undefined) return false;
+		const status = AIError.status(error);
+		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+		if (!cueloIsFallbackKeyBillingRejection(previousKey, status, message)) return false;
+		const now = Date.now();
+		const parked = KeyCascade.#cueloParkedKeys;
+		if (!((parked.get(previousKey) ?? 0) > now)) {
+			for (const [key, until] of parked) if (until <= now) parked.delete(key);
+			parked.set(previousKey, now + 3_600_000);
+			logger.warn("CUELO: Anthropic rejected the fallback API key for billing; using OAuth for 1h", { status });
+		}
+		return true;
+	}
+
+	/**
+	 * CUELO: the answer for a usage-limit retry with no OAuth sibling. Returns the fallback
+	 * key file's key, read once after the weekly decision holds, and never an OAuth bearer;
+	 * otherwise undefined, so the caller keeps the upstream no-sibling backoff.
+	 */
+	async cueloWeeklyApiKeyFallback(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+	): Promise<ResolvedApiKey | undefined> {
+		if (!this.#cueloWeeklyFallbackAllowed(provider, sessionId)) return undefined;
+		if (!(await this.#deps.selector.cueloWeeklyExhausted(provider, sessionId, options))) return undefined;
+		const apiKey = this.#cueloReadFallbackKeyFile();
+		if (apiKey === undefined) return undefined;
+		if (sessionId) this.#deps.affinity.forget(provider, sessionId);
+		this.#deps.affinity.cueloMarkKeyFallback(provider, sessionId, true);
+		return { apiKey };
+	}
+
 	async #resolve(
 		provider: string,
 		sessionId?: string,
@@ -566,6 +647,7 @@ export class KeyCascade implements KeysApi {
 		// then a stored static api_key (which may be a stale broker-migrated copy) as a last resort.
 		// A transient OAuth refresh failure still lets later sources serve the request; it is
 		// rethrown only when none can, so callers retry instead of reporting a missing key.
+		const exactOAuthLabel = this.#deps.affinity.exactLabel(provider, sessionId);
 		let oauthResolved: OAuthResolutionResult | undefined;
 		let oauthRefreshFailure: AIError.OAuthRefreshUnavailableError | undefined;
 		// A tier-preferring resolve may still hand the request to an API key, so
@@ -573,11 +655,22 @@ export class KeyCascade implements KeysApi {
 		const tierPreferring = options?.serviceTier !== undefined;
 		// What selection starts from; a pin installed while it runs outranks its choice.
 		const sessionBasis = this.#deps.affinity.get(provider, sessionId);
+		// CUELO: the fallback key file is read only when the selector confirms the weekly decision.
+		let cueloFileKey: string | undefined;
 		try {
+			const oauthOptions = tierPreferring ? { ...options, recordAffinity: false } : options;
 			oauthResolved = await this.#deps.selector.resolveOAuth(
 				provider,
 				sessionId,
-				tierPreferring ? { ...options, recordAffinity: false } : options,
+				this.#cueloWeeklyFallbackAllowed(provider, sessionId)
+					? {
+							...oauthOptions,
+							cueloOnWeeklyExhausted: () => {
+								cueloFileKey = this.#cueloReadFallbackKeyFile();
+								return cueloFileKey !== undefined;
+							},
+						}
+					: oauthOptions,
 			);
 		} catch (error) {
 			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
@@ -585,10 +678,13 @@ export class KeyCascade implements KeysApi {
 		}
 		if (oauthResolved) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
-			if (serviceTierUnavailable && !restricted) {
+			// CUELO: an exact character pin stays on its OAuth account even when it lacks the requested tier.
+			if (serviceTierUnavailable && !restricted && !exactOAuthLabel) {
 				const tierApiKey = await this.#resolveServiceTierApiKey(provider, sessionId, options, sessionBasis);
 				if (tierApiKey) return tierApiKey;
 			}
+			// CUELO: OAuth actually serves this session again, so it is OAuth-attributed again.
+			this.#deps.affinity.cueloMarkKeyFallback(provider, sessionId, false);
 			const { credentialId, credential } = oauthResolved;
 			if (tierPreferring && options?.recordAffinity !== false && credentialId !== undefined) {
 				const index = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
@@ -608,12 +704,22 @@ export class KeyCascade implements KeysApi {
 				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
 			};
 		}
+		if (exactOAuthLabel) {
+			throw new Error(`[CharacterSummonRuntime] ${exactOAuthLabel}의 지정 OAuth 계정이 현재 사용할 수 없습니다.`);
+		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
 			throw new AIError.MissingApiKeyError(
 				provider,
 				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
 			);
+		}
+		if (cueloFileKey !== undefined) {
+			// CUELO: weekly-exhausted pool served by the fallback key file. Leave OAuth without an
+			// api_key sticky and keep this session out of OAuth account attribution.
+			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
+			this.#deps.affinity.cueloMarkKeyFallback(provider, sessionId, true);
+			return { apiKey: cueloFileKey };
 		}
 		const loginApiKey = await this.#selectStoredApiKey(
 			provider,
@@ -672,6 +778,9 @@ export class KeyCascade implements KeysApi {
 			if (error === undefined) {
 				return resolve({ signal, serviceTier });
 			}
+			// CUELO: Anthropic rejected the fallback key file's key for billing (credits used up, spend limit or cap
+			// reached). That key is now parked, so resolving this same request again yields OAuth.
+			if (this.cueloFallbackKeyRejected(provider, previousKey, error)) return resolve({ signal, serviceTier });
 			if (lastChance) {
 				const rotation = await this.#deps.rotate(provider, sessionId, {
 					error,
@@ -680,7 +789,13 @@ export class KeyCascade implements KeysApi {
 					signal,
 					apiKey: previousKey,
 				});
-				return resolveAfterRotation(rotation, error, () => resolve({ signal, serviceTier }));
+				// CUELO: weekly fallback after upstream rotation resolution.
+				const resolved = await resolveAfterRotation(rotation, error, () => resolve({ signal, serviceTier }));
+				const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+				if (resolved === undefined && !rotation.switched && (AIError.isUsageLimit(error) || AIError.isUsageLimitOutcome(AIError.status(error), message))) {
+					return this.cueloWeeklyApiKeyFallback(provider, sessionId, { baseUrl, modelId, signal });
+				}
+				return resolved;
 			}
 			return resolve({
 				forceRefresh: true,

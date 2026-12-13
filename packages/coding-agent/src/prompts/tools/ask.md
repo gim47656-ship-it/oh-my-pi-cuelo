@@ -1,4 +1,4 @@
-Ask the user to fill in one HTML form; blocks until they submit or cancel.
+Ask the user to fill in one HTML form. By default, wait for their answer. Use background: true only when independent work remains and the answer does not gate your next action. Approvals and high-impact decisions must block.
 
 Ask only for materially different tradeoffs the user must decide.
 Default: act using code/config/docs/history and conventions.
@@ -12,7 +12,7 @@ Several viable choices: pick conservative/standard, proceed, state choice.
   - One question = one `name`: every option repeats it with its own `value` (`name="store" value="sqlite"`, `name="store" value="redis"`). A different `name` per option makes each option a group of its own and submits two answers; ask refuses a <fieldset> that does that.
 - Wrap each control in a <label>; group a question in a <fieldset> with a <legend>, or put it in a <p> right before the group.
 - Radio and checkbox groups automatically get an "Other" free-text answer. NEVER add your own "Other" option or a text field for it.
-- Preselect your recommendation with checked/selected/value: those values are submitted if the user does not answer in time.
+- Preselect your recommendation with `checked`/`selected`/`value`. `autoSelectRecommended: true` (needs a preselected answer for every radio group and `<select>`): if nobody answers before `ask.timeout`, the preselected values are submitted. Use ONLY for reversible implementation choices; NEVER for deployment, deletion, cost, account/permission, provider safety, or other high-impact confirmations. Without it the form waits indefinitely. A timed-out submission is not user approval.
 - Context the user needs to decide (findings, tradeoffs, diffs, drafts) goes inside the form: <p>, <ul>, <table>, <pre>.
 - Keep forms short: a few questions, 2–5 options each; ask follow-ups in a later call.
 - Answer values:

@@ -84,7 +84,7 @@ function paintTask(node: UiNode, cx: PaintContext): Block {
 	if (facts.phase === "call") {
 		outcome = "pending";
 		head = statusLine(theme, { glyph: glyph("tool.task", "accent"), title: "Task", description: label });
-		if (args?.isolated === true) head += `${theme.symbols.symbol("sep.dot")}isolated`;
+		if (args?.isolated === true || args?.isolated === "capture") head += `${theme.symbols.symbol("sep.dot")}isolated`;
 		if (!facts.hasResult) {
 			if (context) sections.push(context);
 			if (brief) sections.push(brief);

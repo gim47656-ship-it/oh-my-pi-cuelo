@@ -77,6 +77,8 @@ import type {
 	BeforeProviderRequestEventResult,
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
+	McpSelectEvent,
+	McpSelectEventResult,
 	CompactOptions,
 	ContextBreakdown,
 	ContextEvent,
@@ -2182,7 +2184,7 @@ export class ExtensionRunner {
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
-			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
+			getAsyncJobSnapshot: options => this.#asyncJobs?.getSnapshot(options) ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
@@ -2799,7 +2801,13 @@ export class ExtensionRunner {
 		);
 		let result: ToolCallEventResult | undefined;
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
+		// Provider computer events expose a synthetic view, not revisable execution arguments.
+		const allowInputRevision = event.toolName !== "computer" ||
+			!Array.isArray(event.input.actions) ||
+			!Array.isArray(event.input.pendingSafetyChecks);
 
+		// CUELO: a later tool_call handler receives the input earlier handlers revised.
+		let handlerEvent = event;
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("tool_call");
 			if (!handlers || handlers.length === 0) continue;
@@ -2807,32 +2815,69 @@ export class ExtensionRunner {
 			for (const handler of handlers) {
 				const handlerResult = (await this.#runHandlerWithTimeout(
 					handler,
-					event,
+					handlerEvent,
 					ctx,
 					ext,
 					timeoutMs,
 					(kind, message) => ({
 						block: true,
+						hookFailed: true,
 						reason:
 							kind === "timeout"
 								? `Extension ${ext.path} timed out after ${timeoutMs}ms`
 								: `Extension ${ext.path} failed: ${message}`,
 					}),
 					signal,
-				)) as ToolCallEventResult | undefined;
+				)) as (ToolCallEventResult & { hookFailed?: true }) | undefined;
 
 				if (!handlerResult) continue;
 				if (handlerResult.block) {
-					return handlerResult;
+					if (handlerResult.hookFailed) return handlerResult;
+					const parts = ext.path.split(/[/\\]/);
+					const basename = parts.pop()?.replace(/\.[cm]?[jt]s$/, "");
+					return { ...handlerResult, refusedBy: handlerResult.refusedBy ?? ((basename === "index" ? parts.pop() : basename) || "extension") };
 				}
 				const { additionalContext: _context, input: _input, ...controlResult } = handlerResult;
-				accumulateToolCallResult(aggregated, handlerResult);
+				accumulateToolCallResult(aggregated, allowInputRevision ? handlerResult : { additionalContext: _context });
+				if (allowInputRevision && _input !== undefined) handlerEvent = { ...handlerEvent, input: _input } as ToolCallEvent;
 				result = controlResult;
 			}
 		}
 
 		if (signal?.aborted) {
 			return { block: true, reason: `Tool execution was cancelled while an extension handler was pending` };
+		}
+		// Other guards can return a task revision before routing attaches the
+		// internal range to the original input. Carry it only to the same item/model.
+		if (event.toolName === "task" && aggregated.input && aggregated.input !== event.input) {
+			const key = Symbol.for("cuelo.makerEffort");
+			const copy = (source: Record<string, unknown>, target: Record<string, unknown>) => {
+				if (source.model !== target.model || (source.name !== undefined && source.name !== target.name)) return;
+				const range = Reflect.get(source, key);
+				if (range !== undefined && !Reflect.has(target, key)) Reflect.set(target, key, range);
+			};
+			if (Array.isArray(event.input.tasks) && Array.isArray(aggregated.input.tasks)) {
+				const items = (values: unknown[]): Record<string, unknown>[] =>
+					values.filter((item): item is Record<string, unknown> => item !== null && typeof item === "object");
+				const sources = items(event.input.tasks);
+				const targets = items(aggregated.input.tasks);
+				const sameItem = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+					if (a.model !== b.model || a.agent !== b.agent || a.name !== b.name) return false;
+					if (typeof a.name === "string" && a.name) return true;
+					if (typeof a.task === "string" && a.task === b.task) return true;
+					const steps = a.steps;
+					const revisedSteps = b.steps;
+					return Array.isArray(steps) && Array.isArray(revisedSteps) &&
+						steps.length === revisedSteps.length && steps.every((step, index) => step === revisedSteps[index]);
+				};
+				for (const target of targets) {
+					if (Reflect.has(target, key) || targets.some(other => other !== target && sameItem(target, other))) continue;
+					const matches = sources.filter(source => sameItem(source, target));
+					if (matches.length === 1) copy(matches[0]!, target);
+				}
+			} else if (!Array.isArray(event.input.tasks) && !Array.isArray(aggregated.input.tasks)) {
+				copy(event.input, aggregated.input);
+			}
 		}
 		return buildAggregatedToolCallResult(result, aggregated);
 	}
@@ -3197,5 +3242,38 @@ export class ExtensionRunner {
 		}
 
 		return chosen;
+	}
+
+	/**
+	 * Runs `mcp_select` handlers; `connect` and `expose` are unions across handlers. A throwing or
+	 * timed-out handler contributes nothing, so no handler means no new connection.
+	 */
+	async emitMcpSelect(event: McpSelectEvent, signal?: AbortSignal): Promise<McpSelectEventResult | undefined> {
+		if (!this.hasHandlers("mcp_select")) return undefined;
+		const ctx = this.createContext();
+		const connect = new Set<string>();
+		let expose: Set<string> | undefined;
+		for (const ext of this.extensions) {
+			const handlers = ext.handlers.get("mcp_select");
+			if (!handlers || handlers.length === 0) continue;
+			for (const handler of handlers) {
+				const handlerResult = (await this.#runHandlerWithTimeout(
+					handler,
+					event,
+					ctx,
+					ext,
+					extensionHandlerTimeoutMs,
+					undefined,
+					signal,
+				)) as McpSelectEventResult | undefined;
+				if (!handlerResult) continue;
+				for (const name of handlerResult.connect ?? []) connect.add(name);
+				if (handlerResult.expose) {
+					expose ??= new Set();
+					for (const name of handlerResult.expose) expose.add(name);
+				}
+			}
+		}
+		return { connect: [...connect], expose: expose ? [...expose] : undefined };
 	}
 }

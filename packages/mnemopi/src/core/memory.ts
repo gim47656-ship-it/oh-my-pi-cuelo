@@ -365,6 +365,8 @@ function toRecallOptions(options: RecallFacadeOptions): BeamRecallFacadeOptions 
 	// FTS-only, `number[]` = caller-supplied) so callers can opt out of `recall()`'s
 	// auto-embed without being forced into it.
 	if ("queryEmbedding" in options) beamOptions.queryEmbedding = options.queryEmbedding;
+	// HANSE: recall without counting
+	if ((options as { updateRecallCounts?: boolean }).updateRecallCounts === false) (beamOptions as { updateRecallCounts?: boolean }).updateRecallCounts = false;
 	return beamOptions;
 }
 

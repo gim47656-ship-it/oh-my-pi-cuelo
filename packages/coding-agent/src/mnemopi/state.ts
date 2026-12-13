@@ -1,4 +1,6 @@
+import * as nodeFs from "node:fs";
 import { dirname } from "node:path";
+import * as nodePath from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	MemoryFacadeStats,
@@ -65,9 +67,11 @@ interface AgentSessionWithMnemopiState extends AgentSession {
 interface MnemopiScopedMemory {
 	bank: string;
 	memory: MnemopiBank;
+	exists?(): boolean;
 }
 
 interface MnemopiScopedResources {
+	close(): void;
 	retain: MnemopiScopedMemory;
 	recall: readonly MnemopiScopedMemory[];
 	owned: readonly MnemopiBank[];
@@ -258,8 +262,8 @@ export interface MnemopiSessionStateApi {
  * Mnemopi state: a session renders its first system prompt before its state exists.
  * A live `mnemopi.*` edit re-applies the backend, so the state's config agrees with the settings.
  */
-export function renderMnemopiInstructions(settings: Settings, subagent: boolean): string {
-	return prompt.render(mnemopiInstructions, { autoRetain: !subagent && cfgMnemopiAutoRetain.get(settings) });
+export function renderMnemopiInstructions(settings: Settings, subagent: boolean, autoRetain?: boolean): string {
+	return prompt.render(mnemopiInstructions, { autoRetain: !subagent && (autoRetain ?? cfgMnemopiAutoRetain.get(settings)) });
 }
 
 export class MnemopiSessionState implements MnemopiSessionStateApi {
@@ -495,9 +499,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				const date = result.timestamp ? ` (${result.timestamp.slice(0, 10)})` : "";
 				const score = result.score ?? result.importance;
 				const confidence = typeof score === "number" ? ` c:${score.toFixed(1)}` : "";
-				return `- ${result.content}${id}${source}${date}${confidence}`;
+				return `- ${recallKindPrefix(result)}${result.content}${id}${source}${date}${recallProvenanceNote(result)}${confidence}`;
 			});
-			return lines.join("\n\n");
+			return lines.join("\n\n") + recallRevisionFooter(results);
 		});
 	}
 
@@ -521,6 +525,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		let successfulTargets = 0;
 		const sharedFallbackQuery = deriveSharedRecallFallbackQuery(query, scoped.retain.bank, scoped.global?.bank);
 		for (const target of scoped.recall) {
+			if (target.exists?.() === false) continue;
 			const queries =
 				target.bank === scoped.global?.bank && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
 			let targetSucceeded = false;
@@ -535,9 +540,28 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 						queryEmbedding,
 					});
 					targetSucceeded = true;
+					// HANSE: 19.4.8 keeps the bank's connection on the store worker; origins come from a read-only connection here
+					const originPath = target.memory.dbPath;
+					const { Database: OriginDatabase } = await import("bun:sqlite");
+					let originDb: InstanceType<typeof OriginDatabase> | undefined;
+					try {
+						attachRecallOrigins({
+							conn: {
+								query: (sql: string) => {
+									if (!originPath) throw new Error("Mnemopi bank has no database file.");
+									originDb ??= new OriginDatabase(originPath, { readonly: true });
+									return originDb.query(sql);
+								},
+							},
+						}, results);
+					} finally {
+						originDb?.close();
+					}
 					withLoopPhase("mnemopi.recall", () => {
 						for (const result of results) {
-							mergeRecallResult(merged, byId, byContent, result);
+							// HANSE: recall result carries its bank scope
+							const recallScope = scoped.global ? (target.bank === scoped.global.bank ? "global" : "project") : undefined;
+							mergeRecallResult(merged, byId, byContent, { ...result, recallScope } as RecallResult);
 						}
 					});
 				}
@@ -562,6 +586,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			}
 			merged.sort(compareRecallResults);
 			if (merged.length > this.config.recallLimit) merged.length = this.config.recallLimit;
+			// HANSE: gone-citation stamp on the results that will be shown
+			markGoneCitations(merged);
 			return merged;
 		});
 	}
@@ -577,7 +603,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const parent = this.#remoteParent();
 		if (parent) return parent.formatScopedRecallContext(results, format);
 		if (results.length === 0) return undefined;
-		return this.memory.formatContext(results, format);
+		const target = this.#local().recall.find(target => target.exists?.() !== false);
+		return target?.memory.formatContext(results.map(result => {
+			const cueloRecallKindPrefix = recallKindPrefix(result);
+			return cueloRecallKindPrefix ? { ...result, cueloRecallKindPrefix } : result;
+		}), format);
 	}
 
 	async formatContextScoped(results: readonly RecallResult[], format: "bullet" | "json" = "bullet"): Promise<string> {
@@ -616,8 +646,29 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		return store.remember(scrubbed, scrubbedOptions);
 	}
 
-	async recallForContext(query: string, signal?: AbortSignal): Promise<string | undefined> {
-		return (await this.#recallBlock(query, signal))?.text || undefined;
+	/** `autoInjection` gates first-turn and compaction injection; explicit recall never gates. */
+	async recallForContext(query: string, signal?: AbortSignal, autoInjection = false): Promise<string | undefined> {
+		return (await this.#recallBlock(query, signal, undefined, autoInjection))?.text || undefined;
+	}
+
+	// HANSE: turn-level dense gate
+	/**
+	 * Whole-turn skip for automatic recall injection: when even the best raw dense cosine among the recalled candidates
+	 * is below `mnemopi.recallDenseGate`, the request matches nothing stored and no memory is injected this turn.
+	 * Calibrated for multilingual-e5 (other models have another cosine range), so it is off for them. A turn with no dense
+	 * signal at all (embeddings off, rows not embedded yet) never gates.
+	 */
+	#recallGated(results: readonly RecallResult[]): boolean {
+		const gate = this.config.recallDenseGate;
+		const provider = this.config.providerOptions;
+		if (!(typeof gate === "number" && gate > 0)) return false;
+		if (!provider || provider.noEmbeddings || provider.embeddingApiUrl || !/(^|[/_-])e5([-_]|$)/i.test(provider.embeddingModel ?? "")) return false;
+		let best = 0;
+		for (const result of results) if (typeof result.dense_score === "number" && result.dense_score > best) best = result.dense_score;
+		if (best <= 0 || best >= gate) return false;
+		logger.debug("Mnemopi: automatic recall skipped by dense gate", { best, gate });
+		this.session.sessionManager.appendCustomEntry?.("mnemopi-recall-gated", { dense: best, gate, candidates: results.length });
+		return true;
 	}
 
 	/**
@@ -629,18 +680,23 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		query: string,
 		signal?: AbortSignal,
 		budget?: (block: string) => string,
+		autoInjection = false,
 	): Promise<RecallBlock | undefined> {
 		const deadline = AbortSignal.timeout(this.#automaticRecallTimeoutMs);
 		const recalled = await this.#collectRecall(query, signal ? AbortSignal.any([signal, deadline]) : deadline);
 		if (signal?.aborted) return undefined;
+		if (autoInjection && this.#recallGated(recalled)) return { text: "", memories: [] };
+
 		const results: RecallCandidate[] | undefined = this.#relevanceFilterActive()
 			? await this.#filterAutomaticRecall(query, budget ? visibleCandidates(recalled, budget) : recalled, signal)
 			: recalled;
 		if (!results) return undefined;
 		if (results.length === 0) return { text: "", memories: [] };
-		const { text, offsets } = formatRecallBlock(results);
-		const stored = await Promise.all(results.map(result => (result.id ? this.getScopedMemory(result.id) : null)));
-		const memories = results.flatMap((result, index) =>
+		// HANSE: per-result dense band
+		const shown = autoInjection ? this.#recallBanded(results) : results;
+		const { text, offsets } = formatRecallBlock(shown);
+		const stored = await Promise.all(shown.map(result => (result.id ? this.getScopedMemory(result.id) : null)));
+		const memories = shown.flatMap((result, index) =>
 			result.id && stored[index]
 				? [{ id: result.id, text: recalledText(result.content), offset: offsets[index], cut: result.cut }]
 				: [],
@@ -701,13 +757,35 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		return mode === "on" || (mode === "auto" && hasNativeJudge(settings, modelRegistry, model));
 	}
 
+	// HANSE: per-result dense band
+	/**
+	 * Per-result cut for the automatic recall, applied after the turn gate passed: a result whose raw dense cosine trails
+	 * the best candidate's by more than `mnemopi.recallDenseBand` is not shown. The best result always stays, and a result with no
+	 * dense signal (facts, rows not embedded yet) stays too. Same e5-only calibration as the turn gate; 0 disables.
+	 */
+	#recallBanded(results: RecallResult[]): RecallResult[] {
+		const band = this.config.recallDenseBand;
+		const provider = this.config.providerOptions;
+		if (!(typeof band === "number" && band > 0)) return results;
+		if (!provider || provider.noEmbeddings || provider.embeddingApiUrl || !/(^|[/_-])e5([-_]|$)/i.test(provider.embeddingModel ?? "")) return results;
+		let best = 0;
+		for (const result of results) if (typeof result.dense_score === "number" && result.dense_score > best) best = result.dense_score;
+		if (best <= 0) return results;
+		const kept = results.filter(result => {
+			const dense = result.dense_score;
+			return typeof dense !== "number" || !(dense > 0) || dense >= best - band;
+		});
+		if (kept.length < results.length) logger.debug("Mnemopi: automatic recall trimmed by dense band", { best, band, shown: kept.length, candidates: results.length });
+		return kept;
+	}
+
 	/**
 	 * Cuts a recall block to what the prompt carries next to the memory instructions: the
 	 * canonical prompt budget (`mnemopi.injectionTokenLimit`), keeping a prefix of the block
 	 * that ends in "…" when it cut one.
 	 */
 	budgetRecallBlock(block: string): string {
-		const instructions = renderMnemopiInstructions(this.session.settings, this.aliasOf !== undefined);
+		const instructions = renderMnemopiInstructions(this.session.settings, this.aliasOf !== undefined, this.config.autoRetain);
 		return truncateApproxTokens(
 			[instructions, block].join("\n\n").trim(),
 			cfgMnemopiInjectionTokenLimit.get(this.session.settings),
@@ -817,7 +895,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
 			return truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
 		});
-		const recall = await this.#recallBlock(truncated, signal, budget);
+		const recall = await this.#recallBlock(truncated, signal, budget, true);
 		// An aborted or failed relevance check delivers nothing yet still consumes the first turn: one
 		// attempt per session, so the system prompt never changes mid-session. Nothing is persisted, so a
 		// resume recalls afresh.
@@ -838,8 +916,26 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (this.#recallGeneration !== generation) return false;
 		this.hasRecalledForFirstTurn = true;
 		if (text) this.lastRecallSnippet = text;
+		// HANSE: first-turn recall delivery is recorded
+		const deliveredIds = [...text.matchAll(/\(id: ([^)\s]+)\)/g)].map(match => match[1]);
+		if (deliveredIds.length > 0) this.session.sessionManager.appendCustomEntry("mnemopi-recall", { ids: deliveredIds });
 		if (record) persistRecall(this.session.sessionManager, getMnemopiRecallScope(this.config), record);
 		return true;
+	}
+
+	/**
+	 * HANSE: revived subagent restores its delivered recall. A revived session is rebuilt from the
+	 * default prompt and its wake turns skip prompt preparation, so the recall block the first turn
+	 * appended would drop out and the provider would rewrite the whole cached conversation. Returns
+	 * the block the transcript recorded and marks the first turn done.
+	 */
+	restoreDeliveredRecall(): string | undefined {
+		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
+		const persisted = findPersistedRecall(this.session.sessionManager, getMnemopiRecallScope(this.config));
+		if (!persisted?.text) return undefined;
+		this.hasRecalledForFirstTurn = true;
+		this.lastRecallSnippet = persisted.text;
+		return persisted.text;
 	}
 
 	async recallForCompaction(messages: AgentMessage[], signal?: AbortSignal): Promise<string | undefined> {
@@ -850,7 +946,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const query = composeRecallQuery(lastUser.content, flat, this.config.recallContextTurns);
 			return truncateRecallQuery(query, lastUser.content, this.config.recallMaxQueryChars);
 		});
-		return await this.recallForContext(truncated, signal);
+		return await this.recallForContext(truncated, signal, true);
 	}
 
 	async maybeRetainOnAgentEnd(_messages: AgentMessage[]): Promise<void> {
@@ -927,6 +1023,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 */
 	#restoreRetainedTurnCursor(): Promise<void> {
 		if (this.#retentionCursor) return this.#retentionCursor;
+		if (this.#local().retain.exists?.() === false) return Promise.resolve();
 		const sessionId = this.sessionId;
 		const load: Promise<void> = this.memory.retentionCursorRows(sessionId).then(
 			rows => {
@@ -991,7 +1088,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			});
 			try {
 				const budget = (block: string) => this.budgetRecallBlock(block);
-				const recall = await this.#recallBlock(truncated, undefined, budget);
+				const recall = await this.#recallBlock(truncated, undefined, budget, true);
 				record = recall && this.#deliveredRecall(recall, budget, truncated);
 				context = recall?.text;
 			} catch (error) {
@@ -1137,6 +1234,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (this.aliasOf) return;
 		const scoped = this.#local();
 		const closeOwned = async (): Promise<void> => {
+			scoped.close();
 			const results = await Promise.allSettled(scoped.owned.map(memory => memory.close()));
 			for (const result of results) {
 				if (result.status === "rejected") {
@@ -1193,17 +1291,31 @@ function createScopedResources(config: MnemopiBackendConfig): MnemopiScopedResou
 	// defaults. MNEMOPI_POLYPHONIC_RECALL / MNEMOPI_ENHANCED_RECALL still override them.
 	const banks = resolveScopedBanks(config);
 	const memories = new Map<string, MnemopiScopedMemory>();
+	const owned: MnemopiBank[] = [];
+	let closed = false;
 	const open = (bank: string): MnemopiScopedMemory => {
 		const existing = memories.get(bank);
 		if (existing) return existing;
-		const scoped = {
+		// HANSE: absent banks have a handle, not an empty SQLite file
+		let memory: MnemopiBank | undefined;
+		const dbPath = resolveBankDbPath(config, bank);
+		const scoped: MnemopiScopedMemory = {
 			bank,
-			memory: openBank(config, bank, {
-				proactiveLinking: config.proactiveLinking,
-				polyphonicRecall: config.polyphonicRecall,
-				enhancedRecall: config.enhancedRecall,
-			}),
+			exists: () => memory !== undefined || nodeFs.existsSync(dbPath),
+			get memory() {
+				if (closed) throw new Error("Mnemopi scoped resources are closed.");
+				if (!memory) {
+					memory = openBank(config, bank, {
+						proactiveLinking: config.proactiveLinking,
+						polyphonicRecall: config.polyphonicRecall,
+						enhancedRecall: config.enhancedRecall,
+					});
+					owned.push(memory);
+				}
+				return memory;
+			},
 		};
+		if (scoped.exists!()) void scoped.memory;
 		memories.set(bank, scoped);
 		return scoped;
 	};
@@ -1214,7 +1326,10 @@ function createScopedResources(config: MnemopiBackendConfig): MnemopiScopedResou
 		retain,
 		recall,
 		global,
-		owned: [...memories.values()].map(entry => entry.memory),
+		owned,
+		close() {
+			closed = true;
+		},
 	};
 }
 
@@ -1253,7 +1368,7 @@ function dedupeScopedTargets(targets: readonly MnemopiScopedMemory[]): readonly 
 	const seen = new Set<string>();
 	const unique: MnemopiScopedMemory[] = [];
 	for (const target of targets) {
-		if (seen.has(target.bank)) continue;
+		if (target.exists?.() === false || seen.has(target.bank)) continue;
 		seen.add(target.bank);
 		unique.push(target);
 	}
@@ -1379,6 +1494,390 @@ function compareRecallResults(left: RecallResult, right: RecallResult): number {
 	);
 }
 
+// HANSE: recall provenance note
+// HANSE: recall marks gone citations
+// HANSE: recall fact citation metadata is typed
+type RecallProvenance = { scope?: string; revision: number; first?: string; corrected?: string; citations: string[]; gone: string[] };
+function recallMetadata(result: { metadata?: unknown; metadata_json?: string | null }): Record<string, unknown> | null {
+	try {
+		const raw: unknown = result.metadata ?? (result.metadata_json ? JSON.parse(result.metadata_json) : null);
+		if (raw && typeof raw === "object") return raw as Record<string, unknown>;
+	} catch {
+		// Unreadable metadata shows no provenance.
+	}
+	return null;
+}
+function recallCitationText(entry: unknown): string | undefined {
+	const item = entry as { path?: unknown; anchor?: unknown } | null;
+	if (!item || typeof item.path !== "string" || item.path === "") return undefined;
+	return item.path + (typeof item.anchor === "string" && item.anchor !== "" ? "#" + item.anchor : "");
+}
+function recallProvenance(result: RecallResult): RecallProvenance {
+	const scope = (result as { recallScope?: string }).recallScope;
+	const meta = recallMetadata(result);
+	const day = (value: unknown): string | undefined =>
+		typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : undefined;
+	const revision = Number(meta?.revision);
+	const cited: unknown[] = Array.isArray(meta?.citations) ? (meta?.citations as unknown[]) : [];
+	const goneKeys = new Set((result as { citationsGone?: string[] }).citationsGone ?? []);
+	const citations: string[] = [];
+	const gone: string[] = [];
+	const inherited = (result as RecallWithOrigin).originCitations;
+	if (inherited) {
+		const present = new Set<string>();
+		const missing = new Set<string>();
+		for (const { text, gone: isGone } of inherited) (isGone ? missing : present).add(text);
+		for (const text of present) citations.push(text.length > 120 ? text.slice(0, 119) + "\u2026" : text);
+		for (const text of missing) gone.push(text.length > 120 ? text.slice(0, 119) + "\u2026" : text);
+	} else for (const entry of cited) {
+		const text = recallCitationText(entry);
+		if (text === undefined) continue;
+		(goneKeys.has(text) ? gone : citations).push(text.length > 120 ? text.slice(0, 119) + "…" : text);
+	}
+	return {
+		scope,
+		revision: Number.isInteger(revision) ? revision : 0,
+		first: day(meta?.first_timestamp),
+		corrected: day(meta?.updated_at),
+		citations,
+		gone,
+	};
+}
+function recallProvenanceNote(result: RecallResult): string {
+	const info = recallProvenance(result);
+	const parts: string[] = [];
+	if (info.scope) parts.push(info.scope);
+	const origin = recallFactSource(result);
+	if (origin) parts.push("from memory://" + origin);
+	if (info.revision > 1) {
+		parts.push("corrected r" + info.revision);
+		parts.push("first " + (info.first ?? "unknown"));
+		if (info.corrected) parts.push("corrected " + info.corrected);
+	}
+	if (info.citations.length > 0) {
+		const more = info.citations.length > 3 ? " 외 " + (info.citations.length - 3) + "건" : "";
+		parts.push("근거 후보: " + info.citations.slice(0, 3).join(", ") + more);
+	}
+	if (info.gone.length > 0) {
+		const more = info.gone.length > 3 ? " 외 " + (info.gone.length - 3) + "건" : "";
+		parts.push("근거 사라짐: " + info.gone.slice(0, 3).join(", ") + more);
+	}
+	return parts.length > 0 ? " {" + parts.join("; ") + "}" : "";
+}
+function recallRevisionFooter(results: readonly RecallResult[]): string {
+	const notes: string[] = [];
+	if (results.some(result => recallProvenance(result).revision > 1))
+		notes.push("Corrected rows: read memory://<id> for the full metadata and correction reason.");
+	if (results.some(result => recallProvenance(result).citations.length > 0))
+		notes.push("근거 후보 paths are where a memory says it was recorded, not proof: open one to verify before relying on the memory.");
+	if (results.some(result => recallProvenance(result).gone.length > 0))
+		notes.push("근거 사라짐 means a file or heading this memory cites no longer exists in the project, so the memory may be stale: check it against the current files before relying on it.");
+	return notes.length > 0 ? "\n\n" + notes.join("\n") : "";
+}
+
+const CITATION_MAX_ANCHOR_FILE_BYTES = 8 * 1024 * 1024;
+const citationRoots = new Map<string, string>();
+/**
+ * True only when no directory from dir up to the filesystem root holds a .git entry of any kind (directory, file,
+ * symlink, dangling or not), so git cannot have found a work tree there. lstat does not follow links; any error other
+ * than a plain absence counts as "an entry may exist".
+ */
+function citationOutsideGit(dir: string): boolean {
+	for (let cur = dir; ; ) {
+		try {
+			nodeFs.lstatSync(nodePath.join(cur, ".git"));
+			return false;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") return false;
+		}
+		const parent = nodePath.dirname(cur);
+		if (parent === cur) return true;
+		cur = parent;
+	}
+}
+/**
+ * The project root learn would have used for a session that ran in cwd: the git top level, else cwd itself when the
+ * directory is definitely outside any git work tree (learn falls back to cwd there too). Undefined when the root cannot
+ * be known: cwd is gone, or git failed although a .git entry exists above it (permissions, ownership, damage). Only
+ * known roots are cached, so a transient git failure is retried on the next recall.
+ */
+function citationRootOf(cwd: string): string | undefined {
+	let real: string;
+	try {
+		real = nodeFs.realpathSync(cwd);
+	} catch {
+		return undefined;
+	}
+	const known = citationRoots.get(real);
+	if (known) return known;
+	let top = "";
+	try {
+		const out = Bun.spawnSync(["git", "-C", real, "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "ignore" });
+		if (out.exitCode === 0) top = out.stdout.toString().trim();
+	} catch {
+		top = "";
+	}
+	let root: string;
+	if (top) {
+		try {
+			root = nodeFs.realpathSync(top);
+		} catch {
+			return undefined;
+		}
+	} else if (citationOutsideGit(real)) {
+		root = real;
+	} else {
+		return undefined;
+	}
+	citationRoots.set(real, root);
+	return root;
+}
+function citationHeadings(text: string): string[] {
+	const headings: string[] = [];
+	for (const line of text.split(/\r?\n/)) {
+		const match = /^#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
+		if (match) headings.push(match[1]!.replace(/\s+/g, " "));
+	}
+	return headings;
+}
+function citationAnchorFound(text: string, anchor: string): boolean {
+	const lines = text.split(/\r?\n/);
+	const range = /^(\d+)(?:-(\d+))?$/.exec(anchor);
+	if (range) {
+		const start = Number(range[1]);
+		const end = Number(range[2] ?? range[1]);
+		return start >= 1 && end >= start && end <= lines.length;
+	}
+	if (/^(RECORD|DATE|SCOPE|PATHS|STATUS)$/.test(anchor)) {
+		return lines.slice(0, 40).some(line => line.startsWith(anchor + ":") || line.startsWith("*" + anchor + ":"));
+	}
+	const want = anchor.replace(/^#{1,6}\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
+	if (!want) return false;
+	return citationHeadings(text).some(heading => {
+		const have = heading.toLowerCase();
+		return have === want || have.startsWith(want);
+	});
+}
+type CitationFile = { gone: boolean; text(): string | undefined };
+/** Re-checks one cited path: a file inside the root is present, anything missing or not a file is gone; an unreadable or oversized file is not judged. */
+function citationFileOf(root: string, rel: string): CitationFile {
+	const unchecked: CitationFile = { gone: false, text: () => undefined };
+	const missing: CitationFile = { gone: true, text: () => undefined };
+	try {
+		const real = nodeFs.realpathSync(nodePath.resolve(root, rel.replaceAll("\\", "/")));
+		const inside = nodePath.relative(root, real);
+		if (inside === "" || inside === ".." || inside.startsWith(".." + nodePath.sep) || nodePath.isAbsolute(inside)) return missing;
+		const stat = nodeFs.statSync(real);
+		if (!stat.isFile()) return missing;
+		if (stat.size > CITATION_MAX_ANCHOR_FILE_BYTES) return unchecked;
+		let body: string | undefined;
+		let read = false;
+		return {
+			gone: false,
+			text: () => {
+				if (!read) {
+					read = true;
+					try {
+						body = nodeFs.readFileSync(real, "utf8");
+					} catch {
+						body = undefined;
+					}
+				}
+				return body;
+			},
+		};
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ENOENT" || code === "ENOTDIR" ? missing : unchecked;
+	}
+}
+/** Stamps each recalled result with the citations (path#anchor text) whose file or heading no longer exists. Each distinct path is checked once per call. */
+function markGoneCitations(results: RecallResult[]): void {
+	const files = new Map<string, CitationFile>();
+	for (const result of results) {
+		const meta = recallMetadata(result);
+		const cited: unknown[] = Array.isArray(meta?.citations) ? (meta?.citations as unknown[]) : [];
+		const inherited = (result as RecallWithOrigin).originCitations;
+		if (!inherited && cited.length === 0) continue;
+		const cwd = typeof meta?.updated_cwd === "string" ? meta.updated_cwd : typeof meta?.cwd === "string" ? meta.cwd : undefined;
+		const directRoot = !inherited && cwd ? citationRootOf(cwd) : undefined;
+		const gone: string[] = [];
+		for (const entry of inherited ?? cited) {
+			const origin = inherited ? entry as RecallOriginCitation : undefined;
+			const root = origin?.cwd ? citationRootOf(origin.cwd) : directRoot;
+			if (!root) continue;
+			const text = origin?.text ?? recallCitationText(entry);
+			if (text === undefined) continue;
+			const item = entry as { path: string; anchor?: unknown };
+			const key = JSON.stringify([root, item.path]);
+			let file = files.get(key);
+			if (!file) {
+				file = citationFileOf(root, item.path);
+				files.set(key, file);
+			}
+			let missing = file.gone;
+			if (!missing && typeof item.anchor === "string" && item.anchor !== "") {
+				const body = file.text();
+				missing = body !== undefined && !citationAnchorFound(body, item.anchor);
+			}
+			if (missing) {
+				if (origin) origin.gone = true;
+				else gone.push(text);
+			}
+		}
+		if (gone.length > 0) (result as { citationsGone?: string[] }).citationsGone = gone;
+	}
+}
+
+type RecallKind = "evidence" | "preference" | "procedure" | "hypothesis";
+type RecallOriginRow = { metadata_json: string | null; summary_of: string; timestamp: string | null };
+type RecallOriginCitation = { text: string; path: string; anchor?: string; cwd?: string; gone?: boolean };
+type RecallWithOrigin = RecallResult & { originCitations?: RecallOriginCitation[]; source_memory_id?: string | null; originKind?: RecallKind | null };
+
+function knownRecallKind(kind: unknown): RecallKind | null {
+	return kind === "evidence" || kind === "preference" || kind === "procedure" || kind === "hypothesis" ? kind : null;
+}
+
+function topicTimestampMs(value: unknown): number {
+	if (typeof value !== "string") return Number.NaN;
+	const text = value.trim();
+	return Date.parse(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)
+		? text.replace(" ", "T") + "Z" : text);
+}
+
+function kindAtDerivation(meta: Record<string, unknown> | null, at: number): RecallKind | null {
+	const history = meta?.kind_history;
+	if (Array.isArray(history) && Number.isFinite(at)) {
+		const min = Math.max(0, history.length - 8);
+		let valid = 0;
+		let earliest = Infinity;
+		let ordered: RecallKind | null | undefined;
+		let nextKind = knownRecallKind(meta?.kind);
+		for (let i = history.length - 1; i >= min; i--) {
+			const period = history[i];
+			if (!period) continue;
+			const kind = knownRecallKind(period.kind);
+			if (kind === null && period.kind !== null) continue;
+			const start = period.start === null ? -Infinity : topicTimestampMs(period.start);
+			const end = topicTimestampMs(period.end);
+			if (!Number.isFinite(end) || !(start < end)) continue;
+			const changed = topicTimestampMs(period.changed_at);
+			if ((kind === "hypothesis" || nextKind === "hypothesis") &&
+				at >= Math.min(changed, end) && at < Math.max(changed, end)) return "hypothesis";
+			if (ordered === undefined && at >= start && at < end) ordered = kind;
+			nextKind = kind;
+			earliest = Math.min(earliest, start);
+			valid++;
+		}
+		if (ordered !== undefined) return ordered;
+		// An evicted period cannot establish that its derivation was verified.
+		if (valid === 8 && at < earliest) return "hypothesis";
+	}
+	return knownRecallKind(meta?.kind);
+}
+
+function recallKindPrefix(result: RecallWithOrigin): string {
+	const kind = result.originKind === undefined ? knownRecallKind(recallMetadata(result)?.kind) : result.originKind;
+	return kind === "hypothesis" ? "[unverified hypothesis] " : kind === null ? "[kind unknown] " : "";
+}
+
+function recallFactSource(result: RecallWithOrigin): string | undefined {
+	const id = result.source_memory_id;
+	return result.tier === "fact" && typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id) ? id : undefined;
+}
+
+/** Enrich only the in-flight results, in their own bank, before any formatter sees them. */
+function attachRecallOrigins(memory: { conn: { query(sql: string): { get(...params: string[]): unknown } } }, results: RecallWithOrigin[]): void {
+	let origins: Map<string, RecallOriginRow | null> | undefined;
+	const find = (id: string): RecallOriginRow | null => {
+		const cache = (origins ??= new Map());
+		const cached = cache.get(id);
+		if (cached !== undefined) return cached;
+		let row: RecallOriginRow | null = null;
+		try {
+			row = memory.conn.query(
+				"SELECT metadata_json, '' AS summary_of, timestamp FROM working_memory WHERE id = ? UNION ALL " +
+				"SELECT metadata_json, summary_of, timestamp FROM episodic_memory WHERE id = ? LIMIT 1",
+			).get(id, id) as RecallOriginRow | null;
+		} catch {
+			// No readable origin is not evidence of a known kind.
+		}
+		cache.set(id, row);
+		return row;
+	};
+	const inheritSummaryOrigins = (result: RecallWithOrigin, links: string, meta: Record<string, unknown> | null, timestamp: string | null | undefined): void => {
+		let common: RecallKind | null | undefined;
+		let hypothesis = knownRecallKind(meta?.kind) === "hypothesis";
+		let inherited: Map<string, RecallOriginCitation> | undefined;
+		const collect = (source: Record<string, unknown> | null) => {
+			if (!Array.isArray(source?.citations)) return;
+			const cwd = typeof source.updated_cwd === "string" ? source.updated_cwd : typeof source.cwd === "string" ? source.cwd : undefined;
+			for (const entry of source.citations) {
+				const text = recallCitationText(entry);
+				if (text === undefined) continue;
+				const { path, anchor: rawAnchor } = entry as { path: string; anchor?: unknown };
+				const anchor = typeof rawAnchor === "string" && rawAnchor !== "" ? rawAnchor : undefined;
+				const key = JSON.stringify([cwd, path, anchor]);
+				const citations = (inherited ??= new Map());
+				if (!citations.has(key)) citations.set(key, { text, path, anchor, cwd });
+			}
+		};
+		collect(meta);
+		const at = topicTimestampMs(timestamp);
+		const pending = links.split(",").map(id => ({ id, at }));
+		const expanded = new Set<string>();
+		while (pending.length > 0) {
+			const edge = pending.pop()!;
+			const id = edge.id.trim();
+			const origin = id ? find(id) : null;
+			const source = origin ? recallMetadata(origin) : null;
+			const kind = kindAtDerivation(source, edge.at);
+			collect(source);
+			if (kind === "hypothesis") hypothesis = true;
+			// A summary's claimed kind cannot override its sources' uncertainty.
+			if (origin?.summary_of) {
+				if (!expanded.has(id)) {
+					expanded.add(id);
+					const at = topicTimestampMs(origin.timestamp);
+					for (const id of origin.summary_of.split(",")) pending.push({ id, at });
+				}
+				continue;
+			}
+			common = common === undefined || common === kind ? kind : null;
+		}
+		result.originKind = hypothesis ? "hypothesis" : common ?? null;
+		if (inherited) result.originCitations = [...inherited.values()];
+	};
+	for (const result of results) {
+		if (result.tier === "episodic") {
+			const links = result.summary_of ?? find(result.id)?.summary_of;
+			if (links) inheritSummaryOrigins(result, links, recallMetadata(result), result.timestamp);
+			continue;
+		}
+		if (result.tier !== "fact") continue;
+		const id = recallFactSource(result);
+		const row = id ? find(id) : null;
+		const meta = row ? recallMetadata(row) : null;
+		if (row?.summary_of) {
+			inheritSummaryOrigins(result, row.summary_of, meta, row.timestamp);
+			continue;
+		}
+		result.originKind = kindAtDerivation(meta, topicTimestampMs(result.timestamp));
+		if (result.originKind === null && !Array.isArray(meta?.citations)) continue;
+		const metadata: NonNullable<RecallResult["metadata"]> = { ...result.metadata };
+		if (result.originKind !== null) metadata.kind = result.originKind;
+		if (Array.isArray(meta?.citations) && meta.citations.length > 0) {
+			metadata.citations = meta.citations;
+			delete metadata.cwd;
+			delete metadata.updated_cwd;
+			if (typeof meta.cwd === "string") metadata.cwd = meta.cwd;
+			if (typeof meta.updated_cwd === "string") metadata.updated_cwd = meta.updated_cwd;
+		}
+		result.metadata = metadata;
+	}
+}
+
 /** Renders a recall block and the offset where each result's text starts in it; a cut result ends in "…". */
 function formatRecallBlock(results: readonly RecallCandidate[]): { text: string; offsets: number[] } {
 	let text =
@@ -1388,11 +1887,13 @@ function formatRecallBlock(results: readonly RecallCandidate[]): { text: string;
 		const source = result.source ? ` [${result.source}]` : "";
 		const date = result.timestamp ? ` (${result.timestamp.slice(0, 10)})` : "";
 		if (index > 0) text += "\n\n";
-		text += "- ";
+		text += "- " + recallKindPrefix(result);
 		offsets.push(text.length);
-		text += `${recalledText(result.content)}${result.cut ? "…" : ""}${source}${date}`;
+		// HANSE: recall line carries memory id
+		const memoryId = result.id ? ` (id: ${result.id})` : "";
+		text += `${recalledText(result.content)}${result.cut ? "…" : ""}${source}${date}${recallProvenanceNote(result)}${memoryId}`;
 	});
-	return { text: `${text}\n</memories>`, offsets };
+	return { text: `${text}${recallRevisionFooter(results)}\n</memories>`, offsets };
 }
 
 /**

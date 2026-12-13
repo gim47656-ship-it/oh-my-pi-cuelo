@@ -173,6 +173,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 
 	constructor(private readonly session: ToolSession) {}
 
+	earlierCallMatcher() {
+		return OBSERVED_BY.read;
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: typeof astGrepSchema.infer,

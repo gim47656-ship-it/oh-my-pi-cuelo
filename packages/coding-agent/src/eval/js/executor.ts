@@ -9,7 +9,7 @@ import {
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
-import { executeInVmContext, hasLiveVmContext, JsRunStoppedError } from "./context-manager";
+import { executeInVmContext, hasLiveVmContext, isJsScriptError, JsRunStoppedError } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
@@ -263,6 +263,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 		return {
 			output: summary.output,
 			exitCode: 1,
+			scriptError: isJsScriptError(error) ? true : undefined,
 			cancelled: false,
 			truncated: summary.truncated,
 			artifactId: summary.artifactId,

@@ -1,3 +1,6 @@
+// CUELO: sandbox runtime imports
+import * as path from "node:path";
+import { cfgSandboxEnabled } from "../../exec/settings";
 import type { ToolSession } from "../../tools";
 import {
 	type BackendAvailability,
@@ -20,7 +23,7 @@ export function namespaceSessionId(sessionId: string): string {
 }
 
 function readInterpreterSetting(session: ToolSession): string | undefined {
-	return cfgPythonInterpreter.get(session)?.trim() || undefined;
+	return process.platform === "linux" && cfgSandboxEnabled.get(session) ? path.join(session.settings.getAgentDir(), "sandbox/python") : cfgPythonInterpreter.get(session)?.trim() || undefined;
 }
 
 /** Resolve the retained Python kernel identity owned by a tool session. */
@@ -47,6 +50,7 @@ export default {
 		return checkPythonKernelAvailability(session.cwd, readInterpreterSetting(session), {
 			...opts,
 			settings: session.settings,
+			scopeSession: session,
 		});
 	},
 

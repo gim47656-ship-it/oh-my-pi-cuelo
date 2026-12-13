@@ -167,6 +167,8 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 /**
  * Backward-compatible factory function wrapper.
  */
+import { formatToolRefusal, toolResultDidNotSucceed } from "@oh-my-pi/pi-agent-core";
+
 export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: ExtensionRunner): AgentTool {
 	return new RegisteredToolAdapter(registeredTool, runner);
 }
@@ -254,6 +256,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const target = this.tool as { restartForModeChange?: () => Promise<void> };
 		if (!target.restartForModeChange) return Promise.resolve();
 		return target.restartForModeChange();
+	}
+
+	// CUELO: forward mode-specific edit normalization
+	resolveEventInput(input: string): string {
+		return (this.tool as { resolveEventInput?(input: string): string }).resolveEventInput?.(input) ?? input;
 	}
 
 	async execute(
@@ -385,6 +392,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					this.#agent,
 				)) as ToolCallEventResult | undefined;
 
+				if (callResult?.block && callResult.refusedBy) {
+					const refused = formatToolRefusal(callResult.refusedBy, callResult.reason || "Tool execution was blocked by an extension");
+					return { ...refused, details: refused.details as TDetails };
+				}
 				const applied = applyToolCallResult(
 					callResult,
 					"Tool execution was blocked by an extension",
@@ -416,7 +427,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				context,
 			);
 			if (preflight?.block) {
-				throw new Error(preflight.reason || "Tool execution was blocked by a preflight rule");
+				const refused = formatToolRefusal("preflight", preflight.reason || "Tool execution was blocked by a preflight rule");
+				return { ...refused, details: refused.details as TDetails };
 			}
 		}
 
@@ -711,7 +723,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		if (executionError) {
 			throw executionError;
 		}
-		if (result.isError !== true && pendingAdditionalContext !== undefined) {
+		if (!toolResultDidNotSucceed(result) && pendingAdditionalContext !== undefined) {
 			context?.addAdditionalContext?.(pendingAdditionalContext);
 		}
 		return result;

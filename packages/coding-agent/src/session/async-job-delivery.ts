@@ -9,7 +9,7 @@
  * This replaces the old single hardwired `onJobComplete` closure that routed
  * every completion — regardless of owner — into the first top-level session.
  */
-import { prompt } from "@oh-my-pi/pi-utils";
+import { prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { unseenTerminalOutput } from "../async/wait-output";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AsyncJob, AsyncJobType } from "../async";
@@ -36,6 +36,30 @@ export const ASYNC_RESULT_MESSAGE_TYPE = "async-result";
 /** Result payloads longer than this spill to an artifact with an inline preview. */
 export const ASYNC_INLINE_RESULT_MAX_CHARS = 12_000;
 export const ASYNC_PREVIEW_MAX_CHARS = 4_000;
+
+// CUELO: success-only async head/tail preview.
+export async function formatAsyncSuccessPreview(
+	result: string,
+	job: AsyncJob | undefined,
+	save: (text: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+	if (result.length <= 2_000 || job?.status !== "completed" || (job.type !== "bash" && job.type !== "eval")) return undefined;
+	const details = job.latestDetails;
+	if (details?.timedOut || details?.cancelled || (job.type === "bash" && details?.exitCode !== undefined && details.exitCode !== 0)) return undefined;
+	const meta = details?.meta;
+	// Never hide a capture failure behind a link that cannot recover the omitted text.
+	if (meta?.artifactError) return result;
+	try {
+		const artifactId = meta?.truncation?.artifactId ?? meta?.limits?.columnTruncated?.artifactId ?? await save(result);
+		if (!artifactId) return result;
+		const head = result.slice(0, 1_000).replace(/[\uD800-\uDBFF]$/u, "");
+		const tail = result.slice(-1_000).replace(/^[\uDC00-\uDFFF]/u, "");
+		return head + "\n[...]\n" + tail
+			+ "\nResult length: " + result.length + " chars; full output at " + spillUrl(artifactId);
+	} catch {
+		return result;
+	}
+}
 /**
  * Tail share of the preview when the link points at a raw capture: tools append
  * notices (wall time, exit code, timeout) after the captured stream.
@@ -58,6 +82,7 @@ export interface AsyncResultEntry {
 }
 
 type AsyncResultJobDetails = {
+	toolResultDetails?: unknown;
 	jobId: string;
 	type?: AsyncJobType;
 	status?: AsyncJob["status"];
@@ -211,12 +236,17 @@ export function buildAsyncResultBatchMessage(
 		const headerLabel = command === undefined ? entry.job?.label : commandIdentity(command);
 		const exitCode = entry.job?.latestDetails?.exitCode;
 		const tail = entry.job && unseenTerminalOutput(entry.job, entry.job.ownerId ?? "", manager);
+		const result = entry.job?.latestDetails?.customToolJob
+			? entry.job.errorText ?? entry.job.resultText ?? entry.result
+			: entry.result;
 		return {
 			jobId: entry.jobId,
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
-			result: escapeHarnessTags(tail ? `${entry.result}\n${tail}` : entry.result),
+			completion: entry.job?.completion,
+			result: escapeHarnessTags(tail ? `${result}\n${tail}` : result),
+			toolResultDetails: entry.job?.latestDetails?.toolResultDetails,
 			type: entry.job?.type,
 			status: entry.job?.status,
 			agentId: entry.job?.agentId,
@@ -242,6 +272,7 @@ export function buildAsyncResultBatchMessage(
 		jobs: jobs.map(job => ({
 			jobId: job.jobId,
 			type: job.type,
+			...(job.toolResultDetails !== undefined ? { toolResultDetails: job.toolResultDetails } : {}),
 			status: job.status,
 			agentId: job.agentId,
 			label: job.label,
@@ -251,6 +282,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
+			...(job.completion ? { completion: job.completion } : {}),
 		})),
 	};
 	const text = prompt.render(asyncResultTemplate, {

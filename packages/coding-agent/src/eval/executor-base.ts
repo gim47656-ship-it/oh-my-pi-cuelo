@@ -104,6 +104,7 @@ export interface KernelExecutorBaseOptions {
 export interface EvalCellResult {
 	/** Combined stdout + stderr output (sanitized, possibly truncated) */
 	output: string;
+	scriptError?: true;
 	/** Execution exit code (0 ok, 1 error, undefined if cancelled) */
 	exitCode: number | undefined;
 	/** Whether the execution was cancelled via signal */
@@ -156,10 +157,11 @@ export function settleSessionReset(
 function kernelResultFromDump(
 	dumped: OutputSummary,
 	displayOutputs: EvalDisplayOutput[],
-	outcome: { exitCode: number | undefined; cancelled: boolean; stdinRequested: boolean },
+	outcome: { exitCode: number | undefined; cancelled: boolean; stdinRequested: boolean; scriptError?: true },
 ): KernelExecutionResult {
 	return {
 		exitCode: outcome.exitCode,
+		scriptError: outcome.scriptError,
 		cancelled: outcome.cancelled,
 		truncated: dumped.truncated,
 		output: dumped.output,
@@ -682,6 +684,7 @@ export async function executeWithKernelBase<
 
 		return kernelResultFromDump(await sink.dump(), displayOutputs, {
 			exitCode: result.status === "ok" ? 0 : 1,
+			scriptError: result.error?.scriptError,
 			cancelled: false,
 			stdinRequested: false,
 		});

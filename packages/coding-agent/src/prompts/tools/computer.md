@@ -122,6 +122,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
     `computer.run(async ({ desktop }, path) => …, { args: [path] })`.
   - `desktop` has the same helpers as `computer`; cell closures are not captured.
   - Plain data, functions, and `RegExp` values are supported in `args`.
+- Target and goal: before input name the target (a local window/app/PID from `computer.window(...)`, or a remote-desktop window, where input and the local clipboard reach another machine) and the result the user asked for. Window coordinate clicks use `win.click(x, y, options)`, never `click({ x, y })`. Act ONCE, then `await wait(async () => …read…, { timeout })` for the row, text, or value that shows the goal; it resolves with that value. Inside the predicate, desktop input, `clipboard.write`, and tool calls throw and screenshots stay silent; probes back off 100→1000 ms, and a late read cannot continue past the deadline. The predicate is still unsandboxed Bun/Node code. On `wait(predicate) timed out`, or when the window or focus is not the target, NEVER re-click, resend keys, take over, or switch windows: reobserve and report what you saw. A local effect (a button state change, a clipboard write, `verified` on one element) proves neither the goal nor remote delivery. In a remote command line: check the target is focused, paste, read the pasted text back, press Enter only then, and read the output.
   - Group predictable actions and their verification in one run; stop and inspect when the outcome is uncertain.
 - Python helpers use the same names with keyword arguments becoming the trailing options object (`await win.click(10, 20, button="right")`);
   `win.raise_()` replaces the keyword `raise`. Python `computer.run(code, read_only=…, timeout=…)` accepts a JavaScript code string only.
@@ -155,6 +156,12 @@ await computer.run(async ({ desktop, wait }) => {
 	await wait(300);
 	return await target.ax();
 }, { timeout: 30 });
+await computer.run(async ({ desktop, wait }) => {
+	const orders = await desktop.window({ title: "Orders" });
+	const [save] = await orders.find({ role: "button", title: "Save" });
+	await save.press();
+	return await wait(async () => (await orders.find({ title: "Saved row 1" }))[0]?.title, { timeout: 5000 });
+}, { timeout: 30 });
 ```
 
 ```python
@@ -185,8 +192,8 @@ await win.click(120, 48, button="right")
   - AX coordinates are global desktop coordinates. NEVER mix them.
 - Prefer a window screenshot to a desktop overview.
   Desktop capture defaults to the monitor containing the focused window, with primary-monitor fallback; an explicit `all` setting captures the combined desktop.
-- An element keeps its `[ref=eN]` across `.ax()`/`find()` reads until its role or label changes;
-  a ref whose element is missing from the window's last two `.ax()` snapshots throws `StaleRef`. Re-snapshot; NEVER guess.
+- An element keeps its `[ref=eN]` across `.ax()`/`find()` reads until its role or label changes. A ref whose element is missing from the window's last two `.ax()` snapshots is reacquired only when its saved fingerprint (role, name, AutomationId, named parents, position) matches exactly one element; the element's `ref` changes and the action result carries `reacquired`. Otherwise it throws `StaleRef` naming why and the candidates: re-snapshot; NEVER guess. On macOS, when the app destroyed the element, `StaleRef` may name a candidate (`eN destroyed; eM is the one element in the window with the role, labels and value eN was read with`), only for a ref from a read of the whole window (never one cut short by `maxDepth` or a node limit). Equal fields do not prove `eM` is the same control: check it before acting on it.
+- Element actions and window/display `click`, `doubleClick`, `move`, `drag`, `scroll`, `type`, `press`, `raise` return `{ action, status, suggestedNext, evidence?, escalation?, reacquired? }`. `verified` rests on an AX readback; `unverified` (all pointer/keyboard input) means delivered but unobserved: `reobserve` before relying on it; `suspected_noop` → follow `escalation`. Inside `computer.run`, a thrown action error carries `error.computerAction`.
   - On macOS, an element action also refuses with `StaleRef`, sending nothing, if its element now reads with another role or label;
     the error gives that element a new ref (`eN now reads as textfield "Street" [ref=eM]`).
   - On macOS, when the app destroyed the element, `StaleRef` may name a candidate

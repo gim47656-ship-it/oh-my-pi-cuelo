@@ -1,12 +1,4 @@
-Managed skill: `SKILL.md` in isolated `~/.omp/agent/managed-skills`; surfaced as a normal skill in future sessions.
+Managed procedures; NEVER edit user skills.
+write_script replaces scripts/<script> (64 KB, 16 files), ONLY code run correctly. Load: skills.load("skill://<name>/scripts/<script>"). delete_script removes.
 
-Use: repeatable procedures worth codifying — setup sequence, debugging recipe, project-specific workflow.
-User-authored skills separate; tool NEVER edits them.
-
-- `action: "create"` — fails if skill exists.
-- `action: "update"` — overwrites body; fails if skill absent.
-- `action: "delete"` — fails if skill absent.
-
-`name`: kebab-case (lowercase letters, digits, hyphens).
-`description`: specific; drives discovery.
-No frontmatter in `body`; generated from `name` and `description`.
+description: specific.

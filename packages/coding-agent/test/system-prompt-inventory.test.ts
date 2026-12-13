@@ -291,8 +291,8 @@ describe("system prompt tool inventory", () => {
 			tools: TOOLS,
 			mountedCommands: [{ name: "lsp", summary: "Language server." }],
 		});
-		expect(text).toContain("MUST use `lsp` for definitions");
-		expect(text).toContain("MUST run `lsp` references first");
+		expect(text).toContain("When a language server is available, use `lsp` for definitions");
+		expect(text).toContain("Before changing an exported symbol, run `lsp` references.");
 	});
 
 	it.each([
