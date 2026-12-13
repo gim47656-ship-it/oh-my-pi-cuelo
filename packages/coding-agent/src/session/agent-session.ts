@@ -1581,6 +1581,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#isDisposed = false;
 	#modelDiscoveryAbortController = new AbortController();
 	/** Process-wide by default (double-spend safety across sessions); injectable for tests. */
+	readonly #persistentThinking: AgentSessionConfig["persistentThinking"];
 	#resetCoordinator: CodexAutoRedeemCoordinator;
 	/** Each turn stream may adopt a peer's confirmed reset once, not retry on it indefinitely. */
 	#adoptedResetMarkers = new Map<string, number>();
@@ -2715,6 +2716,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly tokenRate: TokenRateMeter;
 
 	constructor(config: AgentSessionConfig) {
+		this.#persistentThinking = config.persistentThinking;
 		this.agent = config.agent;
 		this.scopedModelsFromSettings = config.scopedModelsFromSettings ?? false;
 		this.tokenRate = new TokenRateMeter(text => this.agent.tokenizer.countTokens(text));
@@ -11585,6 +11587,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
+				// message_start is asynchronous and arrives after the next provider call has been built.
+				if (messages.some(m => isUserAuthoredQueuedMessage(m) && !(m.role === "user" && m.synthetic))) {
+					this.#persistentThinking?.userInput();
+				}
 				this.#models.applyChillax(promptText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
@@ -11789,7 +11795,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "codexPersistent"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -11809,6 +11815,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		const persistent = options?.codexPersistent && message.role === "user" && !message.synthetic &&
+			message.attribution !== "agent" && this.model ? this.#persistentThinking?.begin(this.model) : undefined;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
@@ -11963,8 +11971,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
 			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && !("attribution" in message && message.attribution === "agent") && this.#models.applyChillax(expandedText);
-			if (this.isAutoThinking && isUserTurn && !relaxed) {
+			const relaxed = !persistent && isUserTurn && !("attribution" in message && message.attribution === "agent") && this.#models.applyChillax(expandedText);
+			if (!persistent && this.isAutoThinking && isUserTurn && !relaxed) {
 				const agentOrigin = "attribution" in message && message.attribution === "agent";
 				if (!agentOrigin || options?.solutionSpace?.trim()) {
 					const child = this.#agentRegistry?.get(this.#agentId ?? "")?.kind === "sub" || Boolean(options?.solutionSpace?.trim());
@@ -11975,7 +11983,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			// CUELO answer route: see ModelControls.routeAnswerTurn. Makers, agent deliveries and subagent tasks never route.
-			if (isUserTurn && !("attribution" in message && message.attribution === "agent") && !options?.solutionSpace?.trim() &&
+			if (!persistent && isUserTurn && !("attribution" in message && message.attribution === "agent") && !options?.solutionSpace?.trim() &&
 				this.#agentRegistry?.get(this.#agentId ?? "")?.kind !== "sub") {
 				const routeFailure = await this.#models.routeAnswerTurn(expandedText, generation, setupAbort.signal);
 				if (this.#promptGeneration !== generation) return false;
@@ -12120,6 +12128,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
+			persistent?.();
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;

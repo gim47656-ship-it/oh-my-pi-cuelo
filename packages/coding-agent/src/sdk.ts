@@ -5894,7 +5894,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, requestContext, merged);
+				if (merged.reasoning !== "persistent") session.startCacheWarming(streamModel, requestContext, merged);
 				return stream;
 			},
 			cursorExecHandlers,
