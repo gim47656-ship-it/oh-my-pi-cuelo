@@ -385,7 +385,14 @@ export class KeyCascade implements KeysApi {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
+		const exact = this.#deps.affinity.exactPin(provider, sessionId);
+		if (exact && !this.#deps.affinity.get(provider, sessionId)) {
+			throw new Error(`[CharacterSummonRuntime] ${exact.exactLabel}의 지정 OAuth 계정이 현재 사용할 수 없습니다.`);
+		}
 		const resolved = await this.#resolve(provider, sessionId, options);
+		if (exact && (resolved?.credentialId !== exact.credentialId || exact.credentialId === undefined)) {
+			throw new Error(`[CharacterSummonRuntime] ${exact.exactLabel}의 지정 OAuth 계정이 현재 사용할 수 없습니다.`);
+		}
 		if (resolved) this.#deps.learnBillingMode(provider, resolved);
 		return resolved;
 	}
@@ -548,7 +555,7 @@ export class KeyCascade implements KeysApi {
 	#cueloWeeklyFallbackAllowed(provider: string, sessionId: string | undefined): boolean {
 		if (provider !== "anthropic") return false;
 		if (this.#deps.affinity.isRestricted(provider, sessionId)) return false;
-		if (this.#deps.affinity.exactLabel(provider, sessionId)) return false;
+		if (this.#deps.affinity.exactPin(provider, sessionId)) return false;
 		return fs.existsSync(this.#cueloFallbackKeyPath());
 	}
 

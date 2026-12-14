@@ -777,6 +777,17 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(await authStorage.keys.get(CODEX, "explicit-reserve-pin")).toBe("api-acct-protected");
 	});
 
+	test("a disabled exact account cannot hand its session to another row", async () => {
+		const ids = await addAccounts(["acct-a", "acct-b", "acct-c"]);
+		const session = "exact-disabled";
+		expect(authStorage.sessions.pin(CODEX, session, ids["acct-b"], { exactLabel: "second" })).toBe(true);
+		expect(await authStorage.credentials.disable(ids["acct-b"], "invalid_grant")).toBe(true);
+		await expect(authStorage.keys.get(CODEX, session)).rejects.toThrow("second");
+		await expect(authStorage.keys.getWithCredential(CODEX, session)).rejects.toThrow("second");
+		expect(authStorage.sessions.pin(CODEX, session, ids["acct-a"])).toBe(true);
+		expect(await authStorage.keys.get(CODEX, session)).toBe("api-acct-a");
+	});
+
 	test("routes to an explicit pin before an earlier-unblocking sibling once every account is blocked", async () => {
 		const ids = await addAccounts(["acct-a", "acct-b"]);
 		const sessionId = "blocked-explicit-pin";

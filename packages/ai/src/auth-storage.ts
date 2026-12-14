@@ -331,7 +331,8 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			sources,
 			onReset: provider => {
 				selector.resetRoundRobin(provider);
-				if (provider !== "anthropic") affinity.clearProvider(provider);
+				// Character pins on these pools revalidate by durable row id, even after another session disables a row.
+				if (provider !== "anthropic" && provider !== "openai-codex") affinity.clearProvider(provider);
 			},
 		});
 		const usageProviders = options.usageProviderResolver ?? defaultUsageProvider;

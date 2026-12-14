@@ -183,11 +183,11 @@ export class SessionAffinity implements SessionsApi {
 		if (!sessionId || !this.#permits(provider, sessionId, index)) return;
 		const nowMs = lastUsedAtMs ?? Date.now();
 		const credentialId = this.#pool.entries(provider)[index]?.id;
+		if (credentialId === undefined) return;
 		const sessionMap = SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider);
 		const previous = sessionMap.get(sessionId);
-		const sameCredential =
-			previous?.type === type &&
-			(credentialId !== undefined ? previous.credentialId === credentialId : previous.index === index);
+		const sameCredential = previous?.type === type && previous.credentialId === credentialId;
+		if (!explicit && previous?.exactLabel && !sameCredential) return;
 		const isExplicit = explicit || (sameCredential && previous?.explicit === true);
 		const pinGeneration = explicit ? crypto.randomUUID() : isExplicit ? previous?.pinGeneration : undefined;
 		// An explicit pin states its own summon label (absent clears it); an
@@ -264,7 +264,16 @@ export class SessionAffinity implements SessionsApi {
 	get(provider: string, sessionId: string | undefined): SessionCredential | undefined {
 		if (!sessionId) return undefined;
 		const credential = this.#lookup(provider, sessionId);
-		return credential && this.#permits(provider, sessionId, credential.index) ? credential : undefined;
+		return credential && credential.index >= 0 && this.#permits(provider, sessionId, credential.index)
+			? credential
+			: undefined;
+	}
+
+	/** A disappeared exact row is not an active account, but still forbids sibling selection. */
+	exactPin(provider: string, sessionId: string | undefined): SessionCredential | undefined {
+		if (!sessionId) return undefined;
+		const pin = this.#lookup(provider, sessionId);
+		return pin?.type === "oauth" && pin.exactLabel ? pin : undefined;
 	}
 
 	/**
@@ -298,6 +307,10 @@ export class SessionAffinity implements SessionsApi {
 			const stored = this.#pool.entries(provider);
 			const actualIndex = stored.findIndex(entry => entry.id === live.credentialId);
 			if (actualIndex === -1 || stored[actualIndex]?.credential.type !== live.type) {
+				if (live.type === "oauth" && live.exactLabel) {
+					live.index = -1;
+					return live;
+				}
 				this.#sessionLastCredential.get(provider)?.delete(sessionId);
 				return undefined;
 			}
@@ -314,11 +327,15 @@ export class SessionAffinity implements SessionsApi {
 					const stored = this.#pool.entries(provider);
 					const actualIndex = stored.findIndex(entry => entry.id === val.credentialId);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
-						this.#persistedSticky.get(provider)?.delete(sessionId);
-						if (this.#persist) this.#store.setCache(cacheKey, "", 0);
-						return undefined;
+						if (val.type !== "oauth" || typeof val.exactLabel !== "string" || !val.exactLabel.trim()) {
+							this.#persistedSticky.get(provider)?.delete(sessionId);
+							if (this.#persist) this.#store.setCache(cacheKey, "", 0);
+							return undefined;
+						}
+						val.index = -1;
+					} else {
+						val.index = actualIndex;
 					}
-					val.index = actualIndex;
 				} else {
 					// Fallback: drop unsafe index-only cache rows to prevent wrong-account routing
 					this.#persistedSticky.get(provider)?.delete(sessionId);
@@ -408,6 +425,7 @@ export class SessionAffinity implements SessionsApi {
 
 		// Prefer the session-sticky credential when available.
 		const sessionPref = this.get(provider, sessionId);
+		if (!sessionPref && this.exactPin(provider, sessionId)) return undefined;
 		// If the session has been routed to a stored API key, do not inject OAuth account_uuid.
 		if (sessionPref !== undefined && sessionPref.type !== "oauth") return undefined;
 
