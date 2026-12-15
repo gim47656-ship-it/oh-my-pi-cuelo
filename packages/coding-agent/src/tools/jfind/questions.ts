@@ -163,6 +163,34 @@ export function spotlightNames(query: string, paths: readonly string[], thinking
 	};
 }
 
+// HANSE: find hierarchy directory pass request
+/** One folder card of the hierarchical directory pass: its path and the metadata shown after its tag. */
+export interface DirCard {
+	path: string;
+	summary: string;
+}
+
+const DIR_FORMAT =
+	"`tree` lists folders. Each line starts with `#` and a tag like e017, then the folder path, its file count, subfolders, extension counts and a sample of child names.";
+
+/** One noul per folder over a shared listing of folder metadata (counts, extensions, sampled child names). */
+export function dirBatch(project: string, query: string, cards: readonly DirCard[]): Request {
+	const questions: Record<string, NoulQuestion> = {};
+	const tree: string[] = [];
+	cards.forEach((card, i) => {
+		const key = entryKey(i);
+		tree.push(`# ${key} ${card.path}/ — ${card.summary}`);
+		questions[key] = {
+			type: "noul",
+			instructions: `Is the folder tagged ${key} ("${card.path}/") likely to hold, at any depth, a file matching this search: "${query}"? Judge by its name, counts and sampled names in \`tree\`; apply \`criteria.folder\`.`,
+		};
+	});
+	return {
+		state: { criteria: { folder: FOLDER_CRITERIA }, format: DIR_FORMAT, project, search: query, task: TASK, tree: tree.join("\n") },
+		questions,
+	};
+}
+
 /** One sketch card: the file it came from and its budgeted verbatim lines. */
 export interface SketchCard {
 	fileKey: string;

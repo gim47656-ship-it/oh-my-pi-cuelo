@@ -1,4 +1,5 @@
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { PARENT_REQUEST_STEER } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
@@ -9,8 +10,20 @@ import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
+/** One parked parent steer: the message object handed to `agent.steer` (the
+ *  identity agent-core keeps in its steering queue until a turn consumes it)
+ *  and the IRC record the wake-turn monitor needs to address the reply. */
+export interface ParentSteerRelay {
+	steered: AgentMessage;
+	record: AgentMessage;
+}
+
 /** Capabilities the IRC bridge borrows from its owning session. */
 export interface IrcBridgeHost {
+	/** A parent steer just landed inside a turn that is already running. The
+	 *  session brackets that running turn when nothing else owes the parent an
+	 *  answer, because whichever turn consumes the steer owns the reply. */
+	adoptParentSteerForRunningTurn(): void;
 	agent: Agent;
 	sessionManager: SessionManager;
 	isDisposed(): boolean;
@@ -26,6 +39,7 @@ interface PendingIrc {
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+	parentSteerRelays: ParentSteerRelay[];
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -161,11 +175,13 @@ export class IrcBridge {
 			interrupts: this.#interrupts,
 			asides: this.#asides,
 			deferredWakes: this.#deferredWakes,
+			parentSteerRelays: this.#parentSteerRelays,
 			idleWakes: this.#idleWakes,
 		};
 		this.#interrupts = [];
 		this.#asides = [];
 		this.#deferredWakes = [];
+		this.#parentSteerRelays = [];
 		this.#idleWakes = [];
 		return snapshot;
 	}
@@ -180,6 +196,7 @@ export class IrcBridge {
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
 		this.#idleWakes = [...snapshot.idleWakes, ...this.#idleWakes];
+		this.#parentSteerRelays = [...snapshot.parentSteerRelays, ...this.#parentSteerRelays];
 	}
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
@@ -200,6 +217,57 @@ export class IrcBridge {
 		const records = this.#deferredWakes;
 		this.#deferredWakes = [];
 		return records;
+	}
+
+	/** Parent IRC messages steered into a running turn (the streaming branch of
+	 *  `deliver`) that may strand past that turn's final queue poll. An idle
+	 *  delivery needs nothing here - `wakeForIrc` runs a monitored turn whose
+	 *  observer relays the output - but a steer installs no observer, so the
+	 *  record waits until the session says which turn owes the answer. Never
+	 *  injected: the steer already carried the body into context.
+	 *
+	 *  `steered` is the very object handed to `agent.steer`, which agent-core
+	 *  pushes into its steering queue unchanged. That object identity - not a
+	 *  "queue is non-empty" boolean, which also counts advisor cards and
+	 *  follow-ups - is what says whether this particular steer is still waiting. */
+	#parentSteerRelays: ParentSteerRelay[] = [];
+
+	/** Records a parent steer that may strand into an unmonitored continuation. */
+	queueParentSteerRelay(...entries: ParentSteerRelay[]): void {
+		this.#parentSteerRelays.push(...entries);
+	}
+
+	/** Hands the parked steers to a continuation a wake-turn monitor can bracket.
+	 *  `monitored` is false while the spawn job still owns this run's output, and
+	 *  then the obligation stays parked rather than being answered twice or
+	 *  dropped inside the settle/install race - the identity reconciliation below
+	 *  retires it as soon as the steer is actually consumed. */
+	takeParentSteerRelays(monitored: boolean): ParentSteerRelay[] {
+		if (!monitored) return [];
+		const entries = this.#parentSteerRelays;
+		this.#parentSteerRelays = [];
+		return entries;
+	}
+
+	/** Non-consuming view of the parked steers, for a session that wants to
+	 *  bracket the turn that is already running: ownership is only decided once
+	 *  that turn ends and the queue shows whether it consumed them. */
+	peekParentSteerRelays(): ParentSteerRelay[] {
+		return [...this.#parentSteerRelays];
+	}
+
+	/** Retires every parked steer whose message is no longer in the agent-core
+	 *  steering queue: the turn that just ended consumed it, and that turn's own
+	 *  owner (spawn job or wake monitor) answers for its output, so no later,
+	 *  unrelated continuation may relay it. Steers still queued survive - they are
+	 *  the genuinely stranded ones the next continuation resumes. Matching is by
+	 *  the queued object itself, so an unrelated advisor card or follow-up left in
+	 *  the queue neither keeps a consumed obligation alive nor drops a live one. */
+	reconcileParentSteerRelays(queued: readonly AgentMessage[]): void {
+		if (this.#parentSteerRelays.length === 0) return;
+		this.#parentSteerRelays = this.#parentSteerRelays.filter(entry =>
+			queued.some(message => message === entry.steered),
+		);
 	}
 
 	/** Holds wake records until the idle delivery window closes (see {@link drainIdleWakes}). */
@@ -312,8 +380,31 @@ export class IrcBridge {
 					timestamp: msg.ts,
 					steering: true,
 				};
+				// A relay (wakeRelay) or a broadcast leg is no new request to the parent: only a direct parent request marks the steer.
+				const parentRequest = msg.wakeRelay !== true && msg.broadcast !== true;
+				if (parentRequest) Reflect.set(steer, PARENT_REQUEST_STEER, true);
 				this.#parentSteers.add(steer);
 				this.#host.agent.steer(steer);
+				// The turn that consumes this steer - the running one, or the
+				// continuation that resumes it when it strands past the loop's
+				// final queue poll - owes the parent a `<task-result>` if it ends
+				// in a `yield`. The wake branch below gets that from its observer;
+				// this branch installs none, and a kept-alive subagent's spawn job
+				// settled long ago, so its later yields reached nobody. Park the
+				// obligation against `steered` itself: agent-core holds that exact
+				// object until a turn consumes it, so the settle-time reconciliation
+				// can tell "this steer was answered" from "some other queue item is
+				// pending". A relay itself is an answer, never a new obligation (it
+				// would ping-pong two idle peers).
+				if (parentRequest) {
+					this.queueParentSteerRelay({ steered: steer, record });
+					// The running turn may be the one that consumes it, and nothing
+					// else would then answer: the spawn job settled long ago and the
+					// continuation bracket only covers turns that START owing a
+					// steer. Let the session bracket the turn now; it decides at
+					// settle, from the queue, whether this turn owned the answer.
+					this.#host.adoptParentSteerForRunningTurn();
+				}
 			} else {
 				if (quiet) this.#quietRecords.add(record);
 				this.#interrupts.push(record);

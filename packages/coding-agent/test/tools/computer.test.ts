@@ -1873,6 +1873,31 @@ describe("computer worker round trips", () => {
 		});
 	});
 
+	it("R1-OAI-7: checks the parent of a lone positional stale-ref match in a large pool", async () => {
+		const native = new FakeNativeSession();
+		const parent = (title: string): AxNode => ({ ...axNode, ref: "parent", role: "row", title });
+		let refresh = false;
+		let nextParent = "Other row";
+		const candidates = Array.from({ length: 9 }, (_, i) => ({ ...axNode, ref: `fresh-${i}`, x: axNode.x! + i * 50 }));
+		native.axQuery = async () => refresh ? candidates : [axNode];
+		native.axNode = async ref => {
+			if (refresh && ref === axNode.ref) throw new Error("StaleRef: old control");
+			return candidates.find(candidate => candidate.ref === ref) ?? axNode;
+		};
+		vi.spyOn(native, "axParent").mockImplementation(async (ref?: string) =>
+			ref === axNode.ref ? parent("Original row") : ref === "fresh-0" ? parent(nextParent) : null);
+		const press = vi.spyOn(native, "axClick");
+		const { value, error } = worker(native);
+		await value('const win = await desktop.window("42"); (await win.find({role: "button"})).length');
+		refresh = true;
+		const click = 'const win = await desktop.window("42"); await win.ref("e1").click()';
+		expect((await error(click)).message).toContain("reacquire refused (parent-mismatch)");
+		expect(press).not.toHaveBeenCalled();
+		nextParent = "Original row";
+		await value(click);
+		expect(press).toHaveBeenCalledWith("fresh-0", expect.anything());
+	});
+
 	it("returns and reports a drag the native side made as a text selection", async () => {
 		const native = new FakeNativeSession();
 		const { run } = worker(native);
@@ -1888,7 +1913,7 @@ describe("computer worker round trips", () => {
 		expect(text).toContain("no mouse input");
 		expect(text).not.toContain("\n");
 		native.dragSelection = null;
-		expect(payloadOf(await drag())).toMatchObject({ returnValue: undefined, displays: [] });
+		expect(payloadOf(await drag())).toMatchObject({ returnValue: { action: "drag", status: "unverified" }, displays: [] });
 		// The notice stays one short line, JSON escaping included; the return value keeps the selection whole.
 		for (const [selection, full] of [
 			["a".repeat(300), "a".repeat(300)],
@@ -1913,7 +1938,7 @@ describe("computer worker round trips", () => {
 		const result = await worker(native).run(
 			'const win = await desktop.window("42"); await win.drag([[1, 2], [30, 2]])',
 		);
-		expect(payloadOf(result).returnValue).toBeUndefined();
+		expect(payloadOf(result).returnValue).toMatchObject({ action: "drag", status: "unverified" });
 		expect(payloadOf(result).displays).toEqual([{ type: "text", text: native.dragNote }]);
 	});
 

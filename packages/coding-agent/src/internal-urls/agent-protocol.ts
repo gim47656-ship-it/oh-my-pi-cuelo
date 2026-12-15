@@ -21,27 +21,19 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { resolveAgentModelPatterns } from "../config/model-resolver";
-import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID, agentTranscriptStorage, formatAgentActivityWatch, type AgentRef } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
-import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
-import { discoverAgents, getAgent } from "../task/discovery";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import {
-	cfgTaskAgentModelOverrides,
 	cfgTaskCrossInstance,
-	cfgTaskDisabledAgents,
 	cfgTaskPeerMessaging,
 } from "../task/settings";
-import { spawnDenial } from "../task/spawn-policy";
-import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
-import { parseCliThinkingLevel } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
@@ -50,8 +42,12 @@ import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionStorage } from "../session/session-storage";
 import {
 	artifactsDirsFromRegistry,
+	callerRootId,
 	callerTranscriptStorage,
+	isInArtifactsTree,
 	isTranscriptRefInScope,
+	registeredArtifactDirsForRoot,
+	rootScopedAgentId,
 	transcriptFiles,
 } from "./registry-helpers";
 import type {
@@ -150,6 +146,7 @@ function decodeSegment(segment: string): string {
 interface ProgressSource {
 	id: string;
 	status: string;
+	activityWatch?: AgentRef["activityWatch"];
 	session: AgentSessionHandle | null;
 	sessionFile: string | null;
 }
@@ -173,6 +170,7 @@ interface OutputTarget {
 	registry?: AgentRegistryApi;
 	root?: string;
 	storage?: SessionStorage;
+	callerRoot?: string;
 	/** Last status published by the peer that owns this subagent. */
 	remoteStatus?: string;
 	/** Transcript-backed progress source for a peer, including retained agents. */
@@ -311,30 +309,6 @@ function controlTarget(
 	return ref.session;
 }
 
-async function resolveModelChange(session: ToolSession, selector: string): Promise<AgentKindModelChange> {
-	const { base: kind, level } = splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS);
-	await session.settings.reloadFromDisk();
-	const denial = spawnDenial(session, kind);
-	if (denial) throw new Error(denial);
-	if (cfgTaskDisabledAgents.get(session.settings).includes(kind)) {
-		throw new Error(`Agent kind "${kind}" is disabled in settings.`);
-	}
-	const { agents } = await discoverAgents(session.cwd, undefined, session.effectiveExtensionRoots?.());
-	const agent = getAgent(agents, kind) ?? session.getSessionAgents?.().find(candidate => candidate.name === kind);
-	if (!agent) {
-		throw new Error(`Unknown agent kind "${kind}". Use a permitted task agent kind, optionally with :effort.`);
-	}
-	const overrides = cfgTaskAgentModelOverrides.get(session.settings);
-	const patterns = resolveAgentModelPatterns({
-		settings: session.settings,
-		settingsOverride: Object.hasOwn(overrides, kind) ? overrides[kind] : undefined,
-		agentModel: agent.model,
-		activeModelPattern: session.getActiveModelString?.(),
-		fallbackModelPattern: session.getModelString?.(),
-	});
-	return { patterns, kind, thinkingLevel: level, defaultThinkingLevel: agent.thinkingLevel };
-}
-
 /** Largest output still read whole to tell a whitespace-only one from content. */
 const BLANK_PROBE_BYTES = 4096;
 
@@ -389,12 +363,18 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		const { dirs, root, storage } = await this.#outputScope(context);
+		const { dirs, root, storage, callerRoot } = await this.#outputScope(context);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		const ref = registry.get(outputId);
-		if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
+		const id = rootScopedAgentId(outputId, callerRoot);
+		const ref = registry.get(id);
+		if (
+			ref &&
+			(callerRoot === undefined || registry.rootOf(id) === callerRoot) &&
+			isTranscriptRefInScope(ref, root, storage) &&
+			(isSuperseded(registry, id) || ref.activityWatch)
+		) return null;
 		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
+		const foundPath = (await this.#findOutput(dirs, id)).foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
 	}
 
@@ -416,31 +396,19 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
 		const [field] = segments;
 		const remote = pid !== undefined && !pid.local;
+		if (field === "scope" && segments.length === 1) {
+			if (remote || (session.taskDepth ?? 0) !== 0 || url.search || named==="all" || named==="peers") throw Error("Scope revision requires Main and a local child");
+			const to=resolveRecipient(registry,senderId,named);
+			const target=controlTarget(session,registry,senderId,to);
+			const revise=Reflect.get(globalThis,Symbol.for("@cuelo/scope-worker/revise"));
+			if(!revise)throw Error("Scope worker: parent admission unavailable");
+			await revise(session.getSessionId?.(),to,content,target.sessionManager.getSessionId());
+			return {content:[{type:"text",text:"Scope updated for "+to+"; the next call must acquire a fresh epoch."}]};
+		}
 		if (segments.length === 1 && (field === "model" || field === "effort")) {
-			if (remote || named === "all" || named === "peers" || url.search) {
-				throw new Error("Agent model controls require a local agent id and no query parameters.");
-			}
-			if (session.getPlanModeState?.()?.enabled) {
-				throw new Error("Agent model controls are unavailable in plan mode.");
-			}
-			const to = resolveRecipient(registry, senderId, named);
-			const target = controlTarget(session, registry, senderId, to);
-			const value = content.trim();
-			if (!value) throw new Error(`agent:// writes to /${field} require a non-empty value.`);
-			let change: AgentModelChange;
-			if (field === "model") {
-				change = await resolveModelChange(session, value);
-				if (controlTarget(session, registry, senderId, to) !== target) {
-					throw new Error(`Agent ${to} changed sessions before the write could be applied.`);
-				}
-			} else {
-				const effort = parseCliThinkingLevel(value);
-				if (!effort) throw new Error(`Unknown effort "${value}". Use ${CLI_THINKING_LEVELS.join(", ")}.`);
-				change = { effort };
-			}
-			context?.signal?.throwIfAborted();
-			const { model, effort } = await target.applyAgentModelChange(change);
-			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
+			// CUELO: model and effort of a running agent change only through `task` model selection (Task Guard,
+			// auto-effort), never through agent://.
+			throw new Error(`agent://<id>/${field} writes are disabled in CUELO. Choose the model and effort through task model selection when you spawn the agent.`);
 		}
 		if (!isSessionIrcEnabled(session)) {
 			throw new Error("Peer messaging is unavailable in this session.");
@@ -448,7 +416,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		const to = remote ? named : resolveRecipient(registry, senderId, named);
+		const senderRoot = registry.rootOf(senderId);
+		const to = remote ? named : rootScopedAgentId(resolveRecipient(registry, senderId, named), senderRoot);
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
@@ -456,6 +425,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// no live session yet: hold the message for its run to take on start. An
 		// agent run elsewhere never gets one; its bus receiver takes the message.
 		const recipient = registry.get(to);
+		if (recipient && registry.rootOf(to) !== senderRoot) throw new Error(`Agent "${to}" belongs to a different top-level session.`);
 		const startingJob =
 			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
 				? undefined
@@ -496,10 +466,12 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
+		const scope = await this.#outputScope(context);
+		const callerRoot = scope.callerRoot;
 		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
+			outputId: rootScopedAgentId(pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId, callerRoot),
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			...(await this.#outputScope(context)),
+			...scope,
 			registry,
 		});
 	}
@@ -582,13 +554,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
-		const { outputId, dirs, registry } = target;
+		const { outputId, dirs, registry, callerRoot } = target;
 		const extraction = target.segments.length > 0;
 		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
 		const { root, storage } = target;
 		const candidate = registry?.get(outputId);
 		const ref =
-			candidate && candidate.kind !== "advisor" && isTranscriptRefInScope(candidate, root, storage)
+			candidate &&
+			candidate.kind !== "advisor" &&
+			(callerRoot === undefined || registry?.rootOf(candidate.id) === callerRoot) &&
+			isTranscriptRefInScope(candidate, root, storage)
 				? candidate
 				: undefined;
 		const progressSource = async (): Promise<ProgressSource | undefined> => {
@@ -608,7 +583,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const registered =
 				registry
 					?.list()
-					.filter(candidate => candidate.kind !== "advisor" && isTranscriptRefInScope(candidate, root, storage))
+					.filter(candidate =>
+						candidate.kind !== "advisor" &&
+						(callerRoot === undefined || registry.rootOf(candidate.id) === callerRoot) &&
+						isTranscriptRefInScope(candidate, root, storage),
+					)
 					.map(candidate => candidate.id) ?? [];
 			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
 		}
@@ -682,6 +661,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (absent) notes.push("JSON path not found");
 		}
 
+		if (!extraction) content += formatAgentActivityWatch(ref?.activityWatch);
 		return {
 			url: url.href,
 			content,
@@ -732,7 +712,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			empty: sections.length === 0 && !lastText,
 			main,
 			publishedEmpty,
-		})}\n`;
+		})}\n${formatAgentActivityWatch(ref.activityWatch)}`;
 		return {
 			url: url.href,
 			content,
@@ -752,25 +732,46 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * parked id contributes only its nested child dir, not the root dir that
 	 * actually holds `<id>.md` — and with two coexisting roots the global
 	 * `Main` ref can belong to the other root, whose dir would otherwise win
-	 * the first-hit id map for a shared id. No caller session file: keep the
-	 * pre-existing global scan untouched.
+	 * the first-hit id map for a shared id. A caller without an agent identity
+	 * retains the process-wide fallback.
 	 */
-	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
+	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage" | "callerRoot">> {
 		const storage = callerTranscriptStorage(context);
-		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const root = context?.sessionFile
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
-		const preferredDir = root?.slice(0, -6);
-		if (!storage) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root };
-		const dirs = new Set<string>();
-		if (preferredDir) dirs.add(preferredDir);
-		for (const ref of registry.list()) {
-			if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {
-				dirs.add(path.dirname(ref.sessionFile));
+		const preferredDir = root?.slice(0, -".jsonl".length);
+		const callerRoot = callerRootId(registry, context?.session);
+		if (storage) {
+			const dirs = new Set<string>();
+			if (preferredDir) dirs.add(preferredDir);
+			for (const ref of registry.list()) {
+				if (ref.kind === "sub" && ref.sessionFile &&
+					(callerRoot === undefined || registry.rootOf(ref.id) === callerRoot) &&
+					isTranscriptRefInScope(ref, root, storage)) {
+					dirs.add(path.dirname(ref.sessionFile));
+				}
 			}
+			return { dirs: [...dirs], root, storage, callerRoot };
 		}
-		return { dirs: [...dirs], root, storage };
+		if (callerRoot === undefined) return { dirs: artifactsDirsFromRegistry({ preferredDir, diskTranscriptsOnly: true, registry }), root };
+		if (preferredDir) {
+			const dirs = artifactsDirsFromRegistry({ preferredDir, diskTranscriptsOnly: true, registry });
+			return { dirs: dirs.filter(dir => isInArtifactsTree(dir, preferredDir)), root, callerRoot };
+		}
+		// An unsaved caller has no disk tree to match. Only scan dirs attributed to its root.
+		const ownedDirs = new Set<string>();
+		const callerDir = context?.localProtocolOptions?.getArtifactsDir?.();
+		if (callerDir) ownedDirs.add(callerDir);
+		for (const ref of registry.list()) {
+			if (registry.rootOf(ref.id) !== callerRoot || agentTranscriptStorage(ref)) continue;
+			const artifacts = ref.session?.sessionManager.getArtifactsDir();
+			if (artifacts) ownedDirs.add(artifacts);
+			if (ref.sessionFile?.endsWith(".jsonl")) ownedDirs.add(ref.sessionFile.slice(0, -".jsonl".length));
+		}
+		for (const dir of registeredArtifactDirsForRoot(registry, callerRoot)) ownedDirs.add(dir);
+		return { dirs: [...ownedDirs], root, callerRoot };
 	}
 
 	/**

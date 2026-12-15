@@ -50,6 +50,8 @@ export interface CredentialRowStore {
 	 * endpoint); stores without tombstones omit it.
 	 */
 	listDisabledCredentials?(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
+	/** CUELO: ids of tombstones that keep their account seat. Local stores only; others keep upstream's compacted order. */
+	listOAuthSeatHolderIds?(provider: string): number[];
 	updateAuthCredential(id: number, credential: AuthCredential): void;
 	/**
 	 * Disable one active row; return false if it was already absent or disabled.

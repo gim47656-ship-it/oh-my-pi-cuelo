@@ -433,3 +433,124 @@ export async function deleteManagedSkill(name: string): Promise<void> {
 		}
 	});
 }
+
+/** Hard cap on one managed skill script file (UTF-8 bytes). */
+export const MAX_MANAGED_SKILL_SCRIPT_BYTES = 64_000;
+
+/** Most script files one managed skill may carry. */
+export const MAX_MANAGED_SKILL_SCRIPTS = 16;
+
+/** One file name under scripts/: lowercase letters, digits, "-" or "_", and a runnable extension. */
+const SKILL_SCRIPT_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}\.(?:ts|mjs|js|py)$/;
+
+/**
+ * Validate a skill script name. Only one file name directly under scripts/ is allowed (a leading
+ * "scripts/" is accepted), so the name can carry no path separator, "..", or other extension.
+ */
+export function sanitizeSkillScriptName(raw: string): string {
+	const trimmed = raw.trim();
+	const script = trimmed.startsWith("scripts/") ? trimmed.slice("scripts/".length) : trimmed;
+	if (!SKILL_SCRIPT_PATTERN.test(script)) {
+		throw new Error(
+			'Invalid script name "' +
+				raw +
+				'". Use one file name of lowercase letters, digits, "-" or "_" (1-64 chars) ending in .ts, .mjs, .js or .py; it is stored as scripts/<name>.',
+		);
+	}
+	return script;
+}
+
+async function lstatIfExists(file: string): Promise<Stats | null> {
+	return fs.lstat(file).catch(err => {
+		if (isEnoent(err)) return null;
+		throw err;
+	});
+}
+
+/** The scripts/ folder of an existing managed skill; refuses symlinks and a skill without SKILL.md. */
+async function managedSkillScriptsDir(name: string): Promise<{ dir: string; exists: boolean }> {
+	await assertManagedRootSafe();
+	const skillDir = path.join(getManagedSkillsDir(), name);
+	const skillDirStat = await lstatIfExists(skillDir);
+	if (skillDirStat?.isSymbolicLink()) {
+		throw new Error('Managed skill "' + name + '" resolves through a symlink; refusing to touch its scripts.');
+	}
+	const skillFileStat = skillDirStat?.isDirectory() ? await lstatIfExists(path.join(skillDir, "SKILL.md")) : null;
+	if (!skillFileStat?.isFile()) {
+		throw new Error('Managed skill "' + name + '" does not exist. Create it with action "create" first.');
+	}
+	const dir = path.join(skillDir, "scripts");
+	const dirStat = await lstatIfExists(dir);
+	if (dirStat && !dirStat.isDirectory()) {
+		throw new Error('Managed skill "' + name + '" scripts/ is not a plain directory; refusing to touch it.');
+	}
+	return { dir, exists: dirStat !== null };
+}
+
+export interface WriteManagedSkillScriptInput {
+	name: string;
+	script: string;
+	content: string;
+}
+
+/** Create or replace one file in a managed skill's scripts/ folder. Returns its path. */
+export async function writeManagedSkillScript(
+	input: WriteManagedSkillScriptInput,
+): Promise<{ path: string; created: boolean }> {
+	const name = sanitizeSkillName(input.name);
+	const script = sanitizeSkillScriptName(input.script);
+	if (!input.content.trim()) throw new Error('Script "' + script + '" needs non-empty content.');
+	const bytes = Buffer.byteLength(input.content, "utf8");
+	if (bytes > MAX_MANAGED_SKILL_SCRIPT_BYTES) {
+		throw new Error('Script "' + script + '" is ' + bytes + " bytes; the limit is " + MAX_MANAGED_SKILL_SCRIPT_BYTES + ".");
+	}
+	return serializeSkillMutation(name, async () => {
+		const { dir, exists } = await managedSkillScriptsDir(name);
+		if (!exists) await fs.mkdir(dir);
+		const file = path.join(dir, script);
+		const fileStat = await lstatIfExists(file);
+		if (fileStat === null) {
+			if ((await fs.readdir(dir)).length >= MAX_MANAGED_SKILL_SCRIPTS) {
+				throw new Error('Managed skill "' + name + '" already has ' + MAX_MANAGED_SKILL_SCRIPTS + " scripts; delete one first.");
+			}
+			// "wx": atomic create that refuses an existing file or symlink placed after the check.
+			await fs.writeFile(file, input.content, { flag: "wx" });
+			return { path: file, created: true };
+		}
+		if (fileStat.isSymbolicLink()) throw new Error('Script "scripts/' + script + '" is a symlink; refusing to overwrite it.');
+		const assertPlain = (stat: Stats) => {
+			if (!stat.isFile() || stat.nlink > 1) {
+				throw new Error('Script "scripts/' + script + '" is not a plain single-link file; refusing to overwrite it.');
+			}
+		};
+		assertPlain(fileStat);
+		const handle = await fs.open(file, UPDATE_FILE_OPEN_FLAGS).catch(err => {
+			if ((err as { code?: string }).code === "ELOOP") {
+				throw new Error('Script "scripts/' + script + '" is a symlink; refusing to overwrite it.');
+			}
+			throw err;
+		});
+		try {
+			assertPlain(await handle.stat());
+			await handle.truncate(0);
+			await handle.writeFile(input.content);
+		} finally {
+			await handle.close();
+		}
+		return { path: file, created: false };
+	});
+}
+
+/** Delete one file from a managed skill's scripts/ folder. Throws when it does not exist. */
+export async function deleteManagedSkillScript(input: { name: string; script: string }): Promise<void> {
+	const name = sanitizeSkillName(input.name);
+	const script = sanitizeSkillScriptName(input.script);
+	await serializeSkillMutation(name, async () => {
+		const { dir, exists } = await managedSkillScriptsDir(name);
+		const file = path.join(dir, script);
+		const fileStat = exists ? await lstatIfExists(file) : null;
+		if (!fileStat) throw new Error('Script "scripts/' + script + '" does not exist in managed skill "' + name + '".');
+		if (!fileStat.isFile()) throw new Error('Script "scripts/' + script + '" is not a regular file; refusing to delete it.');
+		await fs.unlink(file);
+	});
+}

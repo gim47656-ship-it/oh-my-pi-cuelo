@@ -59,6 +59,7 @@ export interface CustomToolPendingAction {
 
 /** API passed to custom tool factory (stable across session changes) */
 export interface CustomToolAPI {
+	startBackgroundJob?(label: string, run: (signal: AbortSignal, protect: (reason: string) => Promise<void>) => Promise<{ text: string; details: unknown }>): string;
 	/** Current working directory */
 	cwd: string;
 	/** Execute a command */

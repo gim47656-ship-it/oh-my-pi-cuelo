@@ -24,9 +24,8 @@ import {
 	type AgentMetricsSummary,
 	type AgentRef,
 	type AgentRegistryApi,
-	MAIN_AGENT_ID,
 } from "./agent-registry";
-import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, registeredRootOwnerId, sessionFileBelongsToRoot } from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
@@ -614,7 +613,10 @@ async function registerPersistedSubagentsFromDir(
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
 		if (isAdvisorTranscriptName(name)) {
-			const owner = parentId ?? MAIN_AGENT_ID;
+			// CUELO: the root transcript's advisor belongs to the root that owns it; with no
+			// owner it is skipped, never filed under another top-level session's `Main`.
+			const owner = parentId ?? registeredRootOwnerId(registry, rootSessionFile, storage);
+			if (owner === undefined) continue;
 			// `__advisor.jsonl` → the default advisor (no slug); `__advisor.<slug>.jsonl`
 			// → a named advisor, keyed and labeled by its slug.
 			const slug = name === ADVISOR_TRANSCRIPT_FILENAME ? "" : name.slice("__advisor.".length, -".jsonl".length);
@@ -752,7 +754,8 @@ async function registerPersistedSubagentsFromDir(
 					id,
 					displayName: id,
 					kind: "sub" as const,
-					parentId: parentId ?? MAIN_AGENT_ID,
+					// CUELO: a direct child belongs to the root that owns this transcript tree.
+					parentId: parentId ?? registeredRootOwnerId(registry, rootSessionFile, storage),
 					session: null,
 					sessionFile,
 					sessionStorage: storage,
