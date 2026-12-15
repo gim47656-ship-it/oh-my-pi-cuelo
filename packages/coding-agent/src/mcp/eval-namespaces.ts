@@ -18,7 +18,7 @@
  * of the presented tools, the SDK appends {@link MCPEvalNamespaceCatalog.preludes}
  * to the session's eval preludes, and the eval tool bridge serves the calls.
  */
-import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { type AgentTool, type AgentToolResult, toolResultDidNotSucceed } from "@oh-my-pi/pi-agent-core";
 import { jsonSchemaToTypeScript, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { blobExtensionForImageMimeType, normalizeBlobExtension } from "../utils/image-format";
 import { ToolError } from "../tools/tool-errors";
@@ -402,7 +402,7 @@ export async function mcpNamespaceValue(
 	local: LocalProtocolOptions,
 ): Promise<MCPNamespaceValue> {
 	const details = isRecord(result.details) ? result.details : {};
-	if (result.isError === true || details.isError === true) {
+	if (toolResultDidNotSucceed(result) || details.isError === true) {
 		throw new ToolError(contentText(result.content) || `${label} failed`);
 	}
 	// The server's own content blocks: the model-facing `content` may be truncated or carry rendered JSON.

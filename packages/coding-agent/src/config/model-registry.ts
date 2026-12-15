@@ -1458,8 +1458,13 @@ export class ModelRegistry {
 
 	async #runPolicyReapply(): Promise<void> {
 		try {
+			// Policy reapply rebuilds the catalog only: refresh() also clears
+			// retry-fallback cooldowns, so a settings read would resurrect a
+			// selector the session was still cooled down from. Inline refresh's
+			// two steps and leave every cooldown reset to explicit actions.
 			this.#lastStaticLoadMtime = undefined;
-			await this.refresh("offline");
+			this.#reloadStaticModels();
+			await this.#refreshRuntimeDiscoveries("offline");
 		} finally {
 			this.#policyReapply = undefined;
 		}

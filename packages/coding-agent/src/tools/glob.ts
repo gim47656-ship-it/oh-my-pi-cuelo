@@ -150,7 +150,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] =>
 		searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)));
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly label = "Glob";
 	get description(): string {
 		const hasFind = findHintVisible(this.session);
@@ -197,6 +197,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		if (!Number.isFinite(this.#timeoutMs) || this.#timeoutMs <= 0) {
 			throw new TypeError("Glob timeout must be a positive number");
 		}
+	}
+
+	earlierCallMatcher() {
+		return OBSERVED_BY.read;
 	}
 
 	async execute(

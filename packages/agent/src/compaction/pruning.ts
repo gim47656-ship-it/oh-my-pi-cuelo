@@ -393,12 +393,16 @@ function collectSupersededResults(
 		const superseded = message.isError
 			? sameKey !== undefined || parent?.success === true
 			: sameKey?.success === true || parent?.complete === true;
-		const newer = sameKey ?? { success: false, complete: false };
-		if (!message.isError && !newer.success) {
-			newer.success = true;
-			newer.complete = supersedeComplete?.(message) ?? true;
+		// CUELO read-dedupe: a reference result repeats an earlier identical read. A newer read supersedes it like any result,
+		// but it never counts as the newer read of its key, so it cannot supersede the body it points to.
+		if ((message.details as { readReference?: unknown } | undefined)?.readReference === undefined) {
+			const newer = sameKey ?? { success: false, complete: false };
+			if (!message.isError && !newer.success) {
+				newer.success = true;
+				newer.complete = supersedeComplete?.(message) ?? true;
+			}
+			newerByKey.set(key, newer);
 		}
-		newerByKey.set(key, newer);
 		if (!superseded) continue;
 		candidates.push({
 			entry: entry as SessionMessageEntry,

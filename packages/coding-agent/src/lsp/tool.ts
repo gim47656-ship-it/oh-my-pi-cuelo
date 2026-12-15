@@ -405,6 +405,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		return session.enableLsp === false ? null : new LspTool(session);
 	}
 
+	earlierCallMatcher() {
+		return OBSERVED_BY.read;
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: LspParams,

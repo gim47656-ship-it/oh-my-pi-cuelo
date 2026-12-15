@@ -8,6 +8,9 @@
  * event on Windows (see `windows-interrupt.ts`). Shutdown writes
  * `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on timeout.
  */
+// CUELO: sandbox runtime imports
+import { cfgSandboxEnabled } from "../../exec/settings";
+import { prepareCueloSandboxEnv } from "@oh-my-pi/pi-utils/env";
 import * as path from "node:path";
 import type { Subprocess } from "bun";
 import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -186,6 +189,7 @@ async function probePythonKernelAvailability(
 		if (runtimes.length === 0) {
 			return { ok: false, reason: "Python executable not found on PATH" };
 		}
+		for (const runtime of runtimes) if (process.platform === "linux" && /[/\\]sandbox[/\\]python$/.test(runtime.pythonPath)) prepareCueloSandboxEnv(runtime.env, cwd, settings.getAgentDir(), process.env.HOME ?? "", true);
 		const result = await probeCandidates(
 			runtimes.map(runtime => ({
 				command: [runtime.pythonPath, "-c", PYTHON_VERSION_PROBE],
@@ -196,7 +200,7 @@ async function probePythonKernelAvailability(
 			// A removed session cwd makes posix_spawn fail with ENOENT; spawn from a
 			// directory that still exists. runner.py keeps it when the per-request
 			// chdir into the session cwd fails.
-			{ cwd: getSafeProjectCwd(cwd), signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs },
+			{ cwd: getSafeProjectCwd(cwd), signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs, scopeSession:probeOpts?.scopeSession },
 		);
 		if (result.ok) {
 			const runtime = runtimes[result.index];
@@ -240,7 +244,10 @@ function parseMemoryReply(reply: unknown): PythonKernelMemory | undefined {
 }
 
 /** {@link PythonKernel.start} options. */
+import type { ToolSession } from "../../tools";
+import { scopeFor } from "../../exec/settings";
 export interface PythonKernelStartOptions extends KernelStartOptions {
+	toolSession?: ToolSession;
 	/** Agent session the kernel process is listed under on the daemon board. */
 	sessionId?: string;
 	/** The owning session's settings (`eval.envPassthrough.*`, shell env); process settings when absent. */
@@ -397,7 +404,7 @@ export class PythonKernel extends BaseKernel {
 			checkPythonKernelAvailability,
 			options.cwd,
 			options.interpreter,
-			{ settings },
+			{ settings, scopeSession: options.toolSession },
 		);
 		if (!availability.ok) {
 			throw new Error(availability.reason ?? "Python kernel unavailable");
@@ -420,6 +427,10 @@ export class PythonKernel extends BaseKernel {
 		// Logs what each cell, and the Python, Node and Bun it starts, change once the cell names a touch channel
 		// (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`; see ../touch-hook/env.ts).
 		Object.assign(spawnEnv, touchHookEnv(await touchHookDir(), spawnEnv));
+		if (process.platform === "linux" && /[/\\]sandbox[/\\]python$/.test(runtime.pythonPath)) {
+			const settings = await Settings.init();
+			prepareCueloSandboxEnv(spawnEnv, options.cwd, settings.getAgentDir(), process.env.HOME ?? "", true);
+		}
 		spawnEnv.PYTHONUNBUFFERED = "1";
 		spawnEnv.PYTHONIOENCODING = "utf-8";
 		// UTF-8 mode: text-mode subprocess pipes otherwise decode with the ANSI code page on
@@ -440,11 +451,12 @@ export class PythonKernel extends BaseKernel {
 
 		let proc: Subprocess<"pipe", "pipe", "pipe">;
 		try {
-			proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-				// See probePythonKernelAvailability: survive a removed session cwd.
-				cwd: getSafeProjectCwd(options.cwd),
+			const scope = options.toolSession ? await scopeFor(options.toolSession) : undefined;
+			const launch = scope ? await (await scope.get()).launch([runtime.pythonPath, "-u", "-c", "import sys;__file__=sys.argv[1];source=sys.argv[2];sys.argv=[__file__];exec(compile(source,__file__,'exec'))", scriptPath, RUNNER_SCRIPT], options.cwd, spawnEnv) : undefined;
+			proc = Bun.spawn(launch?.cmd ?? [runtime.pythonPath, "-u", scriptPath], {
+				cwd: launch?.cwd ?? getSafeProjectCwd(options.cwd),
 				detached: shouldDetachKernel(process.platform),
-				env: spawnEnv,
+				env: launch?.env ?? spawnEnv,
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",

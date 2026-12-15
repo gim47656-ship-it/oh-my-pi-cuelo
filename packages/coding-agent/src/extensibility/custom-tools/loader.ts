@@ -163,8 +163,10 @@ export class CustomToolLoader {
 			apply(reason: string): Promise<AgentToolResult<unknown>>;
 			reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
 		}) => void,
+		startBackgroundJob?: CustomToolAPI["startBackgroundJob"],
 	) {
 		this.#sharedApi = {
+			startBackgroundJob,
 			cwd,
 			exec: (command: string, args: string[], options?: ExecOptions) =>
 				execCommand(command, args, options?.cwd ?? cwd, options),
@@ -243,8 +245,9 @@ export async function loadCustomTools(
 		apply(reason: string): Promise<AgentToolResult<unknown>>;
 		reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
 	}) => void,
+	startBackgroundJob?: CustomToolAPI["startBackgroundJob"],
 ) {
-	const loader = new CustomToolLoader(cwd, builtInToolNames, pushPendingAction);
+	const loader = new CustomToolLoader(cwd, builtInToolNames, pushPendingAction, startBackgroundJob);
 	await loader.load(pathsWithSources);
 	return {
 		tools: loader.tools,

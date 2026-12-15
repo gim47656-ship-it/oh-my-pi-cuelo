@@ -139,7 +139,13 @@ export class CodexSteerPump {
 					return;
 				}
 				if (!ack.accepted) {
-					logger.debug("Codex steering rejected", { responseId, code: ack.code, message: ack.message });
+					logger.debug("Codex steering rejected", {
+						responseId,
+						code: ack.code,
+						message: ack.message,
+						prepareMs: Math.round(sentAt - claimedAt),
+						ackMs: Math.round(performance.now() - sentAt),
+					});
 					claim.reject();
 					return;
 				}
