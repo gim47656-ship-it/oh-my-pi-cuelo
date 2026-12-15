@@ -5,10 +5,12 @@ import type { AuthCredential, OAuthCredential, SessionRestrictionLease, Sessions
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
 import type { KeyOverrides } from "./cascade";
-import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
+import { resolveCredentialIdentityKey, SqliteAuthCredentialStore } from "./sqlite-credential-store";
 
 /** Prefix for persisted session-to-credential affinity. */
 export const SESSION_STICKY_CACHE_PREFIX = "session:sticky:";
+const CODEX = "openai-codex";
+const CODEX_RESET_KEY = `session:reset:${CODEX}`;
 /** Persisted sticky rows live this long past their last use. */
 const SESSION_STICKY_TTL_SEC = 30 * 24 * 60 * 60;
 /**
@@ -43,6 +45,8 @@ export type SessionCredential = {
 	explicit?: true;
 	/** Identifies one explicit pin: a new pin mints it, re-recording the pinned credential keeps it. */
 	readonly pinGeneration?: string;
+	/** Ordinary Codex pins are valid only in the generation in which they were selected. */
+	readonly resetGeneration?: string;
 	/** Validated character-summon label. The pinned account IS the identity, so
 	 *  selection, usage marking, and auth retry never route this session to a
 	 *  sibling. Set only through `pin(..., { exactLabel })`. */
@@ -71,6 +75,9 @@ export class SessionAffinity implements SessionsApi {
 	#restrictions: SessionRestrictions;
 	/** False: pins stay in memory and stored rows are only read (see `AuthStorageOptions.persistSessionPins`). */
 	#persist: boolean;
+	/** A side session can discard its own pins, but must not modify the owner's rows. */
+	#ignoreSavedCodexPins = false;
+	#unverifiedCodexReset?: string;
 
 	constructor(
 		store: AuthCredentialStore,
@@ -142,11 +149,54 @@ export class SessionAffinity implements SessionsApi {
 		return sessions;
 	}
 
-	/** Drop every pin for a provider, both in memory and in the persisted cache. */
+	#readCache(key: string): string | null {
+		return this.#store instanceof SqliteAuthCredentialStore
+			? this.#store.getCache(key, { throwOnError: true })
+			: this.#store.getCache(key);
+	}
+
+	#codexReset(): string | undefined {
+		try {
+			const shared = this.#readCache(CODEX_RESET_KEY);
+			this.#unverifiedCodexReset = undefined;
+			return shared ?? undefined;
+		} catch (err) {
+			// Do not validate an old manual pin against a cached generation. Pins
+			// made during an outage stay in memory only until reads recover.
+			logger.debug("Failed to read Codex session reset", { err });
+			return (this.#unverifiedCodexReset ??= crypto.randomUUID());
+		}
+	}
+
+	/** Reset ordinary affinity without releasing a Codex character's durable identity. */
 	clearProvider(provider: string): void {
-		this.#sessionLastCredential.delete(provider);
 		this.#persistedSticky.delete(provider);
 		const prefix = `${SESSION_STICKY_CACHE_PREFIX}${provider}:`;
+		if (provider === CODEX) {
+			const sessions = this.#sessionLastCredential.get(provider);
+			if (sessions) {
+				for (const id of sessions.keys()) {
+					if (!sessions.peek(id)?.exactLabel) sessions.delete(id);
+				}
+			}
+			this.#unverifiedCodexReset = undefined;
+			if (!this.#persist) {
+				this.#ignoreSavedCodexPins = true;
+				return;
+			}
+			const generation = crypto.randomUUID();
+			if (this.#store instanceof SqliteAuthCredentialStore) {
+				this.#store.resetOrdinarySessionPins(prefix, CODEX_RESET_KEY, generation);
+			} else {
+				// Broker caches cannot selectively delete a prefix containing exact pins.
+				this.#store.setCache(CODEX_RESET_KEY, generation, Number.MAX_SAFE_INTEGER);
+				if (this.#store.getCache(CODEX_RESET_KEY) !== generation) {
+					throw new Error("Failed to publish session pin reset");
+				}
+			}
+			return;
+		}
+		this.#sessionLastCredential.delete(provider);
 		if (!this.#persist) return;
 		try {
 			this.#store.deleteCachePrefix?.(prefix);
@@ -179,20 +229,26 @@ export class SessionAffinity implements SessionsApi {
 		lastUsedAtMs?: number,
 		explicit = false,
 		exactLabel?: string,
-	): void {
-		if (!sessionId || !this.#permits(provider, sessionId, index)) return;
+	): boolean {
+		if (!sessionId || !this.#permits(provider, sessionId, index)) return false;
 		const nowMs = lastUsedAtMs ?? Date.now();
 		const credentialId = this.#pool.entries(provider)[index]?.id;
-		if (credentialId === undefined) return;
+		if (credentialId === undefined) return false;
 		const sessionMap = SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider);
-		const previous = sessionMap.get(sessionId);
+		// A session-file restore may be the first access to a persisted character pin.
+		const restoring = provider === CODEX && !explicit && lastUsedAtMs !== undefined;
+		const previous = restoring ? this.#lookup(provider, sessionId) : sessionMap.get(sessionId);
+		if (previous === null) return false;
 		const sameCredential = previous?.type === type && previous.credentialId === credentialId;
-		if (!explicit && previous?.exactLabel && !sameCredential) return;
+		if (!explicit && previous?.exactLabel && !sameCredential) return false;
 		const isExplicit = explicit || (sameCredential && previous?.explicit === true);
 		const pinGeneration = explicit ? crypto.randomUUID() : isExplicit ? previous?.pinGeneration : undefined;
 		// An explicit pin states its own summon label (absent clears it); an
 		// automatic re-record of the same row keeps the summon identity.
 		const keptExactLabel = exactLabel ?? (!explicit && sameCredential ? previous?.exactLabel : undefined);
+		// A peer can reset between the selection check and this write. Never
+		// promote an in-flight selection to a generation it did not observe.
+		const renewing = !explicit && previous !== undefined;
 		const sessionCredential: SessionCredential = {
 			type,
 			index,
@@ -201,10 +257,18 @@ export class SessionAffinity implements SessionsApi {
 			...(isExplicit ? { explicit: true as const } : {}),
 			...(pinGeneration === undefined ? {} : { pinGeneration }),
 			...(keptExactLabel ? { exactLabel: keptExactLabel } : {}),
+			...(provider === CODEX && !keptExactLabel
+				? { resetGeneration: renewing ? previous.resetGeneration : this.#codexReset() }
+				: {}),
 		};
 		sessionMap.set(sessionId, sessionCredential);
 
-		if (credentialId === undefined || !this.#persist) return;
+		if (
+			!this.#persist ||
+			(this.#unverifiedCodexReset && sessionCredential.resetGeneration === this.#unverifiedCodexReset)
+		) {
+			return true;
+		}
 		const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
 		const expiresAtSec = Math.floor(nowMs / 1000) + SESSION_STICKY_TTL_SEC;
 		const persistedSessions = SessionAffinity.#sessionsFor(this.#persistedSticky, provider);
@@ -218,7 +282,7 @@ export class SessionAffinity implements SessionsApi {
 			persisted.exactLabel === keptExactLabel &&
 			Math.abs(nowMs - persisted.lastUsedAtMs) < SESSION_STICKY_PERSIST_INTERVAL_MS
 		) {
-			return;
+			return true;
 		}
 		try {
 			this.#store.setCache(cacheKey, JSON.stringify(sessionCredential), expiresAtSec);
@@ -234,6 +298,7 @@ export class SessionAffinity implements SessionsApi {
 			persistedSessions.delete(sessionId);
 			logger.debug("Failed to write session sticky credential to persistent store cache", { err });
 		}
+		return true;
 	}
 
 	/**
@@ -251,6 +316,7 @@ export class SessionAffinity implements SessionsApi {
 	): void {
 		if (!sessionId) return;
 		const current = this.get(provider, sessionId);
+		if (provider === CODEX && basis && (!current || basis.resetGeneration !== current.resetGeneration)) return;
 		const pinnedSince =
 			current?.explicit === true && (basis?.explicit !== true || current.pinGeneration !== basis.pinGeneration);
 		if (!pinnedSince) this.record(provider, sessionId, type, index);
@@ -273,6 +339,7 @@ export class SessionAffinity implements SessionsApi {
 	exactPin(provider: string, sessionId: string | undefined): SessionCredential | undefined {
 		if (!sessionId) return undefined;
 		const pin = this.#lookup(provider, sessionId);
+		if (pin === null) throw new Error("Cannot verify the session's OAuth account");
 		return pin?.type === "oauth" && pin.exactLabel ? pin : undefined;
 	}
 
@@ -296,8 +363,15 @@ export class SessionAffinity implements SessionsApi {
 		return pin;
 	}
 
-	#lookup(provider: string, sessionId: string): SessionCredential | undefined {
-		const live = this.#sessionLastCredential.get(provider)?.get(sessionId);
+	/** Null means the identity could not be verified, not that there is no pin. */
+	#lookup(provider: string, sessionId: string): SessionCredential | null | undefined {
+		const sessions = this.#sessionLastCredential.get(provider);
+		let live = sessions?.get(sessionId);
+		if (provider === CODEX && live && !live.exactLabel && live.resetGeneration !== this.#codexReset()) {
+			sessions?.delete(sessionId);
+			this.#persistedSticky.get(provider)?.delete(sessionId);
+			live = undefined;
+		}
 		if (live) {
 			// Another process can add or drop rows mid-session and the pool is an
 			// index-ordered snapshot, so re-resolve the pin through its durable row
@@ -319,15 +393,25 @@ export class SessionAffinity implements SessionsApi {
 		}
 		try {
 			const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
-			const raw = this.#store.getCache(cacheKey);
+			const raw = provider === CODEX ? this.#readCache(cacheKey) : this.#store.getCache(cacheKey);
 			if (raw) {
 				const val = JSON.parse(raw) as SessionCredential;
+				const exactLabel =
+					val.type === "oauth" && typeof val.exactLabel === "string" ? val.exactLabel.trim() : undefined;
+				if (
+					provider === CODEX &&
+					!exactLabel &&
+					(this.#ignoreSavedCodexPins || val.resetGeneration !== this.#codexReset())
+				) {
+					this.#persistedSticky.get(provider)?.delete(sessionId);
+					return undefined;
+				}
 
 				if (val.credentialId !== undefined) {
 					const stored = this.#pool.entries(provider);
 					const actualIndex = stored.findIndex(entry => entry.id === val.credentialId);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
-						if (val.type !== "oauth" || typeof val.exactLabel !== "string" || !val.exactLabel.trim()) {
+						if (val.type !== "oauth" || !exactLabel) {
 							this.#persistedSticky.get(provider)?.delete(sessionId);
 							if (this.#persist) this.#store.setCache(cacheKey, "", 0);
 							return undefined;
@@ -350,9 +434,8 @@ export class SessionAffinity implements SessionsApi {
 					lastUsedAtMs: val.lastUsedAtMs,
 					...(val.explicit === true ? { explicit: true } : {}),
 					...(val.pinGeneration === undefined ? {} : { pinGeneration: val.pinGeneration }),
-					...(typeof val.exactLabel === "string" && val.exactLabel.trim().length > 0
-						? { exactLabel: val.exactLabel.trim() }
-						: {}),
+					...(val.resetGeneration === undefined ? {} : { resetGeneration: val.resetGeneration }),
+					...(exactLabel ? { exactLabel } : {}),
 				};
 				if (typeof val.lastUsedAtMs === "number") {
 					SessionAffinity.#sessionsFor(this.#persistedSticky, provider).set(sessionId, {
@@ -369,6 +452,7 @@ export class SessionAffinity implements SessionsApi {
 			}
 		} catch (err) {
 			logger.debug("Failed to read session sticky credential from persistent store cache", { err });
+			if (provider === CODEX) return null;
 		}
 		return undefined;
 	}
@@ -476,7 +560,7 @@ export class SessionAffinity implements SessionsApi {
 		if (target?.credential.type !== "oauth" || !this.allows(provider, sessionId, target.credential)) return false;
 		const restoredAtMs = options?.restoredAtMs;
 		const exactLabel = options?.exactLabel?.trim() || undefined;
-		this.record(
+		return this.record(
 			provider,
 			sessionId,
 			"oauth",
@@ -485,7 +569,6 @@ export class SessionAffinity implements SessionsApi {
 			restoredAtMs === undefined || exactLabel !== undefined,
 			exactLabel,
 		);
-		return true;
 	}
 
 	/** 검증된 exact summon 라벨이며 일반 warm/explicit pin에는 없다. */
@@ -514,7 +597,7 @@ export class SessionAffinity implements SessionsApi {
 			const credential = this.get(provider, sourceSessionId);
 			if (!credential || !this.#permits(provider, targetSessionId, credential.index)) continue;
 			if (include && !include(provider, credential.explicit === true)) continue;
-			this.record(
+			const recorded = this.record(
 				provider,
 				targetSessionId,
 				credential.type,
@@ -523,7 +606,7 @@ export class SessionAffinity implements SessionsApi {
 				credential.explicit === true,
 				credential.exactLabel,
 			);
-			inherited += 1;
+			if (recorded) inherited += 1;
 		}
 		return inherited;
 	}

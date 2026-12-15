@@ -331,8 +331,8 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			sources,
 			onReset: provider => {
 				selector.resetRoundRobin(provider);
-				// Character pins on these pools revalidate by durable row id, even after another session disables a row.
-				if (provider !== "anthropic" && provider !== "openai-codex") affinity.clearProvider(provider);
+				// Anthropic keeps ordinary affinity across logins; Codex keeps only character pins.
+				if (provider !== "anthropic") affinity.clearProvider(provider);
 			},
 		});
 		const usageProviders = options.usageProviderResolver ?? defaultUsageProvider;
@@ -347,7 +347,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			override: options.refreshOAuthCredential,
 			overrideMints: options.refreshOAuthCredentialMints,
 		});
-		const affinity = new SessionAffinity(store, pool, overrides, this.#restrictions, {
+		const affinity = new SessionAffinity(base, pool, overrides, this.#restrictions, {
 			persist: options.persistSessionPins,
 		});
 		const usage = new UsageService({

@@ -2157,12 +2157,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	getCache(key: string, options?: { includeExpired?: boolean }): string | null {
+	getCache(key: string, options?: { includeExpired?: boolean; throwOnError?: boolean }): string | null {
 		try {
 			const stmt = options?.includeExpired === true ? this.#getCacheIncludingExpiredStmt : this.#getCacheStmt;
 			const row = stmt.get(key) as { value?: string } | undefined;
 			return row?.value ?? null;
-		} catch {
+		} catch (err) {
+			if (options?.throwOnError) throw err;
 			return null;
 		}
 	}
@@ -2173,6 +2174,32 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		} catch {
 			// Ignore cache set failures
 		}
+	}
+
+	/**
+	 * Remove ordinary session pins and notify live peers in one commit. Do not
+	 * join against active accounts: a missing exact identity still blocks fallback.
+	 */
+	resetOrdinarySessionPins(prefix: string, resetKey: string, generation: string): void {
+		this.#db
+			.transaction(() => {
+				this.#db.run(
+					`DELETE FROM cache WHERE substr(key, 1, ?) = ? AND
+					 CASE WHEN json_valid(value) THEN
+						NOT coalesce(json_extract(value, '$.type') = 'oauth'
+							AND json_type(value, '$.exactLabel') = 'text'
+							AND trim(json_extract(value, '$.exactLabel')) <> '', 0)
+					 ELSE 1 END`,
+					[prefix.length, prefix],
+				);
+				const result = this.#upsertCacheStmt.run(resetKey, generation, Number.MAX_SAFE_INTEGER);
+				if (!result.changes) {
+					// Even a silently dropped marker must not roll back the deletion
+					// or leave a previous generation valid in already-open peers.
+					this.#db.run("DELETE FROM cache WHERE key = ?", [resetKey]);
+				}
+			})
+			.immediate();
 	}
 
 	/** Drop all cache rows whose keys start with the supplied prefix. */

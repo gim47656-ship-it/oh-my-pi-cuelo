@@ -777,6 +777,188 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(await authStorage.keys.get(CODEX, "explicit-reserve-pin")).toBe("api-acct-protected");
 	});
 
+	test("Codex login re-ranks automatic and manual sessions but preserves exact accounts across reload", async () => {
+		mockClock();
+		const options = { accountPolicies: [{ provider: CODEX, account: { accountId: "new" }, priority: 100 }] };
+		makeStorage(options);
+		const ids = await addAccounts(["original"]);
+		for (const kind of ["live", "saved"]) {
+			expect(await selectedAccount(`${kind}-auto`)).toBe("original");
+			expect(authStorage.sessions.pin(CODEX, `${kind}-manual`, ids.original)).toBe(true);
+			expect(authStorage.sessions.pin(CODEX, `${kind}-exact`, ids.original, { exactLabel: "first" })).toBe(true);
+		}
+		const login = "test-codex-reset";
+		oauthUtils.registerOAuthProvider({
+			id: login,
+			name: "Codex login fixture",
+			storeCredentialsAs: CODEX,
+			login: async () => credential("new"),
+			refreshToken: async value => value,
+		});
+		try {
+			await authStorage.oauth.login(login, { onAuth() {}, onPrompt: async () => "" });
+		} finally {
+			oauthUtils.unregisterOAuthProvider(login);
+		}
+		for (const kind of ["live", "saved"]) {
+			if (kind === "saved") await makeStorage(options).credentials.reload();
+			expect(await selectedAccount(`${kind}-auto`)).toBe("new");
+			expect(await selectedAccount(`${kind}-manual`)).toBe("new");
+			expect(await selectedAccount(`${kind}-exact`)).toBe("original");
+		}
+	});
+
+	test("an in-flight Codex selection cannot restore a pin cleared by a peer login", async () => {
+		const ids = await addAccounts(["original"]);
+		const session = "in-flight-reset";
+		expect(authStorage.sessions.pin(CODEX, session, ids.original)).toBe(true);
+		const peer = new AuthStorage(store);
+		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementationOnce(async () => {
+			await peer.credentials.upsert(CODEX, oauth("new"));
+			return { apiKey: "api-original", newCredentials: credential("original") };
+		});
+		expect(await selectedAccount(session)).toBe("original");
+		expect(authStorage.sessions.sticky?.(CODEX, session)).toBeUndefined();
+		expect(peer.sessions.sticky?.(CODEX, session)).toBeUndefined();
+	});
+
+	test("a local-only reset does not hide a later shared Codex reset", async () => {
+		const ids = await addAccounts(["original"]);
+		const side = new AuthStorage(store, { persistSessionPins: false });
+		await side.credentials.reload();
+		const session = "side-reset";
+		expect(authStorage.sessions.pin(CODEX, session, ids.original)).toBe(true);
+		expect(side.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.original);
+		expect(side.sessions.pin(CODEX, "character", ids.original, { exactLabel: "first" })).toBe(true);
+		await side.credentials.upsert(CODEX, oauth("local"));
+		expect(side.sessions.sticky?.(CODEX, session)).toBeUndefined();
+		expect(authStorage.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.original);
+		expect(side.sessions.pin(CODEX, session, ids.original)).toBe(true);
+		expect(side.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.original);
+		await authStorage.credentials.upsert(CODEX, oauth("shared"));
+		expect(side.sessions.sticky?.(CODEX, session)).toBeUndefined();
+		expect(side.sessions.exactLabel(CODEX, "character")).toBe("first");
+	});
+
+	function interruptCodexReads(keyToFail = `session:reset:${CODEX}`, remaining = Infinity) {
+		const read = store.getCache.bind(store);
+		return vi.spyOn(store, "getCache").mockImplementation((key, options) => {
+			if (key === keyToFail && remaining-- > 0) throw new Error("session cache unavailable");
+			return read(key, options);
+		});
+	}
+
+	test("a peer reset invalidates cold Codex pins even if the writer missed its reset baseline", async () => {
+		makeStorage({ accountPolicies: [{ provider: CODEX, account: { accountId: "new" }, priority: 100 }] });
+		const ids = await addAccounts(["original"]);
+		expect(await selectedAccount("before")).toBe("original");
+		const outage = interruptCodexReads();
+		await authStorage.credentials.upsert(CODEX, oauth("new"));
+		outage.mockRestore();
+
+		const peer = new AuthStorage(store);
+		await peer.credentials.reload();
+		expect(peer.sessions.pin(CODEX, "cold", ids.original)).toBe(true);
+		expect(peer.sessions.pin(CODEX, "exact", ids.original, { exactLabel: "first" })).toBe(true);
+		await peer.credentials.upsert(CODEX, oauth("last"));
+		await authStorage.credentials.reload();
+		expect(authStorage.sessions.sticky?.(CODEX, "cold")).toBeUndefined();
+		expect(await selectedAccount("cold")).toBe("new");
+		expect(await selectedAccount("exact")).toBe("original");
+		expect(authStorage.sessions.exactLabel(CODEX, "exact")).toBe("first");
+
+		expect(authStorage.sessions.pin(CODEX, "after", ids.original)).toBe(true);
+		await makeStorage().credentials.reload();
+		expect(authStorage.sessions.sticky?.(CODEX, "after")?.credentialId).toBe(ids.original);
+		expect(peer.sessions.sticky?.(CODEX, "after")?.credentialId).toBe(ids.original);
+	});
+
+	test.each([false, true])("an uncertain side reset discards outage pins (peer reset: %s)", async peerReset => {
+		const ids = await addAccounts(["original"]);
+		expect(authStorage.sessions.pin(CODEX, "saved", ids.original)).toBe(true);
+		const side = new AuthStorage(store, { persistSessionPins: false });
+		await side.credentials.reload();
+		const outage = interruptCodexReads();
+		await side.credentials.upsert(CODEX, oauth("local"));
+		expect(side.sessions.pin(CODEX, "live", ids.original)).toBe(true);
+		expect(side.sessions.pin(CODEX, "exact", ids.original, { exactLabel: "first" })).toBe(true);
+		outage.mockRestore();
+		if (peerReset) await authStorage.credentials.upsert(CODEX, oauth("peer"));
+		expect(side.sessions.sticky?.(CODEX, "live")).toBeUndefined();
+		expect(side.sessions.sticky?.(CODEX, "saved")).toBeUndefined();
+		expect(side.sessions.exactLabel(CODEX, "exact")).toBe("first");
+		expect(side.sessions.pin(CODEX, "live", ids.original)).toBe(true);
+		expect(side.sessions.sticky?.(CODEX, "live")?.credentialId).toBe(ids.original);
+	});
+
+	test("an unreadable removed exact pin cannot be replaced by an automatic Codex restore", async () => {
+		const ids = await addAccounts(["first", "second"]);
+		const session = "unreadable-exact";
+		expect(authStorage.sessions.pin(CODEX, session, ids.first, { exactLabel: "first" })).toBe(true);
+		await authStorage.credentials.removeById(CODEX, ids.first);
+		await makeStorage().credentials.reload();
+		const outage = interruptCodexReads(`session:sticky:${CODEX}:${session}`, 1);
+		expect(authStorage.sessions.pin(CODEX, session, ids.second, { restoredAtMs: Date.now() })).toBe(false);
+		outage.mockRestore();
+		await makeStorage().credentials.reload();
+		await expect(authStorage.keys.get(CODEX, session)).rejects.toThrow("first");
+		expect(authStorage.sessions.pin(CODEX, session, ids.second)).toBe(true);
+		expect(await selectedAccount(session)).toBe("second");
+	});
+
+	test("a Codex restore cannot carry manual authority across a missed peer reset", async () => {
+		const clock = mockClock();
+		const ids = await addAccounts(["original"]);
+		const peer = new AuthStorage(store);
+		expect(authStorage.sessions.pin(CODEX, "restore", ids.original)).toBe(true);
+		await peer.credentials.upsert(CODEX, oauth("new"));
+		clock.advance(2 * MIN);
+		const outage = interruptCodexReads(undefined, 1);
+		authStorage.sessions.pin(CODEX, "restore", ids.original, { restoredAtMs: Date.now() });
+		outage.mockRestore();
+		for (const storage of [authStorage, peer]) {
+			const pin = storage.sessions.sticky?.(CODEX, "restore");
+			expect(pin?.credentialId).toBe(ids.original);
+			expect(pin?.explicit).toBeUndefined();
+			expect(pin?.pinGeneration).toBeUndefined();
+		}
+	});
+
+	test("a dropped cache marker cannot revive a pre-login Codex pin on reopen", async () => {
+		const options = { accountPolicies: [{ provider: CODEX, account: { accountId: "new" }, priority: 100 }] };
+		makeStorage(options);
+		const ids = await addAccounts(["original"]);
+		expect(authStorage.sessions.pin(CODEX, "manual", ids.original)).toBe(true);
+		expect(await selectedAccount("auto")).toBe("original");
+		expect(authStorage.sessions.pin(CODEX, "exact", ids.original, { exactLabel: "first" })).toBe(true);
+		const prefix = `session:sticky:${CODEX}:`;
+		const exactBefore = store.getCache(`${prefix}exact`);
+		db.run(`CREATE TEMP TRIGGER drop_reset BEFORE INSERT ON cache
+			WHEN NEW.key = 'session:reset:openai-codex' BEGIN SELECT RAISE(IGNORE); END`);
+		await authStorage.credentials.upsert(CODEX, oauth("new"));
+		expect(store.getCache(`${prefix}manual`)).toBeNull();
+		expect(store.getCache(`${prefix}auto`)).toBeNull();
+		expect(store.getCache(`${prefix}exact`)).toBe(exactBefore);
+		await makeStorage(options).credentials.reload();
+		expect(await selectedAccount("manual")).toBe("new");
+		expect(await selectedAccount("auto")).toBe("new");
+		expect(await selectedAccount("exact")).toBe("original");
+	});
+
+	test("a cold exact pin blocks a stale session restore after removal until explicit reselection", async () => {
+		const ids = await addAccounts(["first", "second"]);
+		const session = "removed-exact";
+		expect(authStorage.sessions.pin(CODEX, session, ids.first, { exactLabel: "first" })).toBe(true);
+		await makeStorage().credentials.reload();
+		await authStorage.credentials.removeById(CODEX, ids.first);
+		authStorage.sessions.pin(CODEX, session, ids.second, { restoredAtMs: Date.now() });
+		await expect(authStorage.keys.get(CODEX, session)).rejects.toThrow("first");
+		expect(authStorage.sessions.pin(CODEX, session, ids.second)).toBe(true);
+		await makeStorage().credentials.reload();
+		expect(authStorage.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.second);
+		expect(await selectedAccount(session)).toBe("second");
+	});
+
 	test("a disabled exact account cannot hand its session to another row", async () => {
 		const ids = await addAccounts(["acct-a", "acct-b", "acct-c"]);
 		const session = "exact-disabled";
