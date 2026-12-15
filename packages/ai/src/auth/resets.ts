@@ -188,46 +188,47 @@ export class ResetCredits implements ResetsApi {
 		if (provider === "anthropic") {
 			const list = await listClaudeResetCredits(auth);
 			if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
-			const selected = list.credits.find(credit => credit.id === list.nextCreditId);
-			if (creditId && creditId !== list.nextCreditId) {
-				return { ...identity, ok: false, code: "offer_changed", creditId };
-			}
-			if (!list.eligible || !selected || !selected.usable || (list.redeemableCount ?? 0) < 1) {
-				return {
-					...identity,
-					ok: false,
-					code: list.availableCount > 0 ? "ineligible" : "no_credit",
-					reason: list.reason,
-				};
-			}
-			creditId = selected.id;
+			// CUELO: reconcile the pending grant; a vanished unconfirmed grant keeps blocking default retries.
 			let pending = this.#pendingClaudeResets.get(accountKey);
-			const pendingCreditId = pending?.creditId;
-			// The ambiguous claim's credit left the live offer: it was consumed or
-			// expired. Either way its idempotency key can never settle, and the
-			// account is at a wall again now, so a new offer is a fresh claim.
-			if (pendingCreditId !== undefined && !list.credits.some(credit => credit.id === pendingCreditId)) {
-				this.#pendingClaudeResets.delete(accountKey);
-				pending = undefined;
-			}
+			let releaseVanished = false;
 			if (pending) {
-				if (pending.creditId !== creditId) return { ...identity, ok: false, code: "reset_unconfirmed", creditId };
-				if (
-					pending.remainingCount !== undefined &&
-					selected.remainingCount !== undefined &&
-					selected.remainingCount < pending.remainingCount
-				) {
+				const previous = list.credits.find(credit => credit.id === pending!.creditId);
+				const spent = previous !== undefined && pending.remainingCount !== undefined &&
+					previous.remainingCount !== undefined && previous.remainingCount < pending.remainingCount;
+				// Absence can also mean expiry; do not claim a spend or POST another grant. The claim stays
+				// pending so later default retries stay blocked too; only an explicit other grant that turns
+				// out usable below releases it.
+				if (!previous && (!creditId || creditId === pending.creditId)) {
+					return { ...identity, ok: false, code: "reset_unconfirmed", creditId: pending.creditId };
+				}
+				if (spent) {
 					this.#pendingClaudeResets.delete(accountKey);
 					await this.#invalidateAfterSpend(provider, options, {
 						credentialId: access.credentialId,
-						cleared: selected.clears,
+						cleared: previous.clears,
 						spentAt: pending.startedAt,
 					});
-					return { ...identity, ok: false, code: "already_redeemed", creditId };
+					if (!creditId || creditId === pending.creditId) {
+						return { ...identity, ok: false, code: "already_redeemed", creditId: pending.creditId };
+					}
+					pending = undefined;
+				} else if (!previous) {
+					releaseVanished = true;
+					pending = undefined;
 				}
-				if (pending.program === "juniper_tide") {
-					return { ...identity, ok: false, code: "reset_unconfirmed", creditId };
-				}
+			}
+			const selected = list.credits.find(credit => credit.id === (creditId ?? list.nextCreditId));
+			if (creditId && (!list.eligible || !selected?.usable)) {
+				return { ...identity, ok: false, code: "offer_changed", creditId };
+			}
+			if (!list.eligible || !selected?.usable) {
+				return { ...identity, ok: false, code: list.availableCount > 0 ? "ineligible" : "no_credit",
+					reason: list.reason };
+			}
+			creditId = selected.id;
+			if (releaseVanished) this.#pendingClaudeResets.delete(accountKey);
+			if (pending && (pending.creditId !== creditId || pending.program === "juniper_tide")) {
+				return { ...identity, ok: false, code: "reset_unconfirmed", creditId };
 			}
 			report = list.report ?? null;
 			spentAt = pending?.startedAt ?? Date.now();
@@ -260,13 +261,32 @@ export class ResetCredits implements ResetsApi {
 			) {
 				this.#pendingClaudeResets.delete(accountKey);
 			}
+			// CUELO: observe which grant dropped; never repeat a successful mutation.
+			let consumedCreditIds: string[] | undefined;
+			if (consumed.ok) {
+				const after = await listClaudeResetCredits(auth).catch(() => null);
+				if (after) {
+					const dropped = list.credits.filter(before => {
+						const current = after.credits.find(credit => credit.id === before.id);
+						const expired = before.expiresAt !== undefined && Date.parse(before.expiresAt) <= Date.now();
+						return !expired && before.remainingCount !== undefined &&
+							(current?.remainingCount ?? 0) < before.remainingCount;
+					});
+					if (dropped.some(credit => credit.id !== creditId)) {
+						consumedCreditIds = dropped.map(credit => credit.id);
+						consumed.cleared = [...new Set(dropped.flatMap(credit => credit.clears ?? []))];
+					}
+				}
+			}
 			result = {
 				...identity,
 				ok: consumed.ok,
 				code: consumed.code,
-				reason: consumed.reason,
+				reason: consumed.reason ?? (/^http_4/.test(consumed.code) && consumed.raw !== undefined
+					? JSON.stringify(consumed.raw).slice(0, 1000) : undefined),
 				cleared: consumed.cleared,
 				creditId,
+				...(consumedCreditIds ? { consumedCreditIds } : {}),
 			};
 		} else {
 			if (!creditId) {

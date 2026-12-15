@@ -13,7 +13,7 @@ import {
 	unknownWeight,
 } from "../../config";
 import { hasCjk, matchesWordForm } from "../../util/regex";
-import { currentEmbeddingModel, effectiveDenseMinCosine, embedQuery } from "../embeddings";
+import { currentEmbeddingModel, effectiveDenseMinCosine, embedQuery, usesE5Prefix } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { type OrchestratedRecallResult, orchestrateRecall } from "../orchestrator";
 import { POLYPHONIC_MAX_COMBINED_SCORE } from "../polyphonic-recall";
@@ -46,6 +46,8 @@ type RecallOptionsInternal = RecallOptions & {
 	ignoreSessionScope?: boolean;
 	currentSensitive?: boolean;
 	updateRecallCounts?: boolean;
+	// HANSE: cross-script recall (recall() 이 정해 scoreCandidate 에 넘긴다)
+	__queryHangulMajority?: boolean;
 };
 
 type CandidateSignals = {
@@ -96,7 +98,8 @@ function resolveTrustWeights(): TrustWeights {
 			unknown: Math.max(0, unknownWeight()),
 			inferred: Math.max(0, inferredWeight()),
 			imported: Math.max(0, importedWeight()),
-			tool: Math.max(0, toolWeight()),
+			// HANSE: deliberate learn/retain weight (default 1.0; MNEMOPI_TOOL_WEIGHT still overrides)
+			tool: Math.max(0, toolWeight({ MNEMOPI_TOOL_WEIGHT: "1.0", ...process.env })),
 			false: 0,
 		},
 		tiers: [Math.max(0, tier1Weight()), Math.max(0, tier2Weight()), Math.max(0, tier3Weight())],
@@ -295,6 +298,23 @@ const FACT_QUERY_FILLER_WORDS = new Set([
 const FACT_CLITIC_FRAGMENTS = new Set(["d", "ll", "m", "re", "s", "t", "ve"]);
 const FLAT_FACT_SEARCH_NOISE: Record<string, true> = { entity: true, fact: true };
 
+// HANSE: korean particle stem
+const HANGUL_WORD = /^[\uac00-\ud7af]+$/;
+/** 긴 것부터 맞춘다. 떼고 남는 어간이 두 음절보다 짧으면 떼지 않는다. */
+const KOREAN_SUFFIXES = [
+	"에서는", "에서도", "으로는", "으로도", "에게서", "이라는", "이라고", "했는데", "됐는데", "하나요", "되나요", "인가요", "하려면", "입니다", "합니다",
+	"에서", "으로", "에게", "한테", "까지", "부터", "처럼", "보다", "마다", "라는", "라고", "에는", "로는", "이나", "이며", "이고", "하고", "해줘",
+	"해야", "하는", "했다", "하면", "해서", "하게", "하지", "되는", "된다", "인데", "이다", "인지",
+	"와", "과", "을", "를", "이", "가", "은", "는", "에", "의", "도", "만", "로", "나", "랑", "한", "할", "해", "된",
+];
+function koreanStem(token: string): string {
+	if (!HANGUL_WORD.test(token)) return token;
+	for (const suffix of KOREAN_SUFFIXES) {
+		if (token.endsWith(suffix) && token.length - suffix.length >= 2) return token.slice(0, -suffix.length);
+	}
+	return token;
+}
+
 function nowIso(): string {
 	return new Date().toISOString();
 }
@@ -368,6 +388,8 @@ function expandedTokenGroups(query: string, useSynonyms = true): string[][] {
 		for (const variant of recallSynonyms(token, useSynonyms)) {
 			for (const part of tokenize(variant)) seen.add(part);
 		}
+		const stem = koreanStem(token);
+		if (stem !== token) seen.add(stem);
 		if (seen.size > 0) groups.push([...seen]);
 	}
 	return groups;
@@ -516,7 +538,7 @@ function ftsPhrase(token: string): string {
 function ftsQuery(query: string, useSynonyms = true): string {
 	const tokens = expandedTokens(query, useSynonyms).slice(0, 12);
 	if (tokens.length === 0) return ftsPhrase(query.trim());
-	return tokens.map(ftsPhrase).join(" OR ");
+	return tokens.map(token => (koreanStem(token) === token ? ftsPhrase(token) : `${ftsPhrase(koreanStem(token))}*`)).join(" OR ");
 }
 
 function placeholders(count: number): string {
@@ -807,6 +829,17 @@ function fallbackCandidates(
 	}));
 }
 
+// HANSE: cross-script recall
+const CROSS_SCRIPT_LEXICAL_FLOOR = 0.3;
+const E5_DENSE_FLOOR = 0.82;
+
+/** 한글과 라틴 글자 중 한글이 절반 이상이면 true. 둘 다 없으면 false. */
+function hangulMajority(text: string): boolean {
+	const hangul = text.match(/[\uac00-\ud7af]/g)?.length ?? 0;
+	const latin = text.match(/[A-Za-z]/g)?.length ?? 0;
+	return hangul + latin > 0 && hangul / (hangul + latin) >= 0.5;
+}
+
 function scoreCandidate(
 	candidate: MemoryCandidate,
 	queryTokens: readonly string[],
@@ -818,7 +851,15 @@ function scoreCandidate(
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
 	const searchableContent = asString(candidate.row.embed_text) || content;
-	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
+	// HANSE: cross-script lexical floor and e5 dense floor
+	let lexical = lexicalGroupRelevance(queryGroups, searchableContent);
+	if (
+		candidate.tierLabel === "working" &&
+		candidate.signals.dense >= denseFloor &&
+		options.__queryHangulMajority !== undefined &&
+		options.__queryHangulMajority !== hangulMajority(searchableContent)
+	)
+		lexical = Math.max(lexical, CROSS_SCRIPT_LEXICAL_FLOOR);
 	const minRel = minimumRelevance(queryTokens);
 	if (lexical < minRel && candidate.signals.dense < denseFloor) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
@@ -837,9 +878,11 @@ function scoreCandidate(
 	} else {
 		const kwShare = (1 - importanceWeight) * 0.6;
 		baseScore = keyword * kwShare + importance * importanceWeight + keyword * keyword * 0.08;
-		if (candidate.signals.dense > 0) baseScore = baseScore * 0.8 + candidate.signals.dense * 0.2;
+		// HANSE: working dense weight 0.8
+		if (candidate.signals.dense > 0) baseScore = baseScore * 0.2 + candidate.signals.dense * 0.8;
 	}
-	let score = baseScore * (0.7 + 0.3 * decay);
+	// HANSE: no recency multiplier for plain recall
+	let score = options.queryTime == null ? baseScore : baseScore * (0.7 + 0.3 * decay);
 	const temporalWeight = options.temporalWeight ?? 0;
 	let temporalScore = 0;
 	if (temporalWeight > 0) {
@@ -1043,7 +1086,21 @@ function collectMemoryCandidates(
 	else candidates.push(...fallbackCandidates(beam, "episodic", options));
 	if (candidates.length === 0) return candidates;
 	void useSynonyms;
-	return candidates;
+	// HANSE: skip sleep episodes whose sources are live
+	return candidates.filter(candidate => {
+		if (candidate.tierLabel !== "episodic" || asString(candidate.row.source) !== "sleep_consolidation") return true;
+		const ids = asString(candidate.row.summary_of)
+			.split(",")
+			.map(id => id.trim())
+			.filter(id => id.length > 0);
+		if (ids.length === 0) return true;
+		const live = queryGet(
+			beam,
+			`SELECT COUNT(*) AS n FROM working_memory WHERE id IN (${placeholders(ids.length)}) AND superseded_by IS NULL`,
+			ids,
+		);
+		return asNumber(live?.n) !== ids.length;
+	});
 }
 
 export async function recall(
@@ -1080,10 +1137,11 @@ export async function recall(
 		const useSynonyms = options.useSynonyms !== false;
 		const tokens = expandedTokens(query, useSynonyms);
 		const tokenGroups = expandedTokenGroups(query, useSynonyms);
+		temporalOptions.__queryHangulMajority = hangulMajority(query);
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
-		const denseFloor = effectiveDenseMinCosine(currentEmbeddingModel());
+		const denseFloor = usesE5Prefix() ? E5_DENSE_FLOOR : effectiveDenseMinCosine(currentEmbeddingModel());
 		for (const candidate of candidates) {
 			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions, denseFloor);
 			if (result !== null) scored.push(result);
@@ -1245,7 +1303,15 @@ async function linearRecallEnhanced(
 			results.push(...facts);
 		}
 		results.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
-		const finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+		// HANSE: drop facts whose origin memory is recalled
+	const rerankedResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+	const recalledOrigins = new Set(rerankedResults.filter(result => result.tier !== "fact").map(result => result.id));
+	const finalResults = rerankedResults.filter(
+		result =>
+			result.tier !== "fact" ||
+			typeof result.source_memory_id !== "string" ||
+			!recalledOrigins.has(result.source_memory_id),
+	);
 		if (enhancedOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, enhancedOptions);
 		return finalResults;
 	});
@@ -1412,7 +1478,7 @@ function factLine(result: RecallResult): string {
 	const ts = typeof result.timestamp === "string" && result.timestamp.length > 0 ? result.timestamp.slice(0, 10) : "?";
 	const source = result.source ?? "unknown";
 	const score = result.score ?? result.importance ?? 0;
-	return `${content} (${ts}, ${source}, c:${score.toFixed(1)})`;
+	return `${typeof result.cueloRecallKindPrefix === "string" ? result.cueloRecallKindPrefix : ""}${content} (${ts}, ${source}, c:${score.toFixed(1)})`;
 }
 
 export function formatContext(beam: BeamMemoryState, results: readonly RecallResult[], format = "bullet"): string {
@@ -1492,7 +1558,8 @@ export function factRecall(beam: BeamMemoryState, query: string, topK = 30): Fac
 	const ranks = normalizeRanks(matched, "rowid");
 	const rows = queryAll(
 		beam,
-		`SELECT rowid, fact_id, subject, predicate, object, timestamp, confidence
+		// HANSE: fact origin id
+		`SELECT rowid, fact_id, subject, predicate, object, timestamp, confidence, source_msg_id
 		 FROM facts
 		 WHERE rowid IN (${placeholders(rowids.length)}) AND ${visibility.where}
 		 ORDER BY confidence DESC
@@ -1515,6 +1582,7 @@ export function factRecall(beam: BeamMemoryState, query: string, topK = 30): Fac
 				content,
 				score: round4(lexical * (0.7 + confidence * 0.2 + rank * 0.1)),
 				fact_id: asString(row.fact_id),
+				source_memory_id: asNullableString(row.source_msg_id),
 				subject,
 				predicate,
 				timestamp: asNullableString(row.timestamp),

@@ -80,7 +80,15 @@ export interface TaskItem {
 	name?: string;
 	/** Agent type to run this item (e.g. "scout"). Defaults to the spawn policy's default agent. */
 	agent?: string;
-	/** One exact per-call model, gated by `task.perCallModel`. */
+	/**
+	 * Standard model selector for this spawn (item), e.g. "provider/model-id:max".
+	 * Forwards to the existing subagent model resolution (`requestModel` first,
+	 * then `task.agentModelOverrides`, then the agent definition); omitted
+	 * preserves existing behavior. Unresolvable values fall through to the next
+	 * source per existing precedence, so callers needing strictness must
+	 * pre-resolve. A `:level` suffix pins exact thinking effort unless
+	 * per-spawn `effort` overrides it.
+	 */
 	model?: string;
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;
@@ -97,7 +105,7 @@ export interface TaskItem {
 	/** Eval-defined tool names exposed to this child. */
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
-	isolated?: boolean;
+	isolated?: boolean | "capture";
 }
 
 /**
@@ -111,7 +119,10 @@ export interface TaskParams {
 	name?: string;
 	/** Agent type to spawn (flat form); omitted values resolve from the session spawn policy. */
 	agent?: string;
-	/** See {@link TaskItem.model}. */
+	/**
+	 * Standard model selector for this spawn (flat form), e.g. "provider/model-id:max".
+	 * Same forwarding and fall-through semantics as the batch item field.
+	 */
 	model?: string;
 	/** The work (flat form). */
 	task?: string;
@@ -132,7 +143,7 @@ export interface TaskParams {
 	/** Batch form: shared background prepended to every assignment; required by the batch schema. */
 	context?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
-	isolated?: boolean;
+	isolated?: boolean | "capture";
 }
 
 /**

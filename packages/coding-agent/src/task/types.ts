@@ -59,9 +59,10 @@ function keepItemModelKey<T, I>(item: FluentType<T, I>): FluentType<unknown, I> 
 
 export const taskItemSchema = type({
 	"name?": "string",
-	agent: "string = 'task'",
+	"agent?": "string",
 	task: "string",
 	solutionSpace: "string",
+	"model?": "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
@@ -69,32 +70,35 @@ export const taskItemSchema = type({
 });
 const taskItemSchemaIsolated = type({
 	"name?": "string",
-	agent: "string = 'task'",
+	"agent?": "string",
 	task: "string",
 	solutionSpace: "string",
+	"model?": "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
-	"isolated?": "boolean",
+	"isolated?": "boolean | 'capture'",
 	"+": "delete",
 });
 
 export const taskSchema = type({
 	"name?": "string",
-	agent: "string = 'task'",
+	"agent?": "string",
 	task: "string",
 	solutionSpace: "string",
+	"model?": "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
-	"isolated?": "boolean",
+	"isolated?": "boolean | 'capture'",
 	"+": "delete",
 });
 const taskSchemaNoIsolation = type({
 	"name?": "string",
-	agent: "string = 'task'",
+	"agent?": "string",
 	task: "string",
 	solutionSpace: "string",
+	"model?": "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
@@ -133,16 +137,9 @@ export type TaskSchema = typeof taskSchema;
 /** Active task tool parameter schema for the current isolation / batch flags */
 export type TaskToolSchemaInstance = DynamicTaskSchema | BaseType;
 
-const TASK_AGENT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+// CUELO: task schema agent is optional on the wire. An omitted agent reaches extension hooks as undefined and
+// the executor resolves it to the spawn policy's defaultAgent.
 const taskSchemaCache = new Map<string, BaseType>();
-
-function taskAgentSchemaRule(defaultAgent: string): string {
-	const trimmed = defaultAgent.trim();
-	if (TASK_AGENT_NAME_PATTERN.test(trimmed)) {
-		return `string = '${trimmed}'`;
-	}
-	return "string";
-}
 
 function createTaskSchema(options: {
 	isolationEnabled: boolean;
@@ -154,7 +151,6 @@ function createTaskSchema(options: {
 	steps: boolean;
 	perCallModel: boolean;
 }): BaseType {
-	const agent = taskAgentSchemaRule(options.defaultAgent);
 	const taskFields = options.steps ? { steps: "string[]" } : { task: "string" };
 	const effortField = options.effortEnabled ? { "effort?": effortRule } : {};
 	const schemaFields = options.structured
@@ -165,19 +161,20 @@ function createTaskSchema(options: {
 	// while `task.perCallModel` allows task calls. An
 	// undeclared `model` still reaches preflight (root keys survive lenient
 	// validation; batch items keep it via keepItemModelKey) and is refused there.
-	const gatedFields = options.perCallModel ? { "model?": "string" } : {};
+	// CUELO: declare model for Maker routing; preflight still gates non-Maker per-call selectors.
+	const gatedFields = { "model?": "string" };
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
 				"name?": "string",
-				agent,
+				"agent?": "string",
 				...taskFields,
 				solutionSpace: "string",
 				...effortField,
 				...schemaFields,
 				...toolsField,
 				...gatedFields,
-				"isolated?": "boolean",
+				"isolated?": "boolean | 'capture'",
 				"+": "delete",
 			});
 			return guardBatchAgent(
@@ -190,7 +187,7 @@ function createTaskSchema(options: {
 		}
 		const item = type.raw({
 			"name?": "string",
-			agent,
+			"agent?": "string",
 			...taskFields,
 			solutionSpace: "string",
 			...effortField,
@@ -210,20 +207,20 @@ function createTaskSchema(options: {
 	if (options.isolationEnabled) {
 		return type.raw({
 			"name?": "string",
-			agent,
+			"agent?": "string",
 			...taskFields,
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
-			"isolated?": "boolean",
+			"isolated?": "boolean | 'capture'",
 			"+": "delete",
 		});
 	}
 	return type.raw({
 		"name?": "string",
-		agent,
+		"agent?": "string",
 		...taskFields,
 		solutionSpace: "string",
 		...effortField,
