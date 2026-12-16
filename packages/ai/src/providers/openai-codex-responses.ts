@@ -946,9 +946,9 @@ class CodexStreamRuntime {
 		const itemLabel = itemId ? ` for item ${itemId}` : "";
 		const loop = guard.lines.push(delta);
 		if (loop) {
-			return {
-				message: `Interrupted OpenAI Codex response after its tool-call input repeated a ${loop.period}-line block ${loop.repeats} times back to back (${loop.lines} lines)${itemLabel}.`,
-			};
+			return new CodexDegenerateToolCallError(
+				`Interrupted OpenAI Codex response after its tool-call input repeated a ${loop.period}-line block ${loop.repeats} times back to back (${loop.lines} lines)${itemLabel}.`,
+			);
 		}
 		if (!isJsonWhitespaceOnly(delta)) {
 			guard.whitespaceEvents = 0;
@@ -971,9 +971,9 @@ class CodexStreamRuntime {
 			guard.firstSequenceNumber === undefined || guard.lastSequenceNumber === undefined
 				? ""
 				: `, sequence ${guard.firstSequenceNumber}..${guard.lastSequenceNumber}`;
-		return {
-			message: `Interrupted OpenAI Codex response after ${guard.whitespaceEvents} consecutive whitespace-only tool-call argument delta events (${guard.whitespaceChars} chars${sequenceLabel})${itemLabel}.`,
-		};
+		return new AIError.CodexWhitespaceToolCallLoopError(
+			`Interrupted OpenAI Codex response after ${guard.whitespaceEvents} consecutive whitespace-only tool-call argument delta events (${guard.whitespaceChars} chars${sequenceLabel})${itemLabel}.`,
+		);
 	}
 
 	/** A function-call arguments or custom-tool input delta: fed to the degenerate-input breaker, then streamed into its open call. */
@@ -1031,9 +1031,7 @@ interface CodexToolInputGuard {
 	lines: ToolInputLoopDetector;
 }
 
-interface CodexDegenerateToolCallInterruption {
-	message: string;
-}
+type CodexDegenerateToolCallInterruption = CodexDegenerateToolCallError | AIError.CodexWhitespaceToolCallLoopError;
 
 interface CodexStreamFailureContext {
 	model: Model<"openai-codex-responses">;
@@ -2377,7 +2375,7 @@ class CodexStreamProcessor {
 			const interruption = this.runtime.handleToolInputDelta(rawEvent, itemType, stream, output, this.tools);
 			if (interruption) {
 				this.runtime.websocketState?.connection?.close("degenerate-tool-call");
-				throw new CodexDegenerateToolCallError(interruption.message);
+				throw interruption;
 			}
 			return firstTokenTime;
 		}
@@ -2844,9 +2842,8 @@ class CodexStreamProcessor {
 	}
 
 	/**
-	 * Recover from a degenerate tool-call input loop ({@link CodexDegenerateToolCallError}):
-	 * whitespace-only deltas or a repeating block of lines. The interrupted call has
-	 * no usable input, so drop the partial turn and replay the request from
+	 * Both breakers share provider replay, but only whitespace floods qualify for session recovery.
+	 * The interrupted call has no usable input, so drop the partial turn and replay the request from
 	 * scratch — bounded by {@link CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT}. Sampling
 	 * nondeterminism usually breaks the loop on a fresh attempt; once the budget is
 	 * exhausted the original error is surfaced (now without the junk tool call
@@ -2856,7 +2853,7 @@ class CodexStreamProcessor {
 	 * tool call is dropped — because replaying re-emits already-streamed deltas.
 	 */
 	async #tryRecoverDegenerateToolCall(error: unknown): Promise<boolean> {
-		if (!(error instanceof CodexDegenerateToolCallError)) {
+		if (!(error instanceof CodexDegenerateToolCallError || error instanceof AIError.CodexWhitespaceToolCallLoopError)) {
 			return false;
 		}
 		// Drop the half-built degenerate tool call whether or not we retry, so it
@@ -4796,7 +4793,7 @@ class CodexSteerCommitError extends Error {
 		this.name = "CodexSteerCommitError";
 	}
 }
-/** A tool call's input stopped making progress (whitespace flood or repeating lines); the call is unusable. */
+/** Repeating lines exhaust provider replay without triggering a session retry. */
 class CodexDegenerateToolCallError extends Error {
 	constructor(message: string) {
 		super(message);
