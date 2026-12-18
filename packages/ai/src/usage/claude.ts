@@ -1070,15 +1070,7 @@ function findClaudeSecondaryLimit(
 
 export const claudeRankingStrategy: CredentialRankingStrategy = {
 	healsGlobalBlocks: true,
-	/**
-	 * Anthropic-only idle window after which a session's pinned credential no
-	 * longer suppresses usage-based re-ranking. Anthropic caps OAuth prompt-cache
-	 * retention at `ttl: "1h"` (ephemeral ~5min otherwise), so after this long
-	 * without an Anthropic resolve the conversation-prefix cache is no longer
-	 * guaranteed warm. Other providers retain indefinite stickiness until their
-	 * own cache lifetimes are verified.
-	 */
-	stickyWarmMs: 60 * 60_000,
+	// CUELO: no idle expiry for the serving Anthropic account.
 	// Anthropic realizes `priority` as fast mode, which is an account entitlement.
 	tierGate(context) {
 		return context.serviceTier === "priority" ? claudeFastModeGate : undefined;

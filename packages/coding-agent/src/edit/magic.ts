@@ -298,7 +298,7 @@ export async function applyDescribedChange(options: {
 						feedback.syntax = diagnoseBufferSyntax(content, working, applied, parses);
 					} else {
 						const result = await options.apply([{ old_string: content, new_string: working, replace_all: true }]);
-						if (!result.isError) return result;
+						if (!result.isError && !(result.details as { refused?: unknown } | undefined)?.refused) return result;
 						const reason = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 						throw new ToolError(`The change to ${path} could not be applied: ${reason}`);
 					}

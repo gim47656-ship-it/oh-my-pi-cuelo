@@ -12,7 +12,7 @@ afterEach(() => {
 	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-it("keeps only the new and the previous release after an update", async () => {
+it("keeps all installed releases after an update", async () => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-"));
 	dirs.push(directory);
 	for (const version of ["1.0.0", "1.1.0"]) {
@@ -34,5 +34,5 @@ it("keeps only the new and the previous release after an update", async () => {
 
 	expect(binary).toBe(path.join(directory, "1.2.0", executable));
 	expect(fs.existsSync(path.join(directory, "1.1.0", executable))).toBe(true);
-	expect(fs.existsSync(path.join(directory, "1.0.0"))).toBe(false);
+	expect(fs.existsSync(path.join(directory, "1.0.0", executable))).toBe(true);
 });

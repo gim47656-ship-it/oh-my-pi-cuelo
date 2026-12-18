@@ -93,8 +93,17 @@ class TrackedStreamSession implements ToolSpeculationStreamSession {
 export class SpeculativeOperationCoordinator {
 	#streamSessions = new Map<string, TrackedStreamSession>();
 	#closed = false;
+	#steeringFreeze = false;
 
 	constructor(readonly config: SpeculativeToolExecutionConfig) {}
+
+	freezeForSteering(): void {
+		this.#steeringFreeze = true;
+	}
+
+	get steeringFrozen(): boolean {
+		return this.#steeringFreeze;
+	}
 
 	/** Track `session` for `toolCallId`; false when closed or the ID already has one. */
 	registerStreamSession(toolCallId: string, session: ToolSpeculationStreamSession): boolean {
@@ -190,10 +199,12 @@ export class SpeculativeOperationCoordinator {
 	/** Host-gated permission for a stream session to start effectful work; denies without a host. */
 	async authorizeLaunch(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization> {
 		if (this.#closed) return { allowed: false, reason: "speculation coordinator is closed" };
+		if (this.#steeringFreeze) return { allowed: false, reason: "user steering is queued" };
 		const host = this.config.host;
 		if (!host) return { allowed: false, reason: "host does not authorize speculative launches" };
 		try {
-			return await host.authorizeLaunch(context);
+			const authorization = await host.authorizeLaunch(context);
+			return this.#steeringFreeze ? { allowed: false, reason: "user steering is queued" } : authorization;
 		} catch {
 			return { allowed: false, reason: "host launch authorization failed" };
 		}
