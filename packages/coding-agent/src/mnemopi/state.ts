@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import * as nodeFs from "node:fs";
 import { dirname } from "node:path";
 import * as nodePath from "node:path";
@@ -64,7 +65,7 @@ interface AgentSessionWithMnemopiState extends AgentSession {
 	[kMnemopiSessionState]?: MnemopiSessionState;
 }
 
-interface MnemopiScopedMemory {
+export interface MnemopiScopedMemory {
 	bank: string;
 	memory: MnemopiBank;
 	exists?(): boolean;
@@ -92,6 +93,29 @@ export interface MnemopiBankTarget {
 export interface MnemopiBankStats {
 	bank: string;
 	stats: MemoryFacadeStats;
+}
+
+export type MnemopiTopicKind = "evidence" | "preference" | "procedure" | "hypothesis";
+export interface MnemopiTopicCitation {
+	path: string;
+	anchor?: string;
+}
+export interface MnemopiTopicEvidence {
+	kind?: MnemopiTopicKind;
+	citations: readonly MnemopiTopicCitation[];
+}
+export interface MnemopiTopicUpsertInput {
+	topic: string;
+	memory: string;
+	context?: string;
+	sessionId: string;
+	cwd: string;
+	scope?: "project" | "global";
+	evidence: MnemopiTopicEvidence;
+}
+export interface MnemopiTopicUpsertResult {
+	id: string;
+	revision: number;
 }
 
 /** Options of {@link MnemopiSessionState.consolidate}. */
@@ -248,6 +272,7 @@ export interface MnemopiSessionStateApi {
 		options?: MnemopiRememberOptions,
 		target?: MnemopiBankTarget,
 	): Promise<string>;
+	upsertTopic(input: MnemopiTopicUpsertInput): Promise<MnemopiTopicUpsertResult>;
 	getScopedStats(): Promise<MnemopiBankStats[]>;
 	consolidate(options?: MnemopiConsolidateOptions): Promise<void>;
 }
@@ -264,6 +289,97 @@ export interface MnemopiSessionStateApi {
  */
 export function renderMnemopiInstructions(settings: Settings, subagent: boolean, autoRetain?: boolean): string {
 	return prompt.render(mnemopiInstructions, { autoRetain: !subagent && (autoRetain ?? cfgMnemopiAutoRetain.get(settings)) });
+}
+
+export function topicEvidenceMetadata(evidence: MnemopiTopicEvidence): Record<string, unknown> {
+	return { ...(evidence.kind ? { kind: evidence.kind } : {}), ...(evidence.citations.length > 0 ? { citations: evidence.citations } : {}) };
+}
+
+let mnemopiTopicQueue: Promise<unknown> = Promise.resolve();
+
+function upsertMnemopiTopic(
+	state: MnemopiSessionState,
+	input: MnemopiTopicUpsertInput,
+	target: MnemopiScopedMemory,
+): Promise<MnemopiTopicUpsertResult> {
+	const run = mnemopiTopicQueue.then(() => upsertMnemopiTopicUnlocked(state, input, target));
+	mnemopiTopicQueue = run.catch(() => undefined);
+	return run;
+}
+
+async function upsertMnemopiTopicUnlocked(
+	state: MnemopiSessionState,
+	input: MnemopiTopicUpsertInput,
+	target: MnemopiScopedMemory,
+): Promise<MnemopiTopicUpsertResult> {
+	const topic = input.topic.normalize("NFKC").trim().toLowerCase();
+	if (!topic) throw new Error("Learn topic must not be blank.");
+	if (redactMemorySecrets(topic) !== topic) throw new Error("Learn topic contains a credential.");
+	// HANSE: 19.4.8 keeps the bank's connection on the store worker; the upsert opens its own once the worker has the file
+	const memory = target.memory;
+	await memory.opened();
+	if (!memory.dbPath) throw new Error("Mnemopi bank has no database file.");
+	const db = new Database(memory.dbPath, { readwrite: true, create: false });
+	let updated: { id: string; revision: number } | undefined;
+	try {
+		db.exec("PRAGMA busy_timeout=5000");
+		// HANSE: learn keeps bounded topic kind history
+		updated = db.transaction(() => {
+			const existing = db.query(
+				"SELECT id, timestamp, metadata_json FROM working_memory WHERE json_extract(metadata_json, '$.topic_key') = ? ORDER BY timestamp DESC, id DESC LIMIT 1",
+			).get(topic) as { id: string; timestamp: string; metadata_json: string } | null;
+			if (!existing) return undefined;
+			// HANSE: learn topic evidence is stored with the topic row
+			const content = redactMemorySecrets(input.memory);
+			const stored = JSON.parse(existing.metadata_json);
+			const revision = (Number(stored.revision) || 1) + 1;
+			const wallTime = Date.now();
+			const cutoff = wallTime + 24 * 60 * 60 * 1000;
+			const cutoffIso = new Date(cutoff).toISOString();
+			const usable = (value: number) => Number.isFinite(value) && value <= cutoff ? value : -Infinity;
+			const since = Number.isFinite(usable(topicTimestampMs(stored.kind_since))) ? stored.kind_since : null;
+			// Filter each candidate before MAX so a corrupt outlier cannot hide a valid dependent.
+			const dependent = db.query(
+				"SELECT ROUND((MAX(day) - 2440587.5) * 86400000) AS ms FROM (" +
+				"SELECT MAX(julianday(timestamp)) AS day FROM facts WHERE source_msg_id = ? AND julianday(timestamp) <= julianday(?) " +
+				"UNION ALL SELECT MAX(julianday(timestamp)) FROM episodic_memory WHERE julianday(timestamp) <= julianday(?) " +
+				"AND instr(',' || summary_of || ',', ',' || ? || ',') > 0)",
+			).get(existing.id, cutoffIso, cutoffIso, existing.id) as { ms: number | null };
+			const now = new Date(Math.max(wallTime, usable(topicTimestampMs(existing.timestamp)) + 1, usable(dependent.ms ?? NaN) + 1)).toISOString();
+			if ((stored.kind ?? null) !== (input.evidence.kind ?? null)) {
+				const history = Array.isArray(stored.kind_history) ? stored.kind_history.slice(-7) : [];
+				stored.kind_history = [...history, { kind: stored.kind ?? null, start: since, end: now, changed_at: new Date(wallTime).toISOString() }];
+				stored.kind_since = now;
+			}
+			delete stored.kind;
+			delete stored.citations;
+			// HANSE: learn topic provenance keeps first and latest source
+			const firstSeen = stored.revision === 1 ? { first_context: stored.context ?? null, first_timestamp: existing.timestamp } : {};
+			const latest = { updated_session_id: input.sessionId, updated_cwd: input.cwd, updated_at: now };
+			const metadata = JSON.stringify({ ...firstSeen, ...stored, context: input.context == null ? null : redactMemorySecrets(input.context), topic_key: topic, revision, ...latest, ...topicEvidenceMetadata(input.evidence) });
+			// HANSE: learn topic keeps embedding when its input is unchanged
+			// 비교할 본문은 쓰기 lock 을 잡은(immediate) 같은 transaction 안에서 다시 읽는다. 바깥에서 읽은 값이면
+			// 그 사이 다른 프로세스가 바꾼 본문·벡터를 이 갱신이 그대로 남길 수 있다.
+			const current = db.query("SELECT content, embed_text FROM working_memory WHERE id = ?").get(existing.id) as { content: string; embed_text: string | null } | null;
+			if (current?.content === content && (current.embed_text == null || current.embed_text === content)) {
+				db.query("UPDATE working_memory SET timestamp = ?, metadata_json = ? WHERE id = ?").run(now, metadata, existing.id);
+			} else {
+				db.query("UPDATE working_memory SET content = ?, embed_text = NULL, timestamp = ?, metadata_json = ? WHERE id = ?").run(content, now, metadata, existing.id);
+				db.query("DELETE FROM memory_embeddings WHERE memory_id = ?").run(existing.id);
+			}
+			return { id: existing.id, revision };
+		}).immediate();
+	} finally {
+		db.close();
+	}
+	if (updated) return updated;
+	const revision = 1;
+	const id = await state.rememberScoped(input.memory, {
+		source: "coding-agent-learn", importance: 0.8,
+		metadata: { session_id: input.sessionId, cwd: input.cwd, context: input.context ?? null, tool: "learn", topic_key: topic, revision, kind_since: new Date().toISOString(), ...topicEvidenceMetadata(input.evidence) },
+		scope: "bank", extract: true, extractEntities: true, veracity: "tool", memoryType: "fact",
+	}, target);
+	return { id, revision };
 }
 
 export class MnemopiSessionState implements MnemopiSessionStateApi {
@@ -376,6 +492,13 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		return Promise.all(targets.map(async target => ({ bank: target.bank, stats: await target.memory.getStats() })));
 	}
 
+	/** Rejects `scope: "global"` where per-project scoping has no bank every project recalls. */
+	assertGlobalScopeSupported(): void {
+		if (this.config.scoping !== "global" && this.config.scoping !== "per-project-tagged") {
+			throw new Error("Mnemopi global scope requires global or per-project-tagged scoping.");
+		}
+	}
+
 	/**
 	 * Bank for `scope: "global"` writes: the retain bank under `global` scoping, the shared bank
 	 * under `per-project-tagged`. Throws under `per-project`, which has no bank every project recalls.
@@ -383,9 +506,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	getGlobalRetainTarget(): MnemopiBankTarget {
 		const parent = this.#remoteParent();
 		if (parent) return parent.getGlobalRetainTarget();
+		this.assertGlobalScopeSupported();
 		const scoped = this.#local();
 		const target = this.config.scoping === "global" ? scoped.retain : scoped.global;
-		if (!target) throw new Error("Mnemopi global scope requires global or per-project-tagged scoping.");
+		if (!target) throw new Error("Mnemopi global bank is unavailable.");
 		return target;
 	}
 
@@ -644,6 +768,17 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const store = this.#resolveTarget(target).memory;
 		const [scrubbed, scrubbedOptions] = withLoopPhase("mnemopi.retain", () => redactRememberWrite(memory, options));
 		return store.remember(scrubbed, scrubbedOptions);
+	}
+
+	/**
+	 * Creates or updates the working-memory row under the lesson topic key, so a
+	 * worker alias's topic write runs on the parent's live banks instead of a local one.
+	 */
+	async upsertTopic(input: MnemopiTopicUpsertInput): Promise<MnemopiTopicUpsertResult> {
+		const parent = this.#remoteParent();
+		if (parent) return parent.upsertTopic(input);
+		const target = input.scope === "global" ? this.getGlobalRetainTarget() : undefined;
+		return upsertMnemopiTopic(this, input, this.#resolveTarget(target));
 	}
 
 	/** `autoInjection` gates first-turn and compaction injection; explicit recall never gates. */

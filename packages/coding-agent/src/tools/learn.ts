@@ -7,7 +7,15 @@ import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
 import { redactMemorySecrets } from "../memory-backend/redact";
-import type { MnemopiSessionState } from "../mnemopi/state";
+import {
+	type MnemopiBankTarget,
+	type MnemopiScopedMemory,
+	type MnemopiSessionState,
+	type MnemopiTopicCitation,
+	type MnemopiTopicEvidence,
+	type MnemopiTopicUpsertResult,
+	topicEvidenceMetadata,
+} from "../mnemopi/state";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
@@ -17,9 +25,6 @@ import { eligibleFile } from "./jfind/tree";
 import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 // HANSE: learn evidence citations
-type LearnKind = "evidence" | "preference" | "procedure" | "hypothesis";
-type LearnCitation = { path: string; anchor?: string };
-type LearnEvidence = { kind?: LearnKind; citations: LearnCitation[] };
 const LEARN_MAX_CITATIONS = 8;
 const LEARN_MAX_ANCHOR_FILE_BYTES = 8 * 1024 * 1024;
 
@@ -100,7 +105,7 @@ function learnAnchorFound(text: string, anchor: string): boolean {
 	});
 }
 
-function resolveLearnEvidence(session: ToolSession, params: LearnParams): LearnEvidence {
+function resolveLearnEvidence(session: ToolSession, params: LearnParams): MnemopiTopicEvidence {
 	const given = params.citations ?? [];
 	const projectScope = (params.scope ?? "project") === "project";
 	const kind = params.kind ?? (given.length > 0 ? "evidence" : undefined);
@@ -119,7 +124,7 @@ function resolveLearnEvidence(session: ToolSession, params: LearnParams): LearnE
 	}
 	if (given.length === 0) return { kind, citations: [] };
 	const root = learnProjectRoot(session.cwd);
-	const citations: LearnCitation[] = [];
+	const citations: MnemopiTopicCitation[] = [];
 	const seen = new Set<string>();
 	given.forEach((citation, index) => {
 		const label = "citations[" + index + "]";
@@ -183,10 +188,6 @@ function resolveLearnEvidence(session: ToolSession, params: LearnParams): LearnE
 	return { kind, citations };
 }
 
-function learnEvidenceMetadata(evidence: LearnEvidence): Record<string, unknown> {
-	return { ...(evidence.kind ? { kind: evidence.kind } : {}), ...(evidence.citations.length > 0 ? { citations: evidence.citations } : {}) };
-}
-
 const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
 	"context?": type("string").describe("optional source context for the lesson"),
@@ -206,9 +207,13 @@ const skillField = {
 const LEARN_SIMILAR_MIN_DENSE = 0.9;
 const LEARN_SIMILAR_MAX_LINES = 3;
 
+function localScopedMemory(target: MnemopiBankTarget | MnemopiScopedMemory): MnemopiScopedMemory | undefined {
+	return "memory" in target ? target : undefined;
+}
+
 async function learnSimilarHint(
 	state: MnemopiSessionState,
-	target: ReturnType<MnemopiSessionState["getScopedRetainTarget"]> | undefined,
+	scope: "project" | "global",
 	text: string,
 	savedId: string,
 ): Promise<string> {
@@ -216,7 +221,11 @@ async function learnSimilarHint(
 		const provider = state.config.providerOptions;
 		if (!provider || provider.noEmbeddings || !/(^|[/_-])e5([-_]|$)/i.test(provider.embeddingModel ?? "")) return "";
 		const floor = Math.max(LEARN_SIMILAR_MIN_DENSE, Number(state.config.recallDenseGate) || 0);
-		const where = target ?? state.getScopedRetainTarget();
+		const localRetain = localScopedMemory(state.getScopedRetainTarget());
+		if (!localRetain) return "";
+		const where =
+			scope === "global" ? localScopedMemory(state.getGlobalRetainTarget()) : localRetain;
+		if (!where) return "";
 		const rows = await where.memory.recallEnhanced(text, 8, { channelId: where.bank, updateRecallCounts: false, useCache: false, useSynonyms: false, useIntent: false, useMmr: false, includeFacts: false } as never);
 		const lines: string[] = [];
 		for (const row of rows) {
@@ -269,98 +278,6 @@ function isClaimedSkillName(name: string): boolean {
  * Persists a lesson to long-term memory and, given a `skill` payload, mints/enhances a managed skill.
  * Gated behind `autolearn.enabled` plus a `hindsight`, `mnemopi`, or `local` memory backend.
  */
-// HANSE: topic-key learn upsert
-function topicTimestampMs(value: unknown): number {
-	if (typeof value !== "string") return Number.NaN;
-	const text = value.trim();
-	return Date.parse(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)
-		? text.replace(" ", "T") + "Z" : text);
-}
-
-let learnTopicQueue: Promise<unknown> = Promise.resolve();
-function upsertLearnTopic(...args: Parameters<typeof upsertLearnTopicUnlocked>): ReturnType<typeof upsertLearnTopicUnlocked> {
-	const run = learnTopicQueue.then(() => upsertLearnTopicUnlocked(...args));
-	learnTopicQueue = run.catch(() => undefined);
-	return run;
-}
-
-async function upsertLearnTopicUnlocked(
-	state: MnemopiSessionState,
-	params: LearnParams,
-	target: ReturnType<MnemopiSessionState["getScopedRetainTarget"]>,
-	evidence: LearnEvidence,
-): Promise<{ id: string; revision: number }> {
-	const topic = params.topic!.normalize("NFKC").trim().toLowerCase();
-	if (!topic) throw new Error("Learn topic must not be blank.");
-	if (redactMemorySecrets(topic) !== topic) throw new Error("Learn topic contains a credential.");
-	// HANSE: 19.4.8 keeps the bank's connection on the store worker; the upsert opens its own once the worker has the file
-	const memory = target.memory;
-	await memory.opened();
-	if (!memory.dbPath) throw new Error("Mnemopi bank has no database file.");
-	const { Database } = await import("bun:sqlite");
-	const db = new Database(memory.dbPath, { readwrite: true, create: false });
-	let updated: { id: string; revision: number } | undefined;
-	try {
-		db.exec("PRAGMA busy_timeout=5000");
-		// HANSE: learn keeps bounded topic kind history
-		updated = db.transaction(() => {
-			const existing = db.query(
-				"SELECT id, timestamp, metadata_json FROM working_memory WHERE json_extract(metadata_json, '$.topic_key') = ? ORDER BY timestamp DESC, id DESC LIMIT 1",
-			).get(topic) as { id: string; timestamp: string; metadata_json: string } | null;
-			if (!existing) return undefined;
-			// HANSE: learn topic evidence is stored with the topic row
-			const content = redactMemorySecrets(params.memory);
-			const stored = JSON.parse(existing.metadata_json);
-			const revision = (Number(stored.revision) || 1) + 1;
-			const wallTime = Date.now();
-			const cutoff = wallTime + 24 * 60 * 60 * 1000;
-			const cutoffIso = new Date(cutoff).toISOString();
-			const usable = (value: number) => Number.isFinite(value) && value <= cutoff ? value : -Infinity;
-			const since = Number.isFinite(usable(topicTimestampMs(stored.kind_since))) ? stored.kind_since : null;
-			// Filter each candidate before MAX so a corrupt outlier cannot hide a valid dependent.
-			const dependent = db.query(
-				"SELECT ROUND((MAX(day) - 2440587.5) * 86400000) AS ms FROM (" +
-				"SELECT MAX(julianday(timestamp)) AS day FROM facts WHERE source_msg_id = ? AND julianday(timestamp) <= julianday(?) " +
-				"UNION ALL SELECT MAX(julianday(timestamp)) FROM episodic_memory WHERE julianday(timestamp) <= julianday(?) " +
-				"AND instr(',' || summary_of || ',', ',' || ? || ',') > 0)",
-			).get(existing.id, cutoffIso, cutoffIso, existing.id) as { ms: number | null };
-			const now = new Date(Math.max(wallTime, usable(topicTimestampMs(existing.timestamp)) + 1, usable(dependent.ms ?? NaN) + 1)).toISOString();
-			if ((stored.kind ?? null) !== (evidence.kind ?? null)) {
-				const history = Array.isArray(stored.kind_history) ? stored.kind_history.slice(-7) : [];
-				stored.kind_history = [...history, { kind: stored.kind ?? null, start: since, end: now, changed_at: new Date(wallTime).toISOString() }];
-				stored.kind_since = now;
-			}
-			delete stored.kind;
-			delete stored.citations;
-			// HANSE: learn topic provenance keeps first and latest source
-			const firstSeen = stored.revision === 1 ? { first_context: stored.context ?? null, first_timestamp: existing.timestamp } : {};
-			const latest = { updated_session_id: state.sessionId, updated_cwd: state.session.sessionManager.getCwd(), updated_at: now };
-			const metadata = JSON.stringify({ ...firstSeen, ...stored, context: params.context == null ? null : redactMemorySecrets(params.context), topic_key: topic, revision, ...latest, ...learnEvidenceMetadata(evidence) });
-			// HANSE: learn topic keeps embedding when its input is unchanged
-			// 비교할 본문은 쓰기 lock 을 잡은(immediate) 같은 transaction 안에서 다시 읽는다. 바깥에서 읽은 값이면
-			// 그 사이 다른 프로세스가 바꾼 본문·벡터를 이 갱신이 그대로 남길 수 있다.
-			const current = db.query("SELECT content, embed_text FROM working_memory WHERE id = ?").get(existing.id) as { content: string; embed_text: string | null } | null;
-			if (current?.content === content && (current.embed_text == null || current.embed_text === content)) {
-				db.query("UPDATE working_memory SET timestamp = ?, metadata_json = ? WHERE id = ?").run(now, metadata, existing.id);
-			} else {
-				db.query("UPDATE working_memory SET content = ?, embed_text = NULL, timestamp = ?, metadata_json = ? WHERE id = ?").run(content, now, metadata, existing.id);
-				db.query("DELETE FROM memory_embeddings WHERE memory_id = ?").run(existing.id);
-			}
-			return { id: existing.id, revision };
-		}).immediate();
-	} finally {
-		db.close();
-	}
-	if (updated) return updated;
-	const revision = 1;
-	const id = await state.rememberScoped(params.memory, {
-		source: "coding-agent-learn", importance: 0.8,
-		metadata: { session_id: state.sessionId, cwd: state.session.sessionManager.getCwd(), context: params.context ?? null, tool: "learn", topic_key: topic, revision, kind_since: new Date().toISOString(), ...learnEvidenceMetadata(evidence) },
-		scope: "bank", extract: true, extractEntities: true, veracity: "tool", memoryType: "fact",
-	}, target);
-	return { id, revision };
-}
-
 export class LearnTool implements AgentTool<LearnSchema> {
 	readonly name = "learn";
 	/** A global lesson reaches every project's recall, so it needs the same approval as a file write. */
@@ -436,18 +353,30 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		}
 		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
+			const scope = params.scope ?? "project";
 			// Resolved before writing, so an unsupported scoping mode is not reported as a storage failure.
-			const target = params.scope === "global" ? state.getGlobalRetainTarget() : undefined;
+			if (scope === "global") state.assertGlobalScopeSupported();
+			const target = scope === "global" && !params.topic ? state.getGlobalRetainTarget() : undefined;
 			let memoryId: string | undefined;
-			let topicResult: Awaited<ReturnType<typeof upsertLearnTopic>> | undefined;
+			let topicResult: MnemopiTopicUpsertResult | undefined;
 			try {
-				topicResult = params.topic ? await upsertLearnTopic(state, params, target ?? state.getScopedRetainTarget(), evidence) : undefined;
-				memoryId = topicResult?.id ?? (await rememberToolFact(state, params.memory, { tool: "learn", importance: 0.8, context: params.context }, target, learnEvidenceMetadata(evidence)));
+				topicResult = params.topic
+					? await state.upsertTopic({
+							topic: params.topic,
+							memory: params.memory,
+							context: params.context,
+							sessionId: state.sessionId,
+							cwd: state.session?.sessionManager?.getCwd?.() ?? this.session.cwd,
+							scope,
+							evidence,
+						})
+					: undefined;
+				memoryId = topicResult?.id ?? (await rememberToolFact(state, params.memory, { tool: "learn", importance: 0.8, context: params.context }, target, topicEvidenceMetadata(evidence)));
 			} catch (error) {
 				throw new Error(`Mnemopi did not store the lesson: ${errorMessage(error)}`, { cause: error });
 			}
 			const memoryMessage = memoryId ? `Lesson stored (id: ${memoryId}${topicResult ? `, revision: ${topicResult.revision}` : ""})` : "Lesson stored";
-			return memoryId ? memoryMessage + await learnSimilarHint(state, target, params.memory, memoryId) : memoryMessage;
+			return memoryId ? memoryMessage + await learnSimilarHint(state, scope, params.memory, memoryId) : memoryMessage;
 		}
 		if (backend === "local") {
 			const result = await localBackend.save?.(

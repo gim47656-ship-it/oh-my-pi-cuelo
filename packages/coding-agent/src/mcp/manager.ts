@@ -281,6 +281,14 @@ export interface MCPDeferredServer {
 	cachedTools: Array<{ name: string; description?: string }>;
 }
 
+/**
+ * Public metadata of a server config that may cross worker threads: the transport only.
+ * Headers, env, arguments, URLs and credentials stay on main.
+ */
+export interface MCPPublicServerConfig {
+	type?: "stdio" | "http" | "sse";
+}
+
 /** Handles an MCP `WWW-Authenticate` challenge and returns refreshed config. */
 export type MCPAuthHandler = (serverName: string, challenge: MCPAuthChallenge) => Promise<MCPServerConfig | undefined>;
 
@@ -338,6 +346,14 @@ export interface MCPManagerApi {
 	addToolsChangedListener(listener: () => void): () => void;
 	/** Subscribe to every server notification frame; returns an unsubscribe fn. */
 	addNotificationListener(listener: (serverName: string, method: string, params: unknown) => void): () => void;
+	/** Connection status of one server. */
+	getConnectionStatus(name: string): "connected" | "connecting" | "disconnected";
+	/** Deferred candidates after discovery settles; public metadata only. */
+	getDeferredServers(): Promise<MCPDeferredServer[]>;
+	/** Wait for one server's connection attempt to settle; no connection object crosses threads. */
+	waitForConnection(name: string): Promise<unknown>;
+	/** Public config metadata of one server: transport only, never headers, env, arguments, URL, or credentials. */
+	getServerConfig(name: string): MCPPublicServerConfig | undefined;
 	/** Names of currently connected servers. */
 	getConnectedServers(): string[];
 	/** Cached resources/templates of one server. */
@@ -1822,6 +1838,13 @@ export class MCPManager implements MCPManagerApi {
 	 * Wait for a connection to complete (or fail).
 	 */
 	async waitForConnection(name: string): Promise<MCPServerConnection> {
+		// The transport opens before tools/list finishes. An eval caller needs the published tools.
+		const loading = this.#pendingToolLoads.get(name);
+		if (loading) {
+			const { connection } = await loading;
+			if (this.#connections.get(name) !== connection) throw new Error(this.#describeNotConnected(name));
+			return connection;
+		}
 		const connection = this.#connections.get(name);
 		if (connection) return connection;
 		const pending = this.#pendingConnections.get(name);

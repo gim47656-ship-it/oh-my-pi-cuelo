@@ -548,8 +548,10 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 		}
 		case "depend": {
 			// CUELO: todo dependencies. `after` replaces the task's prerequisites; [] clears them.
-			const hit = resolveTaskOrError(phases, entry.task, errors);
-			if (!hit) return phases;
+			const contents = todoTaskTargets(phases, entry.task);
+			const hits = resolveTasksOrError(phases, contents, errors);
+			if (!hits.length || hits.length !== contents.length) return phases;
+			const targets = new Set(contents);
 			if (!entry.after) {
 				errors.push("depend requires after (prerequisite task contents; [] clears)");
 				return phases;
@@ -557,16 +559,16 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 			const after = [...new Set(entry.after)];
 			const before = errors.length;
 			for (const content of after) {
-				if (content === hit.task.content) errors.push(`Task "${content}" cannot depend on itself`);
+				if (targets.has(content)) errors.push(`Task "${content}" cannot depend on itself`);
 				else if (!findTaskByContent(phases, content)) errors.push(`Prerequisite "${content}" not found`);
 			}
 			if (errors.length > before) return phases;
-			// A cycle would leave every task in it waiting forever: walking prerequisites from `after` must not reach this task.
+			// Every target gets the same prerequisites. Reaching any target closes a cycle.
 			const seen = new Set<string>();
 			const stack = [...after];
 			while (stack.length > 0) {
 				const content = stack.pop() as string;
-				if (content === hit.task.content) {
+				if (targets.has(content)) {
 					errors.push(`Dependency cycle: "${content}" would wait on itself`);
 					return phases;
 				}
@@ -574,10 +576,11 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 				seen.add(content);
 				stack.push(...(findTaskByContent(phases, content)?.task.dependsOn ?? []));
 			}
-			if (after.length > 0) hit.task.dependsOn = after;
-			else delete hit.task.dependsOn;
-			// A task that now waits is no longer the work in hand; normalization picks the next ready one.
-			if (hit.task.status === "in_progress" && unmetTodoDependencies(hit.task, phases).length > 0) hit.task.status = "pending";
+			for (const { task } of hits) {
+				if (after.length > 0) task.dependsOn = [...after];
+				else delete task.dependsOn;
+				if (task.status === "in_progress" && unmetTodoDependencies(task, phases).length > 0) task.status = "pending";
+			}
 			return phases;
 		}
 		case "rm":

@@ -65,6 +65,27 @@ const layout = (phases: TodoPhase[] | undefined) =>
 	phases?.map(phase => [phase.name, phase.tasks.map(task => task.content)]);
 const pending = (content: string): TodoItem => ({ content, status: "pending" });
 
+it("sets and clears dependencies for multiple tasks without partially applying invalid batches", async () => {
+	const { run, session } = await init({ work: ["a", "b", "c", "d"] });
+	const tasks = () => session.getTodoPhases?.()[0].tasks;
+	await run({ op: "depend", task: ["a", "b"], after: ["c"] });
+	expect(tasks()?.map(task => task.dependsOn)).toEqual([["c"], ["c"], undefined, undefined]);
+	expect(tasks()?.[2].status).toBe("in_progress");
+	await run({ op: "depend", task: "c", after: ["d"] });
+	const before = structuredClone(tasks());
+	for (const [task, after] of [
+		[["b", "missing"], ["d"]],
+		[["b", "c"], ["missing"]],
+		[["b", "c"], ["c"]],
+		[["b", "d"], ["a"]],
+	]) {
+		expect((await run({ op: "depend", task, after })).isError).toBe(true);
+		expect(tasks()).toEqual(before);
+	}
+	await run({ op: "depend", task: ["a", "b"], after: [] });
+	expect(tasks()?.map(task => task.dependsOn)).toEqual([undefined, undefined, ["d"], undefined]);
+});
+
 const DARK = loadThemeSync("dark");
 
 /** A todo call's transcript card on a 120-column terminal (clock at 0; `tick` advances the strike). */

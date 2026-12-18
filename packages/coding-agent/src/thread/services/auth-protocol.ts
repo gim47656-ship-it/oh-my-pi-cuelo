@@ -167,6 +167,7 @@ export type AuthStorageProtocol = {
 	"credentials.get": RpcMethod<[provider: string], AuthCredential | undefined>;
 	"credentials.all": RpcMethod<[], AuthStorageData>;
 	"credentials.list": RpcMethod<[provider?: string], StoredAuthCredential[]>;
+	"credentials.oauthSeatIds": RpcMethod<[provider: string], number[]>;
 	"credentials.has": RpcMethod<[provider: string], boolean>;
 	"credentials.hasOAuth": RpcMethod<[provider: string], boolean>;
 	"credentials.hasSubscription": RpcMethod<[provider: string], boolean>;
@@ -234,9 +235,10 @@ export type AuthStorageProtocol = {
 	>;
 
 	"sessions.pin": RpcMethod<
-		[provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }],
+		[provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number; exactLabel?: string }],
 		boolean
 	>;
+	"sessions.exactLabel": RpcMethod<[provider: string, sessionId: string | undefined], string | undefined>;
 	"sessions.inherit": RpcMethod<
 		[sourceSessionId: string, targetSessionId: string, include: InheritTable | undefined],
 		number

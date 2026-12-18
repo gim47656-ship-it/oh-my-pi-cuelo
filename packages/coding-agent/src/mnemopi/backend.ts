@@ -35,6 +35,7 @@ import {
 	truncateApproxTokens,
 } from "./config";
 import { embeddingFailureNotifier } from "./embedding-notice";
+import type { MnemopiBank } from "./bank";
 import { loadMnemopi, loadMnemopiCore, requireMnemopiCore } from "./module";
 import {
 	getMnemopiScopedBanks,
@@ -49,7 +50,7 @@ import {
 } from "./state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit } from "./settings";
+import { cfgMnemopiInjectionTokenLimit } from "./settings";
 
 // `/diagnose` is the only user of this subpath; load it lazily alongside the
 // loaders in ./module to keep mnemopi off the CLI startup module graph.
@@ -362,11 +363,15 @@ async function collectBankStats(agentDir: string, session: AgentSession | undefi
 	if (state) return state.getScopedStats();
 	if (!session) return [];
 	const config = loadMnemopiConfig(session.settings, agentDir);
-	const owned = getMnemopiScopedBanks(config).filter(bank => existsSync(resolveBankDbPath(config, bank))).map(bank => ({
-		bank,
-		memory: openBank(config, bank, { reconcile: false }),
-	}));
+	const banks = getMnemopiScopedBanks(config);
+	const dbPaths = getMnemopiScopedDbPaths(config);
+	const owned: Array<{ bank: string; memory: MnemopiBank }> = [];
 	try {
+		for (const [index, bank] of banks.entries()) {
+			const dbPath = dbPaths[index];
+			if (dbPath === undefined || !existsSync(dbPath)) continue;
+			owned.push({ bank, memory: openBank(config, bank, { reconcile: false }) });
+		}
 		return await Promise.all(owned.map(async ({ bank, memory }) => ({ bank, stats: await memory.getStats() })));
 	} finally {
 		await Promise.allSettled(owned.map(({ memory }) => memory.close()));

@@ -38,6 +38,7 @@ import {
 	type MCPToolGrant,
 	type MCPToolScope,
 } from "../../mcp/manager";
+import { publicServerConfig, waitForServerReady } from "../../mcp/server-scope";
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { ExecutorOptions } from "../../task/executor";
 import { isMainThread } from "../identity";
@@ -398,6 +399,10 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 				),
 			),
 		connectedServers: manager => manager.getConnectedServers(),
+		connectionStatus: (manager, name) => manager.getConnectionStatus(name),
+		deferredServers: manager => manager.getDeferredServers(),
+		serverConfig: publicServerConfig,
+		waitForConnection: waitForServerReady,
 		serverResources: (manager, name) => manager.getServerResources(name),
 		ensureServerResources: (manager, name) => manager.ensureServerResources(name),
 		waitForPendingConnections: manager => manager.waitForPendingConnections(),

@@ -207,6 +207,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.get": (storage, provider) => storage.credentials.get(provider),
 		"credentials.all": storage => storage.credentials.all(),
 		"credentials.list": (storage, provider) => storage.credentials.list(provider),
+		"credentials.oauthSeatIds": (storage, provider) => storage.credentials.oauthSeatIds(provider),
 		"credentials.has": (storage, provider) => storage.credentials.has(provider),
 		"credentials.hasOAuth": (storage, provider) => storage.credentials.hasOAuth(provider),
 		"credentials.hasSubscription": (storage, provider) => storage.credentials.hasSubscription(provider),
@@ -251,6 +252,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 
 		"sessions.pin": (storage, provider, sessionId, credentialId, options) =>
 			storage.sessions.pin(provider, sessionId, credentialId, options),
+		"sessions.exactLabel": (storage, provider, sessionId) => storage.sessions.exactLabel(provider, sessionId),
 		"sessions.inherit": (storage, source, target, table) =>
 			storage.sessions.inherit(
 				source,
