@@ -1,7 +1,7 @@
 import type { Context, DeveloperMessage, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { isPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getSupportedEfforts, supportsCodexPersistent } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import persistentTemplate from "../prompts/system/persistent-thinking.md" with { type: "text" };
 
@@ -28,6 +28,21 @@ export class PersistentThinking {
 	#sessionId?: string;
 	#startedAt?: number;
 	#renewedAt?: number;
+	#submission?: { modelId: string; deadline: number; binding?: { sessionId?: string } };
+
+	begin(model: Model, now = Date.now()): (() => void) | undefined {
+		if (!this.options.root || !supportsCodexPersistent(model)) return;
+		const seconds = Math.min(86_400, model.persistentTurnBudget?.budgetSeconds ?? 86_400);
+		const deadline = Math.min(now + seconds * 1000, this.options.deadline ?? Infinity);
+		if (!(deadline > now)) return;
+		const submission = { modelId: model.id, deadline };
+		this.#submission = submission;
+		return () => { if (this.#submission === submission) this.userInput(); };
+	}
+
+	userInput(): void {
+		this.#submission = undefined;
+	}
 
 	constructor(private readonly options: { root: boolean; deadline?: number }) {}
 
@@ -40,6 +55,19 @@ export class PersistentThinking {
 		now?: number,
 	): Context {
 		const controls = this.#controls;
+		const submission = this.#submission;
+		if (submission) {
+			now ??= Date.now();
+			if (now >= submission.deadline || request.forceReasoningOff || !supportsCodexPersistent(model) ||
+				model.id !== submission.modelId || (submission.binding && submission.binding.sessionId !== request.sessionId)) {
+				this.userInput();
+			} else {
+				submission.binding ??= { sessionId: request.sessionId };
+				request.reasoning = Effort.Persistent;
+				request.disableReasoning = false;
+				request.minimizeEffort = false;
+			}
+		}
 		const active = request.reasoning === Effort.Persistent && !request.disableReasoning && !request.forceReasoningOff;
 		if (!active && !controls.length) return context;
 		if (this.#sessionId !== request.sessionId) {
@@ -76,7 +104,7 @@ export class PersistentThinking {
 			if (refreshIntervalSeconds && now - (this.#renewedAt ?? start) >= refreshIntervalSeconds * 1000) {
 				this.#renewedAt = now;
 			}
-			deadline = Math.min((this.#renewedAt ?? start) + budgetSeconds * 1000, this.options.deadline ?? Infinity);
+			deadline = Math.min((this.#renewedAt ?? start) + budgetSeconds * 1000, this.#submission?.deadline ?? this.options.deadline ?? Infinity);
 		}
 		const changed = active !== last?.active;
 		const budgetChanged = active && (newTurn || deadline !== last?.deadline);

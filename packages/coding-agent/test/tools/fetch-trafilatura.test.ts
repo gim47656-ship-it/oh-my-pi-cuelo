@@ -5,8 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { fetchReadUrl } from "@oh-my-pi/pi-coding-agent/tools/fetch";
-import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { GITLAB_HOST_ENV_VARS, gitlab, resolveGitlabApiToken } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
+import { GITLAB_HOST_ENV_VARS, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import * as reader from "@oh-my-pi/pi-coding-agent/web/read";
 import * as scraperUtils from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -281,100 +280,22 @@ describe("URL site handlers use their session settings", () => {
 		}
 		const gitlabCredential = (readUrlSpy: ReturnType<typeof stubReader>) =>
 			readUrlSpy.mock.calls[0]?.[1]?.siteCredentials?.find(credential => credential.site === "gitlab");
-		it("sends glab's login token to the GitLab handler", async () => {
+		it("does not look up a glab login for a URL read", async () => {
 			clearTokenEnv();
 			const readUrlSpy = stubReader();
-			const calls = stubGlab({
-				token: "glab-token",
-				oauth2_expiry_date: new Date(Date.now() + 3_600_000).toISOString(),
-			});
-
+			const calls = stubGlab({ token: "glab-token" });
 			await fetchReadUrl(session(), { path: MR });
-
-			expect(gitlabCredential(readUrlSpy)).toEqual({ site: "gitlab", token: "glab-token" });
-			expect(calls.some(call => call.args[0] === "api")).toBe(false);
-		});
-
-		it("hands out glab's renewed token after refreshing an expired login", async () => {
-			clearTokenEnv();
-			const readUrlSpy = stubReader();
-			stubGlab({ token: "old", oauth2_expiry_date: new Date(Date.now() - 1_000).toISOString() }, "refreshed");
-
-			await fetchReadUrl(session(), { path: MR });
-
-			expect(gitlabCredential(readUrlSpy)?.token).toBe("refreshed");
-		});
-
-		it("reads without credentials when glab fails, instead of failing the read", async () => {
-			clearTokenEnv();
-			const readUrlSpy = stubReader();
-			vi.spyOn(gitlab, "available").mockReturnValue(true);
-			vi.spyOn(gitlab, "run").mockRejectedValue(new Error("keyring unavailable"));
-
-			await fetchReadUrl(session(), { path: MR });
-
-			expect(readUrlSpy).toHaveBeenCalledTimes(1);
 			expect(gitlabCredential(readUrlSpy)).toBeUndefined();
+			expect(calls).toEqual([]);
 		});
-
-		it("stops waiting for glab after the read budget and goes out unauthenticated", async () => {
-			clearTokenEnv();
-			const release = Promise.withResolvers<void>();
-			stubGlab(
-				{ token: "late", oauth2_expiry_date: new Date(Date.now() - 1_000).toISOString() },
-				"late",
-				() => release.promise,
-			);
-
-			try {
-				expect(await resolveGitlabApiToken("gitlab.com", { timeoutMs: 20 })).toBeUndefined();
-			} finally {
-				release.resolve();
-			}
-		});
-
-		it("lets an in-progress glab refresh finish when the caller cancels, and shares it with the next read", async () => {
-			clearTokenEnv();
-			const release = Promise.withResolvers<void>();
-			const calls = stubGlab(
-				{ token: "old", oauth2_expiry_date: new Date(Date.now() - 1_000).toISOString() },
-				"refreshed",
-				() => release.promise,
-			);
-			const controller = new AbortController();
-
-			const cancelled = resolveGitlabApiToken("gitlab.com", { signal: controller.signal, timeoutMs: 5_000 });
-			await Bun.sleep(10);
-			controller.abort();
-			await expect(cancelled).rejects.toBeInstanceOf(ToolAbortError);
-
-			const next = resolveGitlabApiToken("gitlab.com", { timeoutMs: 5_000 });
-			release.resolve();
-			expect(await next).toBe("refreshed");
-			const refreshes = calls.filter(call => call.args[0] === "api");
-			expect(refreshes).toHaveLength(1);
-			expect(refreshes[0]?.signal).toBeUndefined();
-		});
-
-		it("keeps a token for another configured GitLab host away from gitlab.com", async () => {
-			process.env.GITLAB_TOKEN = "corp-token";
-			process.env.GITLAB_HOST = "gitlab.corp.example";
-			const readUrlSpy = stubReader();
-			stubGlab({ token: "glab-token" });
-
-			await fetchReadUrl(session(), { path: MR });
-
-			expect(gitlabCredential(readUrlSpy)?.token).toBe("glab-token");
-		});
-
-		it("prefers a GitLab token env var and never runs glab for it", async () => {
+		it("does not send an ambient GitLab token", async () => {
 			process.env.GITLAB_TOKEN = "env-token";
 			const readUrlSpy = stubReader();
 			const calls = stubGlab({ token: "glab-token" });
 
 			await fetchReadUrl(session(), { path: MR });
 
-			expect(gitlabCredential(readUrlSpy)?.token).toBe("env-token");
+			expect(gitlabCredential(readUrlSpy)).toBeUndefined();
 			expect(calls).toEqual([]);
 		});
 
@@ -395,7 +316,7 @@ describe("URL site handlers use their session settings", () => {
 			for (const [, options] of readUrlSpy.mock.calls) {
 				expect(options?.siteCredentials ?? []).not.toContainEqual(expect.objectContaining({ site: "gitlab" }));
 			}
-			expect(calls.filter(call => call.args.includes("token"))).toHaveLength(1);
+			expect(calls).toEqual([]);
 		});
 	});
 

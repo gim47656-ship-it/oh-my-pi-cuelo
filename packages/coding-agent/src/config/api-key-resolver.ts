@@ -6,6 +6,7 @@ import {
 	resolveAfterRotation,
 } from "@oh-my-pi/pi-ai/auth-retry";
 import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
@@ -33,7 +34,7 @@ export interface ApiKeyResolverRegistry {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<ApiKeyResolution>;
-	authStorage: Pick<AuthStorage, "limits">;
+	authStorage: Pick<AuthStorage, "limits"> & { readonly keys?: Pick<AuthStorage["keys"], "cueloWeeklyApiKeyFallback" | "cueloFallbackKeyRejected"> };
 	/**
 	 * Build an {@link ApiKeyResolver} implementing the central a/b/c auth-retry
 	 * policy: initial → resolve; step (b) → force-refresh same account; step (c)
@@ -76,6 +77,9 @@ export function createApiKeyResolver(
 		if (error === undefined) {
 			return resolveKey({ serviceTier });
 		}
+		// CUELO: Anthropic rejected the fallback key file's key for billing. That key is now parked, so resolving this
+		// same request again yields OAuth.
+		if (registry.authStorage.keys?.cueloFallbackKeyRejected?.(provider, previousKey, error)) return resolveKey({ serviceTier });
 		if (lastChance) {
 			// Account constraint (401 / usage / account-rate-limit): rotate to a
 			// sibling credential. We do NOT honor the failed account's retry-after
@@ -90,7 +94,13 @@ export function createApiKeyResolver(
 				signal,
 				apiKey: previousKey,
 			});
-			return resolveAfterRotation(rotation, error, () => resolveKey({ serviceTier }));
+			// CUELO: weekly fallback after upstream rotation resolution.
+			const resolved = await resolveAfterRotation(rotation, error, () => resolveKey({ serviceTier }));
+			const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+			if (resolved === undefined && !rotation.switched && (AIError.isUsageLimit(error) || AIError.isUsageLimitOutcome(AIError.status(error), message))) {
+				return registry.authStorage.keys?.cueloWeeklyApiKeyFallback?.(provider, sessionId, { baseUrl, modelId, signal });
+			}
+			return resolved;
 		}
 		return resolveKey({
 			forceRefresh: true,

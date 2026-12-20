@@ -35,6 +35,7 @@ export const stateDefs = {
 		status: "TodoStatus",
 		"details?": "string",
 		"notes?": "string[]",
+		"dependsOn?": "string[]",
 	},
 	TodoPhase: { name: "string", tasks: "TodoItem[]" },
 	ContextUsage: { tokens: "number.integer", contextWindow: "number.integer", percent: "number" },

@@ -244,6 +244,21 @@ describe("AgentLifecycleManager", () => {
 			expect(["Cap-Busy", "Cap-Owed"].every(isLive)).toBe(true);
 		});
 
+		it("keeps pending background work live without consuming a cap slot", async () => {
+			const pending = Object.assign(makeSessionStub().session, { hasPendingParkWork: true });
+			adoptIdle("Cap-Pending", 1, pending);
+			adoptIdle("Cap-Old", 1);
+			adoptIdle("Cap-New", 1);
+			await flushAsync();
+			expect(registry.get("Cap-Old")?.status).toBe("parked");
+			expect(["Cap-Pending", "Cap-New"].every(isLive)).toBe(true);
+			await lifecycle.park("Cap-Pending");
+			expect(isLive("Cap-Pending")).toBe(true);
+			Object.assign(pending, { hasPendingParkWork: false });
+			await lifecycle.park("Cap-Pending");
+			expect(registry.get("Cap-Pending")?.status).toBe("parked");
+		});
+
 		it("a cap <= 0 never parks", async () => {
 			for (const id of ["Uncapped-A", "Uncapped-B", "Uncapped-C"]) adoptIdle(id, 0);
 			await flushAsync();
@@ -935,6 +950,29 @@ describe("AgentLifecycleManager", () => {
 			expect(revived.disposeCalls()).toBe(stage === "session" ? 1 : 0);
 		},
 	);
+
+	it("a scoped deadline cancels only the closing root's cleanup, not another root's revival", async () => {
+		const a = sub("A", { kind: "main", status: "running" });
+		sub("B", { kind: "main", status: "running" });
+		sub("A-child", { parentId: "A", status: "idle", session: makeSessionStub().session });
+		sub("B-child", { parentId: "B" });
+		const cleanup = Promise.withResolvers<void>();
+		lifecycle.adopt("A-child", {
+			idleTtlMs: 0,
+			onRelease: async signal => {
+				signal?.addEventListener("abort", () => cleanup.resolve(), { once: true });
+				await cleanup.promise;
+			},
+		});
+		const revived = makeSessionStub();
+		coldFactory(async () => async (_ref, signal) => {
+			signal?.throwIfAborted();
+			return revived.session;
+		});
+		await lifecycle.dispose(Date.now(), a);
+		await cleanup.promise;
+		await expect(lifecycle.ensureLive("B-child")).resolves.toBe(revived.session);
+	});
 
 	it("a new top-level owner can cold-revive after the previous global lifecycle was disposed", async () => {
 		await lifecycle.dispose(Date.now());

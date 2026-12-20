@@ -26,6 +26,7 @@ export interface SessionSnapshot {
 
 export interface RunErrorPayload {
 	name?: string;
+	scriptError?: true;
 	message: string;
 	stack?: string;
 	isAbort?: boolean;
