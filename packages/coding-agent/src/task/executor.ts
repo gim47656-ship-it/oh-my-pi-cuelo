@@ -6941,9 +6941,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelRegistry,
 					getApiKey: options.getApiKey,
 					credentialSourceSessionId: options.credentialSourceSessionId,
-				// A plain maker picks its own Anthropic account; a character summon re-pins its exact one.
+				// A plain child picks its own account; a character summon re-pins its exact one.
 				credentialInheritSkipProviders:
-					agent.name === "maker" && !/\[character-summon\s/u.test(task) ? ["anthropic"] : undefined,
+					!/\[character-summon\s/u.test(task) ? ["anthropic", "openai-codex"] : undefined,
 					oauthAccountPools: options.oauthAccountPools,
 					backgroundLifecycle: options.backgroundLifecycle,
 					strictJobScope: pendingJobs?.mode !== "handoff",

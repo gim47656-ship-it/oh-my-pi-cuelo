@@ -795,6 +795,17 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
+export function releaseAfterRewrite(host: Pick<SessionMaintenanceHost, "modelRegistry" | "sessionId">, data?: Record<string, unknown>, codexRemote = false): void {
+	const sessions = host.modelRegistry.authStorage.sessions;
+	const id = host.sessionId();
+	if (!codexRemote && !data?.openaiRemoteCompaction && !data?.openAiRemoteCompaction) {
+		sessions.releaseAutomatic?.("openai-codex", id);
+	}
+	if (!isRecord(data?.anthropicCompaction) || !data.anthropicCompaction.encryptedContent) {
+		sessions.releaseAutomatic?.("anthropic", id);
+	}
+}
+
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
@@ -1199,6 +1210,7 @@ export class SessionMaintenance {
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		releaseAfterRewrite(this.#host, getLatestCompactionEntry(manager.getBranchView())?.preserveData);
 		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
 		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
 		return result;
@@ -3417,6 +3429,7 @@ export class SessionMaintenance {
 		} else {
 			this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		}
+		releaseAfterRewrite(this.#host, args.preserveData, !!args.codexCompaction);
 		const savedCompactionEntry = newEntries.find(e => e.type === "compaction" && e.id === entryId) as
 			| CompactionEntry
 			| undefined;

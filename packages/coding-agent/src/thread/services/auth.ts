@@ -275,6 +275,9 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		},
 		"sessions.permits": (storage, provider, sessionId, credentialId) =>
 			storage.sessions.permits(provider, sessionId, credentialId),
+		"sessions.isRestricted": (storage, provider, sessionId) => storage.sessions.isRestricted(provider, sessionId),
+		"sessions.isExplicit": (storage, provider, sessionId) => storage.sessions.isExplicit(provider, sessionId),
+		"sessions.releaseAutomatic": (storage, provider, sessionId) => storage.sessions.releaseAutomatic?.(provider, sessionId) ?? false,
 		"sessions.release": (storage, provider, sessionId) => storage.sessions.release(provider, sessionId),
 
 		"usage.reports": (storage, options) =>

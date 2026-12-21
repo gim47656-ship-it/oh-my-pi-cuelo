@@ -1070,7 +1070,7 @@ function findClaudeSecondaryLimit(
 
 export const claudeRankingStrategy: CredentialRankingStrategy = {
 	healsGlobalBlocks: true,
-	// CUELO: no idle expiry for the serving Anthropic account.
+	stickyWarmMs: 60 * 60_000,
 	// Anthropic realizes `priority` as fast mode, which is an account entitlement.
 	tierGate(context) {
 		return context.serviceTier === "priority" ? claudeFastModeGate : undefined;

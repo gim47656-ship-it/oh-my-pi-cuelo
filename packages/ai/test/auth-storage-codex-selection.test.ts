@@ -20,6 +20,7 @@ import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
+import type { SessionAffinity } from "../src/auth/affinity";
 import { OAuthRefresher } from "../src/auth/refresh";
 import { removeWithRetries } from "../../utils/src/temp";
 
@@ -310,7 +311,8 @@ function claudePool(accounts: Record<string, ClaudeUsage>): Promise<Record<strin
 	return addAccounts(Object.keys(accounts), "anthropic");
 }
 
-// Each sampling run uses fresh session ids so earlier runs' sticky pins do not leak in.
+// Each sampling run uses fresh session ids and releases each automatic pin after its
+// pick, so recent-session load never feeds back into later deterministic samples.
 let selectionRuns = 0;
 type SelectionOptions = { provider?: string; samples?: number; modelId?: string; storage?: AuthStorage };
 
@@ -323,11 +325,9 @@ async function selectionCounts({
 	const counts = new Map<string, number>();
 	const run = ++selectionRuns;
 	for (let index = 0; index < samples; index += 1) {
-		const apiKey = await storage.keys.get(
-			provider,
-			`rank-${run}-${index}`,
-			modelId === undefined ? undefined : { modelId },
-		);
+		const sessionId = `rank-${run}-${index}`;
+		const apiKey = await storage.keys.get(provider, sessionId, modelId === undefined ? undefined : { modelId });
+		storage.sessions.releaseAutomatic?.(provider, sessionId);
 		if (apiKey) counts.set(apiKey, (counts.get(apiKey) ?? 0) + 1);
 	}
 	return counts;
@@ -370,6 +370,15 @@ function staleBlocks(): void {
 	store.cleanExpiredCredentialBlocks(Date.now() + STALE_BLOCK_GUARD_MS);
 }
 
+/**
+ * Adds a Codex account, then publishes an ordinary-pin reset directly. Logins
+ * keep session pins, so the reset generation is exercised at its own layer.
+ */
+async function addAndResetCodex(storage: AuthStorage, accountId: string): Promise<void> {
+	await storage.credentials.upsert(CODEX, oauth(accountId));
+	(storage.sessions as SessionAffinity).clearProvider(CODEX);
+}
+
 function mockClock(): { advance(offsetMs: number): void } {
 	const base = Date.now();
 	let offset = 0;
@@ -402,6 +411,81 @@ afterEach(async () => {
 	}
 });
 
+describe("pace ranking load distribution", () => {
+	/** Two accounts whose weekly windows just started, so pace slack is minus weekly used. */
+	async function pacePool(provider: string, aWeekly: number, bWeekly: number): Promise<void> {
+		for (const [accountId, weekly] of [
+			["acct-a", aWeekly],
+			["acct-b", bWeekly],
+		] as const) {
+			usageByAccount.set(
+				accountId,
+				provider === CODEX
+					? codexReport(accountId, [0.2, HOUR_MS], [weekly, WEEK_MS])
+					: claudeReport(accountId, [
+							[0.2, 4 * HOUR_MS],
+							[weekly, WEEK_MS],
+						]),
+			);
+		}
+		await addAccounts(["acct-a", "acct-b"], provider);
+	}
+
+	test.each([CODEX, "anthropic"])(
+		"%s spreads concurrent sessions once recent load outweighs the pace gap, and load expires after 5 minutes",
+		async provider => {
+			const clock = mockClock();
+			await pacePool(provider, 0.2, 0.3);
+			const picks: string[] = [];
+			for (let index = 0; index < 5; index += 1) {
+				picks.push((await authStorage.keys.get(provider, `load-${index}`)) ?? "none");
+			}
+			// Slack gap 0.10 against 0.04 per recent session: three sessions before b takes one.
+			expect(picks).toEqual(["api-acct-a", "api-acct-a", "api-acct-a", "api-acct-b", "api-acct-a"]);
+
+			clock.advance(5 * MIN);
+			await authStorage.usage.invalidate(provider);
+			expect(await authStorage.keys.get(provider, "load-after-window")).toBe("api-acct-a");
+		},
+	);
+
+	test.each([CODEX, "anthropic"])("%s counts in-flight selections as load", async provider => {
+		await pacePool(provider, 0.25, 0.25);
+		const picks = await Promise.all([
+			authStorage.keys.get(provider, undefined),
+			authStorage.keys.get(provider, undefined),
+		]);
+		expect(picks.sort()).toEqual(["api-acct-a", "api-acct-b"]);
+	});
+
+	test.each([undefined, "character"])("reserves an idle pinned account during refresh (label: %s)", async exactLabel => {
+		const clock = mockClock();
+		const ids = await codexPool({
+			a: [[0.2, HOUR_MS], [0.25, WEEK_MS]],
+			b: [[0.2, HOUR_MS], [0.25, WEEK_MS]],
+		});
+		expect(authStorage.sessions.pin(CODEX, "pinned", ids.a, { exactLabel })).toBe(true);
+		clock.advance(6 * MIN);
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		vi.spyOn(OAuthRefresher.prototype, "refresh").mockImplementationOnce(async (_provider, credential) => {
+			started.resolve();
+			await finish.promise;
+			return { ...credential, expires: Date.now() + WEEK_MS };
+		});
+		const pinned = authStorage.keys.get(CODEX, "pinned", { forceRefresh: true });
+		await started.promise;
+		try {
+			expect(await selectedAccount("fresh")).toBe("b");
+		} finally {
+			finish.resolve();
+			await pinned;
+		}
+		clock.advance(12 * MIN);
+		expect(await selectedAccount("later")).toBe("a");
+	});
+});
+
 describe("AuthStorage codex oauth ranking", () => {
 	test("prefers near-reset weekly account over lower-used far-reset account", async () => {
 		await codexPool({
@@ -417,7 +501,7 @@ describe("AuthStorage codex oauth ranking", () => {
 		await expectPrefers("acct-near", ["acct-far"]);
 	});
 
-	test("account priority overrides reset-aware ranking and ignores policies for absent accounts", async () => {
+	test("weekly pace outranks account priority, priority breaks pace ties, and absent-account policies stay inert", async () => {
 		makeStorage({
 			accountPolicies: [
 				{ provider: CODEX, account: { email: "revoked@example.com" }, priority: 1000 },
@@ -435,6 +519,10 @@ describe("AuthStorage codex oauth ranking", () => {
 				[0.2, HOUR_MS],
 			],
 		});
+		await expectPrefers("acct-urgent", ["acct-preferred"]);
+
+		setCodexUsage("acct-urgent", [0.2, HOUR_MS], [0.8, 6 * DAY_MS]);
+		await authStorage.usage.invalidate(CODEX);
 		await expectPrefers("acct-preferred", ["acct-urgent"]);
 		expect(authStorage.oauth.policy(CODEX, { email: "revoked@example.com" })?.priority).toBe(1000);
 	});
@@ -475,9 +563,10 @@ describe("AuthStorage codex oauth ranking", () => {
 					[0.1, HOUR_MS],
 					[usedFraction, WEEK_MS],
 				],
+				// Drain trails protected's weekly pace, so only reserve can move sessions off protected.
 				"acct-drain": [
 					[0.1, HOUR_MS],
-					[0.5, WEEK_MS],
+					[0.8, WEEK_MS],
 				],
 			});
 
@@ -645,7 +734,7 @@ describe("AuthStorage codex oauth ranking", () => {
 		).toThrow("without surrounding whitespace");
 	});
 
-	test("keeps hot-window safety ahead of configured priority but not a failed usage fetch", async () => {
+	test("ranks measured cool, then measured hot, then a failed usage fetch ahead of configured priority", async () => {
 		makeStorage({
 			accountPolicies: [
 				{ provider: CODEX, account: { email: "hot@example.com" }, priority: 300 },
@@ -655,7 +744,8 @@ describe("AuthStorage codex oauth ranking", () => {
 		});
 		await codexPool({
 			"acct-hot": [
-				[0.9, HOUR_MS],
+				// Hot (>=85%) yet outside the default reserve.
+				[0.86, HOUR_MS],
 				[0.1, WEEK_MS],
 			],
 			"acct-unknown": null,
@@ -664,7 +754,11 @@ describe("AuthStorage codex oauth ranking", () => {
 				[0.5, WEEK_MS],
 			],
 		});
-		await expectPrefers("acct-unknown", ["acct-hot", "acct-safe"]);
+		await expectPrefers("acct-safe", ["acct-hot", "acct-unknown"]);
+
+		setCodexUsage("acct-safe", [0.2, HOUR_MS], [1, WEEK_MS]);
+		await authStorage.usage.invalidate(CODEX);
+		await expectPrefers("acct-hot", ["acct-unknown", "acct-safe"]);
 	});
 
 	test("prefers a measured account over a failed usage fetch at equal configured priority", async () => {
@@ -711,7 +805,7 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.05);
 	});
 
-	test("evicts an automatic warm pin only after confirming sibling reserve health", async () => {
+	test("keeps a warm automatic pin that drops into reserve until it idles past an hour", async () => {
 		makeStorage({ accountPolicies: [{ provider: CODEX, account: { accountId: "acct-protected" }, priority: 100 }] });
 		await addAccounts(["acct-protected", "acct-sibling"]);
 		const clock = mockClock();
@@ -722,43 +816,46 @@ describe("AuthStorage codex oauth ranking", () => {
 		setUsage(0.2, 0.2);
 		expect(await authStorage.keys.get(CODEX, "automatic-reserve-pin")).toBe("api-acct-protected");
 
-		// Protected enters reserve, but the sibling's health is unknown: keep the pin.
+		// A measured healthy sibling no longer evicts a warm automatic pin.
 		clock.advance(10 * MIN);
 		setUsage(0.95, 0.2);
-		usageByAccount.delete("acct-sibling");
 		await authStorage.usage.invalidate(CODEX);
 		expect(await authStorage.keys.get(CODEX, "automatic-reserve-pin")).toBe("api-acct-protected");
 
-		clock.advance(20 * MIN);
+		// An hour after its last use the pin is cold and the session re-ranks.
+		clock.advance(10 * MIN + HOUR_MS + MIN);
 		setUsage(0.95, 0.2);
 		await authStorage.usage.invalidate(CODEX);
 		expect(await authStorage.keys.get(CODEX, "automatic-reserve-pin")).toBe("api-acct-sibling");
 	});
 
-	test("keeps an automatic warm pin when the measured healthy sibling fails refresh preflight", async () => {
+	test("an idle re-rank passes over a measured sibling that fails refresh preflight", async () => {
 		const clock = mockClock();
-		makeStorage({ accountPolicies: [{ provider: CODEX, account: { accountId: "acct-protected" }, priority: 100 }] });
-		await addAccounts(["acct-protected", oauth("acct-measured", { expires: Date.now() + 5 * MIN }), "acct-unknown"]);
-		setCodexUsage("acct-protected", [0.2, HOUR_MS], [0.2, WEEK_MS]);
-		setCodexUsage("acct-measured", [0.2, HOUR_MS], [0.2, WEEK_MS]);
-		expect(await authStorage.keys.get(CODEX, "preflight-reserve-pin")).toBe("api-acct-protected");
+		await addAccounts(["acct-pinned", oauth("acct-measured", { expires: Date.now() + 5 * MIN }), "acct-unknown"]);
+		// Both primary meters must still be measured after the second idle hour.
+		const windows = { primaryWindow: WINDOW_5H };
+		setCodexUsage("acct-pinned", [0.2, FIVE_HOUR_MS], [0.2, WEEK_MS], windows);
+		setCodexUsage("acct-measured", [0.2, FIVE_HOUR_MS], [0.3, WEEK_MS], windows);
+		expect(await authStorage.keys.get(CODEX, "preflight-idle-pin")).toBe("api-acct-pinned");
 
-		clock.advance(10 * MIN);
-		setCodexUsage("acct-protected", [0.95, HOUR_MS], [0.95, WEEK_MS]);
+		// After an idle hour measured out-paces the pin, but its expired token fails to refresh.
+		clock.advance(HOUR_MS + MIN);
+		setCodexUsage("acct-pinned", [0.2, FIVE_HOUR_MS], [0.6, WEEK_MS], windows);
 		await authStorage.usage.invalidate(CODEX);
 		const refreshOAuthToken = vi
 			.spyOn(oauthUtils, "refreshOAuthToken")
 			.mockRejectedValue(new Error("temporary refresh failure"));
-		expect(await authStorage.keys.get(CODEX, "preflight-reserve-pin")).toBe("api-acct-protected");
+		expect(await authStorage.keys.get(CODEX, "preflight-idle-pin")).toBe("api-acct-pinned");
+		expect(refreshOAuthToken).toHaveBeenCalled();
 
-		clock.advance(20 * MIN);
+		clock.advance(2 * HOUR_MS + 2 * MIN);
 		refreshOAuthToken.mockImplementation(async (_provider, credential) => ({
 			...credential,
 			access: `refreshed-${credential.accountId}`,
 			expires: Date.now() + HOUR_MS,
 		}));
 		await authStorage.usage.invalidate(CODEX);
-		expect(await authStorage.keys.get(CODEX, "preflight-reserve-pin")).toBe("api-acct-measured");
+		expect(await authStorage.keys.get(CODEX, "preflight-idle-pin")).toBe("api-acct-measured");
 	});
 
 	test("keeps an explicit user pin authoritative over reserve", async () => {
@@ -777,7 +874,7 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(await authStorage.keys.get(CODEX, "explicit-reserve-pin")).toBe("api-acct-protected");
 	});
 
-	test("Codex login re-ranks automatic and manual sessions but preserves exact accounts across reload", async () => {
+	test("Codex login keeps automatic, manual and exact sessions across reload and serves fresh sessions by rank", async () => {
 		mockClock();
 		const options = { accountPolicies: [{ provider: CODEX, account: { accountId: "new" }, priority: 100 }] };
 		makeStorage(options);
@@ -802,19 +899,31 @@ describe("AuthStorage codex oauth ranking", () => {
 		}
 		for (const kind of ["live", "saved"]) {
 			if (kind === "saved") await makeStorage(options).credentials.reload();
-			expect(await selectedAccount(`${kind}-auto`)).toBe("new");
-			expect(await selectedAccount(`${kind}-manual`)).toBe("new");
+			expect(await selectedAccount(`${kind}-auto`)).toBe("original");
+			expect(await selectedAccount(`${kind}-manual`)).toBe("original");
+			expect(authStorage.sessions.sticky?.(CODEX, `${kind}-manual`)?.explicit).toBe(true);
 			expect(await selectedAccount(`${kind}-exact`)).toBe("original");
+			expect(await selectedAccount(`${kind}-fresh`)).toBe("new");
 		}
 	});
 
-	test("an in-flight Codex selection cannot restore a pin cleared by a peer login", async () => {
+	test("a peer login during an in-flight Codex selection keeps the manual pin, but a reset clears it", async () => {
 		const ids = await addAccounts(["original"]);
 		const session = "in-flight-reset";
 		expect(authStorage.sessions.pin(CODEX, session, ids.original)).toBe(true);
 		const peer = new AuthStorage(store);
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementationOnce(async () => {
 			await peer.credentials.upsert(CODEX, oauth("new"));
+			return { apiKey: "api-original", newCredentials: credential("original") };
+		});
+		expect(await selectedAccount(session)).toBe("original");
+		for (const storage of [authStorage, peer]) {
+			expect(storage.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.original);
+			expect(storage.sessions.sticky?.(CODEX, session)?.explicit).toBe(true);
+		}
+
+		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementationOnce(async () => {
+			await addAndResetCodex(peer, "later");
 			return { apiKey: "api-original", newCredentials: credential("original") };
 		});
 		expect(await selectedAccount(session)).toBe("original");
@@ -830,12 +939,12 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(authStorage.sessions.pin(CODEX, session, ids.original)).toBe(true);
 		expect(side.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.original);
 		expect(side.sessions.pin(CODEX, "character", ids.original, { exactLabel: "first" })).toBe(true);
-		await side.credentials.upsert(CODEX, oauth("local"));
+		await addAndResetCodex(side, "local");
 		expect(side.sessions.sticky?.(CODEX, session)).toBeUndefined();
 		expect(authStorage.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.original);
 		expect(side.sessions.pin(CODEX, session, ids.original)).toBe(true);
 		expect(side.sessions.sticky?.(CODEX, session)?.credentialId).toBe(ids.original);
-		await authStorage.credentials.upsert(CODEX, oauth("shared"));
+		await addAndResetCodex(authStorage, "shared");
 		expect(side.sessions.sticky?.(CODEX, session)).toBeUndefined();
 		expect(side.sessions.exactLabel(CODEX, "character")).toBe("first");
 	});
@@ -853,14 +962,14 @@ describe("AuthStorage codex oauth ranking", () => {
 		const ids = await addAccounts(["original"]);
 		expect(await selectedAccount("before")).toBe("original");
 		const outage = interruptCodexReads();
-		await authStorage.credentials.upsert(CODEX, oauth("new"));
+		await addAndResetCodex(authStorage, "new");
 		outage.mockRestore();
 
 		const peer = new AuthStorage(store);
 		await peer.credentials.reload();
 		expect(peer.sessions.pin(CODEX, "cold", ids.original)).toBe(true);
 		expect(peer.sessions.pin(CODEX, "exact", ids.original, { exactLabel: "first" })).toBe(true);
-		await peer.credentials.upsert(CODEX, oauth("last"));
+		await addAndResetCodex(peer, "last");
 		await authStorage.credentials.reload();
 		expect(authStorage.sessions.sticky?.(CODEX, "cold")).toBeUndefined();
 		expect(await selectedAccount("cold")).toBe("new");
@@ -879,16 +988,45 @@ describe("AuthStorage codex oauth ranking", () => {
 		const side = new AuthStorage(store, { persistSessionPins: false });
 		await side.credentials.reload();
 		const outage = interruptCodexReads();
-		await side.credentials.upsert(CODEX, oauth("local"));
+		await addAndResetCodex(side, "local");
 		expect(side.sessions.pin(CODEX, "live", ids.original)).toBe(true);
 		expect(side.sessions.pin(CODEX, "exact", ids.original, { exactLabel: "first" })).toBe(true);
 		outage.mockRestore();
-		if (peerReset) await authStorage.credentials.upsert(CODEX, oauth("peer"));
+		if (peerReset) await addAndResetCodex(authStorage, "peer");
 		expect(side.sessions.sticky?.(CODEX, "live")).toBeUndefined();
 		expect(side.sessions.sticky?.(CODEX, "saved")).toBeUndefined();
 		expect(side.sessions.exactLabel(CODEX, "exact")).toBe("first");
 		expect(side.sessions.pin(CODEX, "live", ids.original)).toBe(true);
 		expect(side.sessions.sticky?.(CODEX, "live")?.credentialId).toBe(ids.original);
+	});
+
+	test("a cold Anthropic character pin survives a stale session restore", async () => {
+		const ids = await addAccounts(["first", "second"], "anthropic");
+		expect(authStorage.sessions.pin("anthropic", "cold", ids.first, { exactLabel: "first" })).toBe(true);
+		await makeStorage().credentials.reload();
+		expect(authStorage.sessions.pin("anthropic", "cold", ids.second, { restoredAtMs: Date.now() })).toBe(false);
+		expect(authStorage.sessions.exactLabel("anthropic", "cold")).toBe("first");
+		expect(await authStorage.keys.get("anthropic", "cold")).toBe("api-first");
+	});
+
+	test("an unreadable Anthropic pin cannot route to a sibling", async () => {
+		const ids = await addAccounts(["first", "second"], "anthropic");
+		expect(authStorage.sessions.pin("anthropic", "cold", ids.second)).toBe(true);
+		await makeStorage().credentials.reload();
+		const outage = interruptCodexReads("session:sticky:anthropic:cold");
+		expect(() => authStorage.sessions.isExplicit("anthropic", "cold")).toThrow(/Cannot verify/);
+		await expect(authStorage.keys.get("anthropic", "cold")).rejects.toThrow(/Cannot verify/);
+		await expect(authStorage.oauth.access("anthropic", "cold")).rejects.toThrow(/Cannot verify/);
+		outage.mockRestore();
+		expect(await authStorage.keys.get("anthropic", "cold")).toBe("api-second");
+	});
+
+	test("a removed Anthropic manual pin forbids sibling and static key fallback", async () => {
+		const ids = await addAccounts(["first", "second", { type: "api_key", key: "static-test" }], "anthropic");
+		expect(authStorage.sessions.pin("anthropic", "removed", ids.first)).toBe(true);
+		await authStorage.credentials.removeById("anthropic", ids.first);
+		await expect(authStorage.keys.get("anthropic", "removed")).rejects.toThrow(/Pinned OAuth account unavailable/);
+		await expect(authStorage.oauth.access("anthropic", "removed")).rejects.toThrow(/Pinned OAuth account unavailable/);
 	});
 
 	test("an unreadable removed exact pin cannot be replaced by an automatic Codex restore", async () => {
@@ -911,7 +1049,7 @@ describe("AuthStorage codex oauth ranking", () => {
 		const ids = await addAccounts(["original"]);
 		const peer = new AuthStorage(store);
 		expect(authStorage.sessions.pin(CODEX, "restore", ids.original)).toBe(true);
-		await peer.credentials.upsert(CODEX, oauth("new"));
+		await addAndResetCodex(peer, "new");
 		clock.advance(2 * MIN);
 		const outage = interruptCodexReads(undefined, 1);
 		authStorage.sessions.pin(CODEX, "restore", ids.original, { restoredAtMs: Date.now() });
@@ -924,7 +1062,7 @@ describe("AuthStorage codex oauth ranking", () => {
 		}
 	});
 
-	test("a dropped cache marker cannot revive a pre-login Codex pin on reopen", async () => {
+	test("a dropped cache marker cannot revive a pre-reset Codex pin on reopen", async () => {
 		const options = { accountPolicies: [{ provider: CODEX, account: { accountId: "new" }, priority: 100 }] };
 		makeStorage(options);
 		const ids = await addAccounts(["original"]);
@@ -935,13 +1073,14 @@ describe("AuthStorage codex oauth ranking", () => {
 		const exactBefore = store.getCache(`${prefix}exact`);
 		db.run(`CREATE TEMP TRIGGER drop_reset BEFORE INSERT ON cache
 			WHEN NEW.key = 'session:reset:openai-codex' BEGIN SELECT RAISE(IGNORE); END`);
-		await authStorage.credentials.upsert(CODEX, oauth("new"));
+		await addAndResetCodex(authStorage, "new");
 		expect(store.getCache(`${prefix}manual`)).toBeNull();
 		expect(store.getCache(`${prefix}auto`)).toBeNull();
 		expect(store.getCache(`${prefix}exact`)).toBe(exactBefore);
 		await makeStorage(options).credentials.reload();
+		expect(authStorage.sessions.sticky?.(CODEX, "manual")).toBeUndefined();
+		expect(authStorage.sessions.sticky?.(CODEX, "auto")).toBeUndefined();
 		expect(await selectedAccount("manual")).toBe("new");
-		expect(await selectedAccount("auto")).toBe("new");
 		expect(await selectedAccount("exact")).toBe("original");
 	});
 
@@ -970,35 +1109,49 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(await authStorage.keys.get(CODEX, session)).toBe("api-acct-a");
 	});
 
-	test("routes to an explicit pin before an earlier-unblocking sibling once every account is blocked", async () => {
-		const ids = await addAccounts(["acct-a", "acct-b"]);
-		const sessionId = "blocked-explicit-pin";
-		await authStorage.limits.markReached(CODEX, sessionId, {
-			credentialId: ids["acct-b"],
-			retryAfterMs: 4 * HOUR_MS,
-		});
-		expect(authStorage.sessions.pin(CODEX, sessionId, ids["acct-b"])).toBe(true);
-		// An unblocked sibling still wins over a blocked pin.
-		expect(await authStorage.keys.get(CODEX, sessionId)).toBe("api-acct-a");
+	test.each([CODEX, "anthropic"])(
+		"fails closed on a blocked %s explicit pin, including once every account is blocked",
+		async provider => {
+			const ids = await addAccounts(["acct-a", "acct-b"], provider);
+			const sessionId = "blocked-explicit-pin";
+			await authStorage.limits.markReached(provider, sessionId, {
+				credentialId: ids["acct-b"],
+				retryAfterMs: 4 * HOUR_MS,
+			});
+			expect(authStorage.sessions.pin(provider, sessionId, ids["acct-b"])).toBe(true);
+			// An unblocked sibling never takes over a user's explicit pin.
+			await expect(authStorage.keys.get(provider, sessionId)).rejects.toThrow(/Pinned OAuth account unavailable/);
+			expect(authStorage.sessions.sticky?.(provider, sessionId)?.credentialId).toBe(ids["acct-b"]);
+			expect(authStorage.sessions.sticky?.(provider, sessionId)?.explicit).toBe(true);
 
-		await authStorage.limits.markReached(CODEX, sessionId, { credentialId: ids["acct-a"], retryAfterMs: HOUR_MS });
-		expect(authStorage.sessions.pin(CODEX, sessionId, ids["acct-b"])).toBe(true);
-		expect(await authStorage.keys.get(CODEX, sessionId)).toBe("api-acct-b");
+			await authStorage.limits.markReached(provider, sessionId, { credentialId: ids["acct-a"], retryAfterMs: HOUR_MS });
+			await expect(authStorage.keys.get(provider, sessionId)).rejects.toThrow(/Pinned OAuth account unavailable/);
+			expect(authStorage.sessions.sticky?.(provider, sessionId)?.credentialId).toBe(ids["acct-b"]);
+		},
+	);
+
+	test("fails closed on an exhausted or plan-ineligible Codex explicit pin", async () => {
+		const ids = await codexPool({
+			"acct-spent": [[0.2, HOUR_MS], [1, DAY_MS], { allowed: false, limitReached: true, planType: "business" }],
+			"acct-go": [[0.01, HOUR_MS], [0.01, 6 * DAY_MS], { planType: "go" }],
+			"acct-open": [[0.5, HOUR_MS], [0.5, 6 * DAY_MS], { planType: "business" }],
+		});
+		expect(authStorage.sessions.pin(CODEX, "explicit-spent", ids["acct-spent"])).toBe(true);
+		await expect(selectedAccount("explicit-spent")).rejects.toThrow(/Pinned OAuth account unavailable/);
+		expect(authStorage.sessions.pin(CODEX, "explicit-go", ids["acct-go"])).toBe(true);
+		expect(await selectedAccount("explicit-go")).toBe("acct-go");
+		await expect(selectedAccount("explicit-go", "gpt-5.6-sol")).rejects.toThrow(/Pinned OAuth account unavailable/);
+		expect(authStorage.sessions.sticky?.(CODEX, "explicit-go")?.credentialId).toBe(ids["acct-go"]);
 	});
 
-	/** Blocks both accounts (A unblocks first) and pins the session to B. */
-	async function pinBlockedB(sessionId: string): Promise<void> {
+	/** Pins the session explicitly to B, the second stored row. */
+	async function pinB(sessionId: string): Promise<void> {
 		const ids = await addAccounts(["acct-a", "acct-b"]);
-		await authStorage.limits.markReached(CODEX, sessionId, { credentialId: ids["acct-a"], retryAfterMs: HOUR_MS });
-		await authStorage.limits.markReached(CODEX, sessionId, {
-			credentialId: ids["acct-b"],
-			retryAfterMs: 4 * HOUR_MS,
-		});
 		expect(authStorage.sessions.pin(CODEX, sessionId, ids["acct-b"])).toBe(true);
 	}
 
 	test("retains the pinned row when the first preflight reload reorders later candidates", async () => {
-		await pinBlockedB("first-preflight-reorder");
+		await pinB("first-preflight-reorder");
 		// The first preflight callback reloads B,A before the next callback
 		// reads its original index, but the pinned row remains B.
 		const list = store.listAuthCredentials.bind(store);
@@ -1006,9 +1159,9 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(await authStorage.keys.get(CODEX, "first-preflight-reorder")).toBe("api-acct-b");
 	});
 
-	test("keeps an explicit blocked pin when concurrent preflight reorders the pool", async () => {
+	test("keeps an explicit pin when concurrent preflight reorders the pool", async () => {
 		const storage = authStorage;
-		await pinBlockedB("reordered-explicit-pin");
+		await pinB("reordered-explicit-pin");
 		for (const row of store.listAuthCredentials(CODEX)) {
 			if (row.credential.type === "oauth") {
 				store.updateAuthCredential(row.id, { ...row.credential, expires: Date.now() + 30_000 });
@@ -1070,7 +1223,7 @@ describe("AuthStorage codex oauth ranking", () => {
 		await expectPrefers("acct-zero", ["acct-progress"]);
 	});
 
-	test("preserves the uncapped-Pro priority signal when only the secondary window is reported", async () => {
+	test("ranks a weekly-only Codex report behind a measured cool 5h window", async () => {
 		await codexPool({
 			"acct-uncapped-pro": null,
 			"acct-capped": [
@@ -1078,11 +1231,11 @@ describe("AuthStorage codex oauth ranking", () => {
 				[0.5, WEEK_MS],
 			],
 		});
-		const uncapped = codexReport("acct-uncapped-pro", [0, FIVE_HOUR_MS], [0.9, WEEK_MS], HEALTHY_PRO);
+		const uncapped = codexReport("acct-uncapped-pro", [0, FIVE_HOUR_MS], [0.3, WEEK_MS], HEALTHY_PRO);
 		uncapped.limits = uncapped.limits.filter(limit => limit.id !== "openai-codex:primary");
 		usageByAccount.set("acct-uncapped-pro", uncapped);
 
-		await expectPrefers("acct-uncapped-pro", ["acct-capped"]);
+		await expectPrefers("acct-capped", ["acct-uncapped-pro"]);
 	});
 
 	test.each([
@@ -1622,15 +1775,16 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(await authStorage.keys.get(CODEX, "session-all-exhausted")).toBe("api-acct-soon");
 	});
 
-	test("prefers discovered model accounts over a pinned Codex account, without filtering unmatched catalogs", async () => {
+	test("routes fresh sessions to discovered model accounts but fails closed on an explicit pin outside them", async () => {
 		const ids = await addAccounts(["account-A", "account-B"]);
 		const discovered = (accountIds: string[]) => ({ modelId: "gpt-daybreak-blue-latest", accountIds });
 
+		expect(await authStorage.keys.get(CODEX, "daybreak-fresh", discovered(["account-B"]))).toBe("api-account-B");
 		expect(authStorage.sessions.pin(CODEX, "daybreak-account-eligible", ids["account-A"])).toBe(true);
 		expect(await authStorage.keys.get(CODEX, "daybreak-account-eligible")).toBe("api-account-A");
-		expect(await authStorage.keys.get(CODEX, "daybreak-account-eligible", discovered(["account-B"]))).toBe(
-			"api-account-B",
-		);
+		await expect(
+			authStorage.keys.get(CODEX, "daybreak-account-eligible", discovered(["account-B"])),
+		).rejects.toThrow(/Pinned OAuth account unavailable/);
 		expect(authStorage.sessions.pin(CODEX, "daybreak-account-unmatched", ids["account-A"])).toBe(true);
 		expect(await authStorage.keys.get(CODEX, "daybreak-account-unmatched", discovered(["unknown-account"]))).toBe(
 			"api-account-A",

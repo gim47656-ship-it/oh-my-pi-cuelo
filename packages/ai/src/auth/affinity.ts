@@ -11,6 +11,11 @@ import { resolveCredentialIdentityKey, SqliteAuthCredentialStore } from "./sqlit
 export const SESSION_STICKY_CACHE_PREFIX = "session:sticky:";
 const CODEX = "openai-codex";
 const CODEX_RESET_KEY = `session:reset:${CODEX}`;
+
+function protectsExplicitPins(provider: string): boolean {
+	return provider === CODEX || provider === "anthropic";
+}
+
 /** Persisted sticky rows live this long past their last use. */
 const SESSION_STICKY_TTL_SEC = 30 * 24 * 60 * 60;
 /**
@@ -236,11 +241,13 @@ export class SessionAffinity implements SessionsApi {
 		if (credentialId === undefined) return false;
 		const sessionMap = SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider);
 		// A session-file restore may be the first access to a persisted character pin.
-		const restoring = provider === CODEX && !explicit && lastUsedAtMs !== undefined;
+		const restoring = protectsExplicitPins(provider) && !explicit && lastUsedAtMs !== undefined;
 		const previous = restoring ? this.#lookup(provider, sessionId) : sessionMap.get(sessionId);
 		if (previous === null) return false;
 		const sameCredential = previous?.type === type && previous.credentialId === credentialId;
-		if (!explicit && previous?.exactLabel && !sameCredential) return false;
+		if (!explicit && !sameCredential && (previous?.exactLabel || (protectsExplicitPins(provider) && previous?.explicit))) {
+			return false;
+		}
 		const isExplicit = explicit || (sameCredential && previous?.explicit === true);
 		const pinGeneration = explicit ? crypto.randomUUID() : isExplicit ? previous?.pinGeneration : undefined;
 		// An explicit pin states its own summon label (absent clears it); an
@@ -327,12 +334,15 @@ export class SessionAffinity implements SessionsApi {
 	 * never sees a pin outside its allowlist — inherited, restored, or recorded
 	 * before the restriction — so it re-ranks inside the allowlist instead.
 	 */
-	get(provider: string, sessionId: string | undefined): SessionCredential | undefined {
+	get(provider: string, sessionId: string | undefined, forSelection = false): SessionCredential | undefined {
 		if (!sessionId) return undefined;
 		const credential = this.#lookup(provider, sessionId);
-		return credential && credential.index >= 0 && this.#permits(provider, sessionId, credential.index)
-			? credential
-			: undefined;
+		if (credential && credential.index >= 0 && this.#permits(provider, sessionId, credential.index)) return credential;
+		if (forSelection && protectsExplicitPins(provider)) {
+			if (credential === null) throw new Error("Cannot verify the session's OAuth account");
+			if (credential?.explicit || credential?.exactLabel) throw new Error("Pinned OAuth account unavailable");
+		}
+		return undefined;
 	}
 
 	/** A disappeared exact row is not an active account, but still forbids sibling selection. */
@@ -381,7 +391,7 @@ export class SessionAffinity implements SessionsApi {
 			const stored = this.#pool.entries(provider);
 			const actualIndex = stored.findIndex(entry => entry.id === live.credentialId);
 			if (actualIndex === -1 || stored[actualIndex]?.credential.type !== live.type) {
-				if (live.type === "oauth" && live.exactLabel) {
+				if (live.type === "oauth" && (live.exactLabel || (protectsExplicitPins(provider) && live.explicit))) {
 					live.index = -1;
 					return live;
 				}
@@ -393,7 +403,7 @@ export class SessionAffinity implements SessionsApi {
 		}
 		try {
 			const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
-			const raw = provider === CODEX ? this.#readCache(cacheKey) : this.#store.getCache(cacheKey);
+			const raw = protectsExplicitPins(provider) ? this.#readCache(cacheKey) : this.#store.getCache(cacheKey);
 			if (raw) {
 				const val = JSON.parse(raw) as SessionCredential;
 				const exactLabel =
@@ -411,7 +421,7 @@ export class SessionAffinity implements SessionsApi {
 					const stored = this.#pool.entries(provider);
 					const actualIndex = stored.findIndex(entry => entry.id === val.credentialId);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
-						if (val.type !== "oauth" || !exactLabel) {
+						if (val.type !== "oauth" || !(exactLabel || (protectsExplicitPins(provider) && val.explicit))) {
 							this.#persistedSticky.get(provider)?.delete(sessionId);
 							if (this.#persist) this.#store.setCache(cacheKey, "", 0);
 							return undefined;
@@ -452,9 +462,36 @@ export class SessionAffinity implements SessionsApi {
 			}
 		} catch (err) {
 			logger.debug("Failed to read session sticky credential from persistent store cache", { err });
-			if (provider === CODEX) return null;
+			if (protectsExplicitPins(provider)) return null;
 		}
 		return undefined;
+	}
+
+	isExplicit(provider: string, sessionId: string | undefined): boolean {
+		if (!sessionId) return false;
+		const pin = this.#lookup(provider, sessionId);
+		if (pin === null) throw new Error("Cannot verify the session's OAuth account");
+		return pin?.explicit === true || !!pin?.exactLabel;
+	}
+
+	releaseAutomatic(provider: string, sessionId: string): boolean {
+		const pin = this.get(provider, sessionId);
+		if (!pin || pin.explicit || pin.exactLabel) return false;
+		this.clear(provider, sessionId);
+		return true;
+	}
+
+	recentSessionCounts(provider: string, nowMs: number, windowMs: number, excludeSessionId?: string): Map<number, number> {
+		const counts = new Map<number, number>();
+		const sessions = this.#sessionLastCredential.get(provider);
+		if (!sessions) return counts;
+		for (const id of sessions.keys()) {
+			const pin = sessions.peek(id);
+			if (!pin || id === excludeSessionId || pin.lastUsedAtMs === undefined || nowMs - pin.lastUsedAtMs >= windowMs) continue;
+			const key = pin.credentialId;
+			if (key !== undefined) counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+		return counts;
 	}
 
 	/** Clears the last credential used by a session for a provider. */
@@ -619,8 +656,7 @@ export class SessionAffinity implements SessionsApi {
 	 */
 	release(provider: string, sessionId: string): boolean {
 		const credential = this.get(provider, sessionId);
-		// Usage-aware reselection never releases an exact summon identity.
-		if (!credential || credential.exactLabel) return false;
+		if (!credential || credential.exactLabel || (protectsExplicitPins(provider) && credential.explicit)) return false;
 		this.clear(provider, sessionId);
 		return true;
 	}

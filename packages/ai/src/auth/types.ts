@@ -1358,6 +1358,9 @@ export type SessionRestrictionLease = symbol;
 
 /** Session credential affinity operations. */
 export interface SessionsApi {
+	isRestricted(provider: string, sessionId: string | undefined): boolean;
+	isExplicit(provider: string, sessionId: string | undefined): boolean;
+	releaseAutomatic?(provider: string, sessionId: string): boolean;
 	/**
 	 * Pin one stored OAuth account as this session's preferred credential.
 	 *

@@ -331,8 +331,8 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			sources,
 			onReset: provider => {
 				selector.resetRoundRobin(provider);
-				// Anthropic keeps ordinary affinity across logins; Codex keeps only character pins.
-				if (provider !== "anthropic") affinity.clearProvider(provider);
+				// Keep active session affinity when adding a sibling account.
+				if (provider !== "anthropic" && provider !== "openai-codex") affinity.clearProvider(provider);
 			},
 		});
 		const usageProviders = options.usageProviderResolver ?? defaultUsageProvider;

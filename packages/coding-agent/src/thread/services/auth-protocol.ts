@@ -247,6 +247,9 @@ export type AuthStorageProtocol = {
 	"sessions.restrict": RpcMethod<[provider: string, sessionId: string, identityKeys: readonly string[]], number>;
 	"sessions.unrestrict": RpcMethod<[provider: string, sessionId: string, lease: number], void>;
 	"sessions.permits": RpcMethod<[provider: string, sessionId: string, credentialId: number], boolean>;
+	"sessions.isRestricted": RpcMethod<[provider: string, sessionId: string | undefined], boolean>;
+	"sessions.isExplicit": RpcMethod<[provider: string, sessionId: string | undefined], boolean>;
+	"sessions.releaseAutomatic": RpcMethod<[provider: string, sessionId: string], boolean>;
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;

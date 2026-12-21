@@ -555,7 +555,7 @@ export class KeyCascade implements KeysApi {
 	#cueloWeeklyFallbackAllowed(provider: string, sessionId: string | undefined): boolean {
 		if (provider !== "anthropic") return false;
 		if (this.#deps.affinity.isRestricted(provider, sessionId)) return false;
-		if (this.#deps.affinity.exactPin(provider, sessionId)) return false;
+		if (this.#deps.affinity.isExplicit(provider, sessionId)) return false;
 		return fs.existsSync(this.#cueloFallbackKeyPath());
 	}
 
@@ -661,8 +661,9 @@ export class KeyCascade implements KeysApi {
 		// the session pin is recorded once the choice is final.
 		const tierPreferring = options?.serviceTier !== undefined;
 		// What selection starts from; a pin installed while it runs outranks its choice.
-		const sessionBasis = this.#deps.affinity.get(provider, sessionId);
-		// CUELO: the fallback key file is read only when the selector confirms the weekly decision.
+		const sessionBasis = this.#deps.affinity.get(provider, sessionId, true);
+		const explicitOAuth = (provider === "anthropic" || provider === "openai-codex") && sessionBasis?.explicit;
+		// CUELO: only an automatic session may fall back after weekly exhaustion.
 		let cueloFileKey: string | undefined;
 		try {
 			const oauthOptions = tierPreferring ? { ...options, recordAffinity: false } : options;
@@ -686,7 +687,7 @@ export class KeyCascade implements KeysApi {
 		if (oauthResolved) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
 			// CUELO: an exact character pin stays on its OAuth account even when it lacks the requested tier.
-			if (serviceTierUnavailable && !restricted && !exactOAuthLabel) {
+			if (serviceTierUnavailable && !restricted && !exactOAuthLabel && !explicitOAuth) {
 				const tierApiKey = await this.#resolveServiceTierApiKey(provider, sessionId, options, sessionBasis);
 				if (tierApiKey) return tierApiKey;
 			}
@@ -709,6 +710,7 @@ export class KeyCascade implements KeysApi {
 		if (exactOAuthLabel) {
 			throw new Error(`[CharacterSummonRuntime] ${exactOAuthLabel}의 지정 OAuth 계정이 현재 사용할 수 없습니다.`);
 		}
+		if (explicitOAuth) throw oauthRefreshFailure ?? new Error("Pinned OAuth account unavailable");
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
 			throw new AIError.MissingApiKeyError(

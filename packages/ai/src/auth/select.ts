@@ -48,6 +48,7 @@ import {
 	reserveUsageLimits,
 	scopedUsageLimits,
 	usageResetAtMs,
+	windowPaceSlack,
 	windowRequiredDrain,
 } from "./usage-report";
 import { resolveUsedFraction } from "../usage";
@@ -133,10 +134,25 @@ function isSessionPinWarm(strategy: CredentialRankingStrategy | undefined, lastU
 export class CredentialSelector {
 	/** Tracks next credential index per provider:type key for round-robin distribution (non-session use). */
 	#providerRoundRobinIndex: Map<string, number> = new Map();
+	readonly #resolving = new Map<number, number>();
+
 	#deps: CredentialSelectorDeps;
 
 	constructor(deps: CredentialSelectorDeps) {
 		this.#deps = deps;
+	}
+
+	#reserveResolution(id: number | undefined): Disposable | undefined {
+		if (id === undefined) return undefined;
+		const pending = this.#resolving;
+		pending.set(id, (pending.get(id) ?? 0) + 1);
+		return {
+			[Symbol.dispose]() {
+				const remaining = pending.get(id)! - 1;
+				if (remaining) pending.set(id, remaining);
+				else pending.delete(id);
+			},
+		};
 	}
 
 	/** Restart round-robin assignments after a provider's credential set changes. */
@@ -755,6 +771,7 @@ export class CredentialSelector {
 		// and the fallback passes below, so none of them can route back to it.
 		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
 
+		const sessionCredential = this.#deps.affinity.get(provider, sessionId, true);
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
 		// selection started with even if a peer reorders the live pool.
@@ -798,7 +815,6 @@ export class CredentialSelector {
 			strategy,
 			hasPlanRequirement || tier?.gate !== undefined,
 		);
-		const sessionCredential = this.#deps.affinity.get(provider, sessionId);
 		const sessionPreferredIndex = sessionCredential?.type === "oauth" ? sessionCredential.index : undefined;
 		const sessionPreferredCredential =
 			sessionPreferredIndex !== undefined
@@ -839,15 +855,21 @@ export class CredentialSelector {
 			(rankDespitePin ||
 				(sessionPreferredUsage !== undefined &&
 					remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0));
-		// Exact character summons never enter the ranked sibling candidate pool.
+		const balance = provider === "anthropic" || provider === "openai-codex";
+		// Exact summons and explicit pins on balanced providers never rank siblings.
 		// Known blocks fail before a provider request; a request-time usage error
 		// is handled by TurnRecovery without credential or model fallback.
-		if (sessionCredential?.type === "oauth" && sessionCredential.exactLabel) {
+		if (sessionCredential?.type === "oauth" && (sessionCredential.exactLabel || (balance && sessionPinIsExplicit))) {
+			if (!sessionCredential.exactLabel && enforceAccounts) {
+				const account = sessionPreferredCredential && oauthAccountKey(sessionPreferredCredential);
+				if (!account || !accountIds?.has(account)) throw new Error("Pinned OAuth account unavailable");
+			}
 			const exactSelection = credentials.find(entry => entry.index === sessionCredential.index);
 			if (!exactSelection) return undefined;
+			const exactCredentialId = credentialIds[exactSelection.index];
+			using reservation = this.#reserveResolution(balance ? exactCredentialId : undefined);
 			if (options?.forceRefresh) {
 				// Step (b) of the auth-retry policy re-mints the SAME account only.
-				const exactCredentialId = this.#deps.pool.entries(provider)[exactSelection.index]?.id;
 				try {
 					const refreshed = await this.#deps.refresher.refresh(
 						provider,
@@ -859,10 +881,11 @@ export class CredentialSelector {
 					exactSelection.credential = updated;
 					if (exactCredentialId !== undefined) this.#deps.pool.replaceById(provider, exactCredentialId, updated);
 				} catch (error) {
+					if (!sessionCredential.exactLabel) throw new Error("Pinned OAuth account unavailable", { cause: error });
 					logger.debug("Exact summon forced refresh failed", { provider, error: String(error) });
 				}
 			}
-			return this.tryOAuth(provider, exactSelection, providerKey, sessionId, options, {
+			const resolved = await this.tryOAuth(provider, exactSelection, providerKey, sessionId, options, {
 				checkUsage,
 				allowBlocked: false,
 				planGate,
@@ -872,7 +895,12 @@ export class CredentialSelector {
 				blockScope,
 				blockScopes,
 				allowFallback: false,
+				sessionBasis: sessionCredential,
 			});
+			if (!sessionCredential.exactLabel && (!resolved || resolved.credentialId !== sessionCredential.credentialId)) {
+				throw new Error("Pinned OAuth account unavailable");
+			}
+			return resolved;
 		}
 		// When ranking, seed the pinned credential first in the evaluation order so it wins genuine
 		// ties (the ranked comparator falls back to `orderPos`) without overriding a strictly-better
@@ -934,16 +962,15 @@ export class CredentialSelector {
 		const explicitPin = sessionPinIsExplicit
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
-		// CUELO: fresh Anthropic sessions prefer the lowest measured weekly usage.
-		// Applicable shared/model weekly rows use their maximum fraction, not drain pressure.
-		// Unknown reports follow every measured candidate; 5h-hot follows measured cool.
-		if (provider === "anthropic" && shouldRank && strategy) {
+		// CUELO: balance weekly pace only within available service-tier slots.
+		if (balance && shouldRank && strategy) {
 			const nowMs = Date.now();
+			const recent = this.#deps.affinity.recentSessionCounts(provider, nowMs, 5 * 60_000, sessionId);
 			const weekly = candidates.map(candidate => {
 				const credential = candidate.selection.credential;
 				if (
-					candidate.inReserve === true ||
-					(credential.refresh.trim().length === 0 && nowMs + oauthRefreshSkewMs(provider) >= credential.expires) ||
+					candidate.inReserve === true || candidate.allowanceSpent === true ||
+					((credential.refresh ?? "").trim().length === 0 && nowMs + oauthRefreshSkewMs(provider) >= credential.expires) ||
 					this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes) ||
 					(planGate && planGate(candidate.usage) === false)
 				) return undefined;
@@ -952,15 +979,22 @@ export class CredentialSelector {
 				if (isUsageLimitReached(limits)) return undefined;
 				const { primary } = usage ? strategy.findWindowLimits(usage, rankingContext) : {};
 				const weeks = limits.filter(limit => limit.scope.windowId === "7d" || limit.window?.id === "7d");
-				const measured = candidate.usageChecked && primary !== undefined && weeks.length > 0 &&
+				// A weekly-only report still breaks ties within the unknown 5h bucket.
+				const measured = candidate.usageChecked && (weeks.length > 0 || provider === "openai-codex") &&
 					limits.every(limit => {
 						const used = resolveUsedFraction(limit);
 						return limit.status !== "unknown" && typeof used === "number" &&
 							Number.isFinite(used) && used >= 0 && used < 1;
 					});
+				const id = credentialIds[candidate.selection.index];
+				const load = id === undefined ? 0 : (recent.get(id) ?? 0) + (this.#resolving.get(id) ?? 0);
+				const five = measured && primary ? resolveUsedFraction(primary) : undefined;
 				return {
-					group: measured ? Number(normalizeUsageFraction(primary) >= PRIMARY_WINDOW_HOT_FRACTION) : 2,
-					used: measured ? Math.max(...weeks.map(limit => resolveUsedFraction(limit)!)) : 0,
+					tier: candidate.serviceTierOffered === true ? 0 : candidate.serviceTierOffered === false ? 2 : 1,
+					slack: (measured && weeks.length ? Math.min(...weeks.map(limit => windowPaceSlack(limit, nowMs, 7 * 86_400_000))) : 0) - load * 0.04,
+					five: five ?? 0,
+					group: five === undefined ? 2 : Number(five >= PRIMARY_WINDOW_HOT_FRACTION),
+					used: measured && weeks.length ? Math.max(...weeks.map(limit => resolveUsedFraction(limit)!)) : 0,
 					priority: candidate.accountPriority ?? 0,
 					index: candidate.selection.index,
 				};
@@ -970,7 +1004,9 @@ export class CredentialSelector {
 			const preferred = [...slots].sort((left, right) => {
 				const a = weekly[left]!;
 				const b = weekly[right]!;
-				return a.group - b.group || a.used - b.used || b.priority - a.priority || a.index - b.index;
+				return a.tier - b.tier || a.group - b.group ||
+					(Math.abs(b.slack - a.slack) > 1e-12 ? b.slack - a.slack : 0) ||
+					a.used - b.used || a.five - b.five || b.priority - a.priority || a.index - b.index;
 			}).map(pos => candidates[pos]!);
 			slots.forEach((pos, order) => { candidates[pos] = preferred[order]!; });
 		}
@@ -999,7 +1035,7 @@ export class CredentialSelector {
 		// tier outranks the rest: a pin confirmed to offer it holds against siblings
 		// that are not, since only it can serve what the request asked for.
 		const automaticPinWouldBeEvicted = (excludePreflightFailures: boolean): boolean => {
-			if (provider === "anthropic" || sessionPinIsExplicit || preferredCandidate === undefined) return false;
+			if (sessionPinIsExplicit || preferredCandidate === undefined) return false;
 			const rankedWinner = candidates.find(
 				candidate =>
 					candidate !== preferredCandidate &&
@@ -1008,7 +1044,7 @@ export class CredentialSelector {
 			);
 			const pinOffersTier = preferredCandidate.serviceTierOffered === true;
 			if (
-				rankedWinner?.reclaimReady === true &&
+				!balance && rankedWinner?.reclaimReady === true &&
 				(rankedWinner.accountPriority ?? 0) > (preferredCandidate.accountPriority ?? 0) &&
 				!(pinOffersTier && rankedWinner.serviceTierOffered !== true)
 			) {
@@ -1026,7 +1062,7 @@ export class CredentialSelector {
 					return true;
 				}
 				if (
-					preferredCandidate.inReserve === true &&
+					!balance && preferredCandidate.inReserve === true &&
 					candidate.reserveMeasured === true &&
 					candidate.inReserve === false
 				) {
@@ -1058,6 +1094,9 @@ export class CredentialSelector {
 			: undefined;
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
+		// Reserve before the first preflight await, including calls without a session id.
+		const reserved = balance && candidates.length ? credentialIds[candidates[0]!.selection.index] : undefined;
+		using reservation = this.#reserveResolution(reserved);
 		let preflightRows: StoredAuthCredential[] | undefined;
 		await Promise.all(
 			candidates.map(async candidate => {
@@ -1185,7 +1224,7 @@ export class CredentialSelector {
 
 		// CUELO: a pin removed during preflight needs fresh id-based selection.
 		if (
-			provider === "anthropic" &&
+			balance &&
 			sessionCredential?.credentialId !== undefined &&
 			!this.#deps.pool.entries(provider).some(entry => entry.id === sessionCredential.credentialId)
 		) {
@@ -1220,7 +1259,7 @@ export class CredentialSelector {
 		// unenforced and the pin is not known-ineligible) so an active session never
 		// silently migrates accounts mid-conversation; blocked, exhausted, or
 		// known-ineligible pins still fall through to the ranked sibling.
-		if (hasPlanRequirement && sessionPreferredCandidate > 0 && !pinEvictedAfterPreflight) {
+		if (hasPlanRequirement && (sessionPinIsExplicit || sessionPreferredIsWarm) && sessionPreferredCandidate > 0 && !pinEvictedAfterPreflight) {
 			const preferred = candidates[sessionPreferredCandidate]!;
 			const planEligibility = planGate?.(preferred.usage);
 			if (planEligibility === true || (!enforcePlanRequirement && planEligibility !== false)) {
