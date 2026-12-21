@@ -6383,7 +6383,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const advisorRolePattern = advisorSelection?.model
 		? resolveAgentAdvisorRolePattern(advisorSelection.model, settings)
 		: undefined;
-	const makerEffort = agent.name === "maker" ? options.makerEffort : undefined;
+	const isMaker = agent.name === "maker";
+	const makerEffort = isMaker ? options.makerEffort : undefined;
 	const subagentSettings = createSubagentSettings(
 		settings,
 		{
@@ -6769,9 +6770,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// parent's effort runs at its floor instead of failing the spawn (see capEffortCeilingAtParent).
 			const taskCeiling =
 				options.effort !== undefined || options.perCallModelGrants ? taskEffortCeiling(settings) : undefined;
-			// CUELO: a maker's host-chosen effort range (start medium/high, max xhigh) is an explicit level choice,
-			// like a user's `^model:level` tag, so the parent's current effort neither caps nor silences it.
-			const parentThinking = makerEffort ? undefined : options.parentThinkingLevel;
+			// CUELO chooses a fixed level or a range for every maker. Like a user's `^model:level` tag,
+			// neither choice is capped or silenced by the parent's current effort.
+			const parentThinking = isMaker ? undefined : options.parentThinkingLevel;
 			const parentEffort =
 				parentThinking === ThinkingLevel.Off || parentThinking === ThinkingLevel.Inherit
 					? undefined

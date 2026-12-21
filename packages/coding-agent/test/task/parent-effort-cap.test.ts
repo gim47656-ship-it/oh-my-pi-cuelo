@@ -1,5 +1,5 @@
 /**
- * A subagent never thinks harder than the session that spawned it: the parent's effective effort caps the
+ * Except for CUELO makers, the parent's effective effort caps the
  * child's `auto` level and every later effort change, also after a revive from its stored session; a parent
  * thinking `off` spawns the child with thinking off; a child model whose floor is above the parent's effort
  * runs at that floor instead of failing.
@@ -34,12 +34,17 @@ interface Spawn {
 	/** The child's selector from its agent definition (`auto` for the bundled `task` agent). */
 	level?: typeof AUTO_THINKING | Effort;
 	thinking?: typeof lowToHigh | typeof highAndMax | typeof lowToXHigh;
+	agent?: "task" | "maker";
+	modelOverride?: string;
 	/** CUELO: spawn the `maker` agent with this host-chosen effort range. */
 	makerEffort?: { start: "medium" | "high"; max: "xhigh" };
 }
 
-/** Spawns a kept-alive `task` subagent on `mock/mock-model` under a parent at `parent`. */
-async function spawn(id: string, { parent, level, thinking = lowToHigh, makerEffort }: Spawn) {
+/** Spawns a kept-alive subagent under a parent at `parent`. */
+async function spawn(
+	id: string,
+	{ parent, level, thinking = lowToHigh, agent = "task", modelOverride = "mock/mock-model", makerEffort }: Spawn,
+) {
 	const cwd = workspace.join("home", "work");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -62,7 +67,7 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh, makerEff
 		cwd,
 		artifactsDir: workspace.join("artifacts"),
 		agent: {
-			name: makerEffort ? "maker" : "task",
+			name: agent,
 			description: "test",
 			systemPrompt: "test",
 			tools: ["read"],
@@ -71,7 +76,7 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh, makerEff
 		task: "report done",
 		index: 0,
 		id,
-		modelOverride: "mock/mock-model",
+		modelOverride,
 		...(level !== undefined ? { thinkingLevel: level } : {}),
 		parentThinkingLevel: parent,
 		...(makerEffort ? { makerEffort } : {}),
@@ -145,8 +150,32 @@ it("runs a child model whose floor is above the parent's effort at that floor", 
 	expect(applied.effort).toBe(Effort.High);
 }, 30_000);
 
+it("keeps a fixed maker above a medium parent at spawn and after revive", async () => {
+	const run = await spawn("MakerFixed", {
+		agent: "maker",
+		parent: ThinkingLevel.Medium,
+		modelOverride: "mock/mock-model:high",
+		thinking: lowToXHigh,
+	});
+	expect(run.live.thinkingLevel).toBe(Effort.High);
+	const revived = await run.reviveFromStoredSession();
+	expect(revived.thinkingLevel).toBe(Effort.High);
+	const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.XHigh });
+	expect(applied.effort).toBe(Effort.XHigh);
+}, 30_000);
+
+it("honors a fixed maker level even when the parent has thinking off", async () => {
+	const run = await spawn("MakerOff", {
+		agent: "maker",
+		parent: ThinkingLevel.Off,
+		modelOverride: "mock/mock-model:low",
+	});
+	expect(run.live.thinkingLevel).toBe(Effort.Low);
+}, 30_000);
+
 it("leaves a CUELO maker's effort range uncapped by the parent's effort", async () => {
 	const run = await spawn("MakerRange", {
+		agent: "maker",
 		parent: ThinkingLevel.Low,
 		level: Effort.High,
 		thinking: lowToXHigh,
