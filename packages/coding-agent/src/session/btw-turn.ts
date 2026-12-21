@@ -19,9 +19,6 @@ export interface BtwTurnStart {
 	conversationKey: string;
 }
 
-/** What a `/btw` turn may look at on its own: read-only tools, as many rounds as it needs (Esc cancels). */
-const BTW_READ_TOOLS = { names: ["read", "grep", "glob"] } as const;
-
 /** The message that steers the main session with a topic's conversation (`formatBtwConversation`'s text). */
 export function renderBtwSteerPrompt(conversation: string): string {
 	return prompt.render(btwSteerPrompt, { conversation });
@@ -156,7 +153,6 @@ export function runBtwTurn(
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,
-		readTools: BTW_READ_TOOLS,
 		purpose: "btw",
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,

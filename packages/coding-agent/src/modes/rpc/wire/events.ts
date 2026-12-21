@@ -186,6 +186,7 @@ export const eventDefs = {
 		{ type: "'todo_updated'", phases: "TodoPhase[]" },
 		"The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.",
 	),
+	TodoChangedEvent: { type: "'todo_changed'", phases: "TodoPhase[]" },
 	IrcMessageEvent: { type: "'irc_message'", message: "CustomMessage" },
 	NoticeEvent: { type: "'notice'", level: "NotifyType", message: "string", "source?": "string" },
 	ThinkingLevelChangedEvent: doc(
@@ -250,6 +251,7 @@ export const eventDefs = {
 			"TodoReminderEvent",
 			"TodoAutoClearEvent",
 			"TodoUpdatedEvent",
+			"TodoChangedEvent",
 			"IrcMessageEvent",
 			"NoticeEvent",
 			"ThinkingLevelChangedEvent",
