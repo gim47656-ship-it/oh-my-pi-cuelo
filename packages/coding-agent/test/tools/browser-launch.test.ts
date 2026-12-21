@@ -33,7 +33,7 @@ function probeEnv(): Record<string, string | undefined> {
 	for (const key in env) {
 		if (key.startsWith("XDG_") || key.startsWith("PUPPETEER_")) delete env[key];
 	}
-	// PI_TEST_RUNTIME (set by the CI runner) would make the probe skip the cache updates these tests observe.
+	// The child must exercise normal first-install and installed-build selection, not the test-only pin.
 	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_TEST_RUNTIME"]) {
 		delete env[key];
 	}
@@ -323,7 +323,7 @@ describe("browser executable selection", () => {
 
 	// XDG_CACHE_HOME does not relocate the Puppeteer cache on Windows.
 	it.skipIf(process.platform === "win32")(
-		"keeps the installed Chrome for Testing for the session and takes up a newer Stable in the next one",
+		"keeps installed builds without downloading a newer Stable in the background",
 		async () => {
 			const dir = TempDir.createSync("browser-cft-update-");
 			try {
@@ -334,19 +334,20 @@ describe("browser executable selection", () => {
 					cacheDir: path.join(env.XDG_CACHE_HOME, APP_NAME, "puppeteer"),
 					platform,
 				});
-				const probe = (awaitInstall?: string) =>
+				const probe = () =>
 					runExecutableProbe({
 						...env,
 						OMP_BROWSER_PROBE_PLATFORM: "darwin",
 						OMP_BROWSER_PROBE_STABLE: "999.0.0.0",
 						OMP_BROWSER_PROBE_INSTALLS: "1",
-						OMP_BROWSER_PROBE_AWAIT_INSTALL: awaitInstall,
 						PUPPETEER_EXECUTABLE_PATH: "",
 					});
-				expect(probe("1")).toBe(pinned);
-				expect(fs.existsSync(update)).toBeTrue();
+				expect(probe()).toBe(pinned);
+				expect(fs.existsSync(update)).toBeFalse();
+				await Bun.write(update, "installed");
+				fs.chmodSync(update, 0o755);
 				expect(probe()).toBe(update);
-				expect(fs.existsSync(pinned)).toBeFalse();
+				expect(fs.existsSync(pinned)).toBeTrue();
 			} finally {
 				await dir.remove();
 			}

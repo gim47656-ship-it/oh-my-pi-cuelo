@@ -795,6 +795,17 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
+export function releaseAfterRewrite(host: Pick<SessionMaintenanceHost, "modelRegistry" | "sessionId">, data?: Record<string, unknown>, codexRemote = false): void {
+	const sessions = host.modelRegistry.authStorage.sessions;
+	const id = host.sessionId();
+	if (!codexRemote && !data?.openaiRemoteCompaction && !data?.openAiRemoteCompaction) {
+		sessions.releaseAutomatic?.("openai-codex", id);
+	}
+	if (!isRecord(data?.anthropicCompaction) || !data.anthropicCompaction.encryptedContent) {
+		sessions.releaseAutomatic?.("anthropic", id);
+	}
+}
+
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
@@ -1199,6 +1210,7 @@ export class SessionMaintenance {
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		releaseAfterRewrite(this.#host, getLatestCompactionEntry(manager.getBranchView())?.preserveData);
 		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
 		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
 		return result;
@@ -3417,6 +3429,7 @@ export class SessionMaintenance {
 		} else {
 			this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		}
+		releaseAfterRewrite(this.#host, args.preserveData, !!args.codexCompaction);
 		const savedCompactionEntry = newEntries.find(e => e.type === "compaction" && e.id === entryId) as
 			| CompactionEntry
 			| undefined;
@@ -8208,12 +8221,26 @@ export class SessionMaintenance {
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+			const contextWindow = this.#model?.contextWindow ?? 0;
+			const compactionSettings = this.#compactionSettings;
+			let minSavings = DEFAULT_SHAKE_CONFIG.minSavings;
+			// A non-idle auto-shake should not commit a partial pass that cannot reach recovery.
+			if (action === "shake" && reason !== "idle" && contextWindow > 0) {
+				const threshold = resolveThresholdTokens(contextWindow, compactionSettings);
+				const required =
+					typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
+						? triggerContextTokens - Math.floor(threshold * COMPACTION_RECOVERY_BAND)
+						: (this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) - threshold;
+				minSavings = Math.max(minSavings, required);
+			}
 			const shakeConfig =
 				action === "spotlight"
 					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
 					: reason === "idle"
 						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-						: DEFAULT_SHAKE_CONFIG;
+						: minSavings > DEFAULT_SHAKE_CONFIG.minSavings
+							? { ...DEFAULT_SHAKE_CONFIG, minSavings }
+							: DEFAULT_SHAKE_CONFIG;
 			const tokensBefore =
 				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
 					? Math.max(0, Math.round(triggerContextTokens))
@@ -8267,8 +8294,6 @@ export class SessionMaintenance {
 			// any supersede/drop-useless pruning that already rewrote the next prompt;
 			// without that pre-shake savings, shake can advance to the next preference
 			// even though the post-prune history is already inside the recovery band.
-			const contextWindow = this.#model?.contextWindow ?? 0;
-			const compactionSettings = this.#compactionSettings;
 			let stillOverThreshold = false;
 			if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {

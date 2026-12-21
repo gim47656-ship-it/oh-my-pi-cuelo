@@ -514,10 +514,12 @@ export class SessionStatsTracker {
 		const provider = model?.provider;
 		if (!provider) return;
 		const { usage } = this.#host.modelRegistry.authStorage;
+		const credentialId = response.metadata?.credentialId;
 		const options = {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
+			...(typeof credentialId === "number" ? { credentialId } : {}),
 		};
 		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
 		else usage.ingestHeaders(provider, response.headers, options);

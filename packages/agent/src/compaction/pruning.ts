@@ -3,6 +3,7 @@
  */
 
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { toolResultDidNotSucceed } from "../run-collector";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage, AgentToolCall } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
@@ -390,15 +391,21 @@ function collectSupersededResults(
 		const separator = key.indexOf("\u0000");
 		const sameKey = newerByKey.get(key);
 		const parent = separator >= 0 ? newerByKey.get(key.slice(0, separator)) : undefined;
-		const superseded = message.isError
+		// A refused call (`isError: false` + `details.refused`) failed like an error result.
+		const failed = toolResultDidNotSucceed(message);
+		const superseded = failed
 			? sameKey !== undefined || parent?.success === true
 			: sameKey?.success === true || parent?.complete === true;
-		const newer = sameKey ?? { success: false, complete: false };
-		if (!message.isError && !newer.success) {
-			newer.success = true;
-			newer.complete = supersedeComplete?.(message) ?? true;
+		// CUELO read-dedupe: a reference result repeats an earlier identical read. A newer read supersedes it like any result,
+		// but it never counts as the newer read of its key, so it cannot supersede the body it points to.
+		if ((message.details as { readReference?: unknown } | undefined)?.readReference === undefined) {
+			const newer = sameKey ?? { success: false, complete: false };
+			if (!failed && !newer.success) {
+				newer.success = true;
+				newer.complete = supersedeComplete?.(message) ?? true;
+			}
+			newerByKey.set(key, newer);
 		}
-		newerByKey.set(key, newer);
 		if (!superseded) continue;
 		candidates.push({
 			entry: entry as SessionMessageEntry,

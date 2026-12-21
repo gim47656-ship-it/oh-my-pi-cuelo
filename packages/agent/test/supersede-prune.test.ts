@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, formatToolRefusal, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	type BranchSummaryEntry,
 	type CacheLookbackConfig,
@@ -187,6 +187,19 @@ describe("pruneSupersededToolResults — tail case", () => {
 		// Boundary between call1 and result1: call1 is only reachable via the prefix lookup.
 		expect(stalePass(entries, { keepBoundaryId: results[0]!.id, now: T0 + 1_000 }).prunedCount).toBe(1);
 		expect(texts(results)).toEqual([S, F]);
+	});
+
+	test("a refused repeat read does not supersede the last successful read of the same key", () => {
+		const refusal = formatToolRefusal("before-tool-call", "denied");
+		const [call1, body] = readPair("src/foo.ts", T0);
+		const [call2, refused] = readPair("src/foo.ts", T0 + 1_000, refusal.content[0].text, {
+			isError: refusal.isError,
+			details: refusal.details,
+		});
+		const result = stalePass([call1, body, call2, refused], { now: T0 + 1_000 });
+		expect(resultText(body)).toBe(F);
+		expect(resultMessage(body).prunedAt).toBeUndefined();
+		expect(result.prunedCount).toBe(0);
 	});
 });
 

@@ -90,19 +90,37 @@ function latchOwnershipValid(
 	return true;
 }
 
-async function resolveRootSessionFile(
+/**
+ * CUELO: the registered top-level ref that owns `rootSessionFile` (its live
+ * session's current file first: an in-session switch does not refresh the ref).
+ * With no owner registered, `Main` only while no session holds that id;
+ * otherwise undefined, so restored refs stay unlinked and messages to and from
+ * them fail closed instead of joining another top-level session's tree.
+ */
+export function registeredRootOwnerId(
 	registry: AgentRegistryApi,
-	hint?: string | null,
+	rootSessionFile: string,
 	storage?: SessionStorage,
-): Promise<string | undefined> {
-	const main = registry.get(MAIN_AGENT_ID);
-	const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
-	const candidate =
-		typeof hint === "string" && hint.endsWith(".jsonl")
-			? hint
-			: typeof mainFile === "string" && mainFile.endsWith(".jsonl")
-				? mainFile
-				: undefined;
+): string | undefined {
+	const root = storage ? rootSessionFile : path.resolve(rootSessionFile);
+	const owner = registry.list().find(ref => {
+		const file = ref.session?.sessionFile ?? ref.sessionFile;
+		return (
+			ref.kind === "main" &&
+			agentTranscriptStorage(ref) === storage &&
+			typeof file === "string" &&
+			(storage ? file : path.resolve(file)) === root
+		);
+	});
+	if (owner) return owner.id;
+	return registry.get(MAIN_AGENT_ID) === undefined ? MAIN_AGENT_ID : undefined;
+}
+
+async function resolveRootSessionFile(hint?: string | null, storage?: SessionStorage): Promise<string | undefined> {
+	// CUELO: no hint, no root. The registry's `Main` can be another top-level
+	// session in a multi-session host; refreshing its roster for this caller would
+	// restore that other tree. Every caller that has a transcript passes it.
+	const candidate = typeof hint === "string" && hint.endsWith(".jsonl") ? hint : undefined;
 	if (candidate === undefined) return undefined;
 	let current: string = storage ? candidate : path.resolve(candidate);
 	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
@@ -213,7 +231,7 @@ export async function ensurePersistedRoster(
 	storage = customSessionStorage(storage);
 	let root: string | undefined;
 	try {
-		root = await resolveRootSessionFile(registry, sessionFileHint, storage);
+		root = await resolveRootSessionFile(sessionFileHint, storage);
 	} catch (error) {
 		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
 			error: rosterScanError(error),

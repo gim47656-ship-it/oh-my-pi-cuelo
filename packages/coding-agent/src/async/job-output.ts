@@ -279,7 +279,7 @@ function outputSet(
 	};
 }
 
-export function shellJobOutputs(shell: Shell, token: number, sanitize?: Sanitizer): JobOutputSet {
+export function shellJobOutputs(shell: Pick<Shell, "jobStreams">, token: number, sanitize?: Sanitizer): JobOutputSet {
 	return outputSet(undefined, () => shell.jobStreams(token), sanitize);
 }
 

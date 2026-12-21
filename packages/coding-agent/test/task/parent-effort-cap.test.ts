@@ -22,6 +22,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 const workspace = useMockWorkspace("omp-parent-effort-cap-", "test/parent-effort-cap", { headless: true });
 const lowToHigh = { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } as const;
 const highAndMax = { mode: "effort", efforts: [Effort.High, Effort.Max] } as const;
+const lowToXHigh = { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] } as const;
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
@@ -32,11 +33,13 @@ interface Spawn {
 	parent: ThinkingLevel;
 	/** The child's selector from its agent definition (`auto` for the bundled `task` agent). */
 	level?: typeof AUTO_THINKING | Effort;
-	thinking?: typeof lowToHigh | typeof highAndMax;
+	thinking?: typeof lowToHigh | typeof highAndMax | typeof lowToXHigh;
+	/** CUELO: spawn the `maker` agent with this host-chosen effort range. */
+	makerEffort?: { start: "medium" | "high"; max: "xhigh" };
 }
 
 /** Spawns a kept-alive `task` subagent on `mock/mock-model` under a parent at `parent`. */
-async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn) {
+async function spawn(id: string, { parent, level, thinking = lowToHigh, makerEffort }: Spawn) {
 	const cwd = workspace.join("home", "work");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -58,13 +61,20 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn)
 	const result = await runSubprocess({
 		cwd,
 		artifactsDir: workspace.join("artifacts"),
-		agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+		agent: {
+			name: makerEffort ? "maker" : "task",
+			description: "test",
+			systemPrompt: "test",
+			tools: ["read"],
+			source: "bundled",
+		},
 		task: "report done",
 		index: 0,
 		id,
 		modelOverride: "mock/mock-model",
 		...(level !== undefined ? { thinkingLevel: level } : {}),
 		parentThinkingLevel: parent,
+		...(makerEffort ? { makerEffort } : {}),
 		authStorage,
 		modelRegistry,
 		settings,
@@ -133,4 +143,17 @@ it("runs a child model whose floor is above the parent's effort at that floor", 
 	expect(run.live.thinkingLevel).toBe(Effort.High);
 	const applied = await run.live.applyAgentModelChange({ effort: ThinkingLevel.Max });
 	expect(applied.effort).toBe(Effort.High);
+}, 30_000);
+
+it("leaves a CUELO maker's effort range uncapped by the parent's effort", async () => {
+	const run = await spawn("MakerRange", {
+		parent: ThinkingLevel.Low,
+		level: Effort.High,
+		thinking: lowToXHigh,
+		makerEffort: { start: "high", max: "xhigh" },
+	});
+
+	expect(run.live.thinkingLevel).toBe(Effort.High);
+	const applied = await run.live.applyAgentModelChange({ effort: ThinkingLevel.XHigh });
+	expect(applied.effort).toBe(Effort.XHigh);
 }, 30_000);

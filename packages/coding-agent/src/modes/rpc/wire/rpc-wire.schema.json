@@ -2478,6 +2478,12 @@
 					"items": {
 						"type": "string"
 					}
+				},
+				"dependsOn": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
 				}
 			},
 			"required": [
@@ -4797,6 +4803,24 @@
 				"type"
 			]
 		},
+		"TodoChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "todo_changed"
+				},
+				"phases": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/TodoPhase"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"phases"
+			]
+		},
 		"IrcMessageEvent": {
 			"type": "object",
 			"properties": {
@@ -5005,6 +5029,9 @@
 				},
 				{
 					"$ref": "#/$defs/TodoAutoClearEvent"
+				},
+				{
+					"$ref": "#/$defs/TodoChangedEvent"
 				},
 				{
 					"$ref": "#/$defs/IrcMessageEvent"
