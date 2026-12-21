@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming after cache expiry or switching to a model without a confirmed warm cache now clears stale reads and useless tool results before the first request.
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

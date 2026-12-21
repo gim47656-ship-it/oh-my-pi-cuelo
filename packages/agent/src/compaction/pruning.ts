@@ -139,6 +139,8 @@ export type SupersedeKeyFn = (toolName: string, args: Record<string, unknown>) =
 export type SupersedeCompleteFn = (message: ToolResultMessage) => boolean;
 
 export interface SupersedePruneConfig extends CacheLookbackConfig {
+	/** The caller has established that the next request cannot reuse the prefix. */
+	cacheCold?: boolean;
 	/** Supersede key function; a newer successful result with the same key supersedes older ones (see {@link SupersedeKeyFn}). */
 	supersedeKey?: SupersedeKeyFn;
 	/**
@@ -451,8 +453,8 @@ function collectUselessResults(
  * read of the same file) and, when `pruneUseless` is set, results their tool
  * flagged contextually useless. Cheap, incremental, and prompt-cache-aware: a
  * candidate is pruned now only when the suffix after it is small (tail case —
- * the read→edit→read loop) or when the context has been idle long enough that
- * the provider cache is cold anyway (then all still-sent candidates flush).
+ * the read→edit→read loop) or when the caller or idle timeout establishes
+ * that the provider cache is cold (then all still-sent candidates flush).
  * Never mutates entries before `keepBoundaryId` (summarized away — not sent),
  * and never walks them unless a sent result's call lives there.
  */
@@ -503,10 +505,8 @@ export function pruneSupersededToolResults(
 		lastMessageTimestamp !== undefined && now - lastMessageTimestamp >= (config.idleFlushMs ?? DEFAULT_IDLE_FLUSH_MS);
 
 	let toPrune: SupersedeCandidate[];
-	if (idle) {
-		// Provider cache is cold (idle exceeds the retention TTL), so re-writing
-		// the sent region costs nothing. Candidates already start at the
-		// compaction boundary (summarized-away entries are never sent).
+	if (config.cacheCold === true || idle) {
+		// Candidates already exclude summarized-away entries.
 		toPrune = candidates;
 	} else {
 		// Mutating a candidate re-writes its suffix (tokens of every message

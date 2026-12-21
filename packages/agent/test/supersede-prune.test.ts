@@ -349,6 +349,39 @@ describe("pruneToolOutputs — supersede priority fold", () => {
 	});
 });
 
+test("confirmed cold flush respects the sent boundary, protected tools and reference bodies", () => {
+	const pairs = [
+		uselessPair(F, T0),
+		readPair("a", T0),
+		uselessPair(F, T0),
+		callPair("skill", {}, F, T0, { useless: true }),
+		readPair("b", T0),
+		readPair("b", T0, "reference", { details: { readReference: "prior" } }),
+		readPair("a", T0),
+	];
+	const entries = pairs.flat();
+	for (const cacheCold of [false, true]) {
+		stalePass(entries, {
+			cacheCold,
+			now: T0,
+			suffixTokenLimit: 0,
+			cacheLookbackPositions: 1,
+			keepBoundaryId: pairs[1][0].id,
+			protectedTools: ["skill"],
+			pruneUseless: true,
+		});
+		expect(texts(pairs.map(pair => pair[1]))).toEqual([
+			F,
+			cacheCold ? S : F,
+			cacheCold ? USELESS_NOTICE : F,
+			F,
+			F,
+			"reference",
+			F,
+		]);
+	}
+});
+
 describe("useless results", () => {
 	test.each<{
 		name: string;

@@ -1,14 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { SUPERSEDED_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import { describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { SUPERSEDED_NOTICE, USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
+import { type SessionHarness, useSessionHarness } from "./helpers/agent-session-8";
 import { createPrefixBindingModel, createUnboundModel } from "./helpers/Ucodingagen19";
 
 const OLD_RESULT = "old file contents\n".repeat(100);
@@ -64,8 +64,8 @@ function toolResult(toolCallId: string, text: string, timestamp: number): ToolRe
 	};
 }
 
-function newSession(model: Model): AgentSession {
-	const sessionManager = SessionManager.inMemory();
+function newSession(harness: SessionHarness, model: Model, settings: Record<string, unknown> = {}): AgentSession {
+	const sessionManager = SessionManager.inMemory(harness.cwd);
 	const now = Date.now();
 	sessionManager.appendMessage({ role: "user", content: "Read the file twice.", timestamp: now - 500 });
 	for (const [label, text, timestamp] of [
@@ -78,16 +78,20 @@ function newSession(model: Model): AgentSession {
 		);
 		sessionManager.appendMessage(toolResult(id, text, timestamp + 50));
 	}
-	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
-	const session = new AgentSession({
-		agent,
+	sessionManager.appendMessage(
+		assistant(model, [{ type: "toolCall", id: "empty", name: "search", arguments: {} }], now - 200),
+	);
+	sessionManager.appendMessage({ ...toolResult("empty", OLD_RESULT, now - 150), toolName: "search", useless: true });
+	sessionManager.appendMessage(assistant(model, [{ type: "text", text: "Done." }], now - 100));
+	const { session } = harness.create({
+		model,
 		sessionManager,
-		settings: Settings.isolated({
-			"compaction.enabled": false,
-			"compaction.dropUseless": false,
+		settings: {
+			"compaction.dropUseless": true,
 			"compaction.supersedeReads": true,
-		}),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+			"compaction.idleThresholdTokens": 120_000,
+			...settings,
+		},
 	});
 	session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 	return session;
@@ -102,33 +106,100 @@ async function runMaintenance(session: AgentSession): Promise<void> {
 	await session.waitForIdle();
 }
 
-function oldResultText(session: AgentSession): string {
-	const message = session.agent.state.messages.find(
-		(candidate): candidate is ToolResultMessage =>
-			candidate.role === "toolResult" && candidate.toolCallId === "read-old",
+function results(messages: readonly AgentMessage[]): string[] {
+	return messages.flatMap(message =>
+		message.role === "toolResult" && message.content[0]?.type === "text" ? [message.content[0].text] : [],
 	);
-	if (!message) throw new Error("Expected the old read result");
-	const text = message.content.find(block => block.type === "text");
-	if (text?.type !== "text") throw new Error("Expected text in the old read result");
-	return text.text;
 }
 
 describe("prefix-bound stale-result pruning", () => {
-	const sessions: AgentSession[] = [];
+	const harness = useSessionHarness();
+	const warm = {
+		state: "warm",
+		inferred: false,
+		tier: "short",
+		touchedAt: Date.now(),
+		cachedTokens: 500,
+		nextTokens: 500,
+	} as const;
+	const expired = { ...warm, state: "cold", reason: { kind: "expired", at: Date.now() - 1 } } as const;
+	const kept = [OLD_RESULT, NEW_RESULT, OLD_RESULT];
+	const flushed = [SUPERSEDED_NOTICE, NEW_RESULT, USELESS_NOTICE];
 
-	afterEach(async () => {
-		for (const session of sessions.splice(0)) await session.dispose();
+	it.each([
+		["expired", expired, {}, flushed],
+		["refresh missed", { ...expired, reason: { kind: "refresh-missed" } }, { idle: false }, flushed],
+		["unknown", undefined, {}, kept],
+		["warm", warm, {}, kept],
+		["persistent", expired, { persistent: true }, kept],
+		["switch", undefined, { switched: true }, flushed],
+		["switch to warm", warm, { switched: true }, kept],
+		["switch with inferred warmth", { ...warm, inferred: true }, { switched: true }, flushed],
+		["experimental", expired, { experimental: true }, kept],
+	] as const)("first user request: %s", async (_name, status, options, expected) => {
+		const {
+			switched,
+			persistent,
+			idle,
+			experimental,
+		}: {
+			switched?: boolean;
+			persistent?: boolean;
+			idle?: boolean;
+			experimental?: boolean;
+		} = options;
+		const target = persistent ? createGpt62Model() : createPrefixBindingModel();
+		if (persistent) harness.authStorage.keys.setRuntime(target.provider, "test-key");
+		const session = newSession(harness, switched ? createUnboundModel() : target, {
+			"compaction.idleEnabled": idle ?? true,
+			"compaction.experimentalContextManagement": experimental ?? false,
+		});
+		if (switched) await session.setModel(target);
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue(status);
+		const send = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			expect(results(session.agent.state.messages)).toEqual(expected);
+			expect(results(session.sessionManager.buildSessionContext().messages)).toEqual(expected);
+		});
+		await session.prompt("Continue");
+		expect(send).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([false, true])("does not rewrite after a cold shake or its cancellation (cancel=%s)", async cancel => {
+		const session = newSession(harness, createPrefixBindingModel(), {
+			"compaction.idleEnabled": true,
+			"compaction.idleMethodOrder": ["shake"],
+			"compaction.idleThresholdTokens": 1,
+		});
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue(expired);
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+		});
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		if (cancel) expect(session.cancelPendingColdCompaction()).toBe(true);
+		await session.prompt("Continue");
+		expect(shake).toHaveBeenCalledTimes(cancel ? 0 : 1);
+		expect(results(session.agent.state.messages)).toEqual(kept);
+	});
+
+	it("flushes both kinds after a turn if the cache has expired", async () => {
+		const session = newSession(harness, createPrefixBindingModel());
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue(expired);
+		await runMaintenance(session);
+		expect(results(session.agent.state.messages)).toEqual(flushed);
 	});
 
 	it.each([
-		["Claude Fable 5.1", createPrefixBindingModel, OLD_RESULT],
-		["GPT-6.2 Sol", createGpt62Model, OLD_RESULT],
-		["unbound control", createUnboundModel, SUPERSEDED_NOTICE],
+		["Claude Fable 5.1", createPrefixBindingModel, kept],
+		["GPT-6.2 Sol", createGpt62Model, kept],
+		["unbound control", createUnboundModel, flushed],
 	] as const)("prunes a superseded read only without prefix binding (%s)", async (_name, createModel, expected) => {
-		const session = newSession(createModel());
-		sessions.push(session);
+		const session = newSession(harness, createModel());
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue(warm);
 		await runMaintenance(session);
-		expect(oldResultText(session)).toBe(expected);
+		expect(results(session.agent.state.messages)).toEqual(expected);
 	});
 });
 

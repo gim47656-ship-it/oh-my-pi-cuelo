@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Callers can pass `cacheCold: true` to prune stale tool results without waiting for the idle timeout.
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

@@ -74,6 +74,7 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
+import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
@@ -408,6 +409,14 @@ const PRUNE_CACHE_WARM_SUFFIX_TOKENS = 8_000;
  * still-warm prefix is busted by the flush. 90 min leaves margin over the 1h TTL.
  */
 const PRUNE_IDLE_FLUSH_MS = 90 * 60_000;
+
+function canFlushStaleResults(model: Model, status: PromptCacheStatus | undefined, modelSwitched: boolean): boolean {
+	// As in the idle gate, an inferred warm entry may belong to the previous model.
+	if (modelSwitched) return status?.state !== "warm" || status.inferred;
+	if (status?.state !== "cold") return false;
+	const kind = status.reason?.kind;
+	return (kind === "expired" || kind === "refresh-missed") && !isPromptCachePersistent(model);
+}
 
 /** How long a cold-resume submission waits for an in-flight Spotlight access probe before deciding without it. */
 const SPOTLIGHT_PROBE_WAIT_MS = 2_000;
@@ -1108,9 +1117,8 @@ export class SessionMaintenance {
 	/**
 	 * Per-turn stale-result pass: prune older `read` results that a newer read
 	 * of the same file has made stale, plus results their tool flagged
-	 * contextually useless. Cache-aware (only fires when the suffix after a
-	 * candidate is small or the session has been idle long enough that the
-	 * provider prompt cache is cold), so it is cheap to run every turn. Gated
+	 * contextually useless. Rewrites only a small suffix unless the cache is
+	 * cold or the idle timeout has elapsed. Gated
 	 * on the `compaction.supersedeReads` and `compaction.dropUseless` settings.
 	 *
 	 * Persists via `rewriteEntries` like every other history rewrite — the
@@ -1118,7 +1126,7 @@ export class SessionMaintenance {
 	 * (`/fork`, `/tan`) and resume rebuild a divergent prefix and cold-miss the
 	 * provider prompt cache.
 	 */
-	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
+	async #pruneStaleToolResults(options?: { cacheCold?: boolean }): Promise<PruneResult | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const branchEntries = this.#host.sessionManager.getBranchView();
@@ -1132,8 +1140,7 @@ export class SessionMaintenance {
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
 				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
-				// Never re-write summarized-away entries; only flush the whole sent
-				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
+				cacheCold: options?.cacheCold,
 				keepBoundaryId,
 				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
@@ -3731,7 +3738,15 @@ export class SessionMaintenance {
 		const compactionSettings = this.#compactionSettings;
 
 		if (cold && !cold.suppressed) {
-			await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, options?.followupQuery);
+			const ran = await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, options?.followupQuery);
+			if (
+				!ran &&
+				!compactionSettings.experimentalContextManagement &&
+				this.#model === model &&
+				canFlushStaleResults(model, this.#host.getPromptCacheStatus(), cold.modelSwitched)
+			) {
+				await this.#pruneStaleToolResults({ cacheCold: true });
+			}
 		}
 
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
@@ -4574,9 +4589,20 @@ export class SessionMaintenance {
 		// Stale-result pass runs every turn, before any threshold gating: it is
 		// cheap (bails when no candidate) and independent of the compaction
 		// setting.
+		const model = this.#model;
 		const supersedeResult = this.#usesExperimentalContextManagement()
 			? undefined
-			: await this.#pruneStaleToolResults();
+			: await this.#pruneStaleToolResults({
+					// Pre-prompt error recovery disables autoContinue; let the cold-resume pass go first there.
+					cacheCold:
+						autoContinue &&
+						model &&
+						canFlushStaleResults(
+							model,
+							this.#host.getPromptCacheStatus(),
+							this.#hasOutstandingModelSwitch(model),
+						),
+				});
 
 		const compactionSettings = this.#compactionSettings;
 		if (
