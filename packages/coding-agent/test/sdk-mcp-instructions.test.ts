@@ -205,7 +205,7 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 
 	it("bounds mounted route guidance deterministically and lists the live command inventory", async () => {
 		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
-		const settings = Settings.isolated({ "mcp.namespaceThreshold": 0 });
+		const settings = Settings.isolated({});
 		await withSession({ hasUI: true, settings }, async session => {
 			const prompt = await eventually(
 				() => promptOf(session),
@@ -221,10 +221,9 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 				'- `mcp__instr_row_cl` (MCP tool "row_cl") — Bounded guidance fixture tool cl.',
 			);
 			expect(prompt).toContain("omitted");
-			// The tool the bound omits still appears once, on its catalog line.
-			const omittedLine = lines.find(
-				line => line.includes("mcp__instr_row_cm") && line.includes("Bounded guidance fixture tool cm."),
-			);
+		// CUELO lists command names without duplicating their help text.
+		const omittedLine = lines.find(line => line.includes("mcp__instr_row_cm"));
+		expect(omittedLine).toBe("- `mcp__instr_row_cm`");
 			expect(omittedLine).not.toContain("(MCP tool");
 			const mountedRows = session
 				.getToolCommandEntries()
@@ -239,7 +238,8 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 	it("collapses a server above the namespace threshold into one bash command", async () => {
 		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
 		const command = mcpCommandName(mcpToolNameParts("instr", "row_aa").server);
-		await withSession({ hasUI: true }, async session => {
+		const settings = Settings.isolated({ "mcp.namespaceThreshold": 12 });
+		await withSession({ hasUI: true, settings }, async session => {
 			const prompt = await eventually(
 				() => promptOf(session),
 				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(`- \`${command}\``),
@@ -278,15 +278,13 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		20_000,
 	);
 
-	it("keeps deferred MCP tools top-level when the CLI list omits bash", async () => {
+	it("keeps unrequested deferred MCP tools out of an explicit read-only roster", async () => {
 		await withSession({ hasUI: true, toolNames: ["read"] }, async session => {
-			const activeNames = await eventually(
-				() => session.getActiveToolNames(),
-				names => names.includes(MCP_TOOL_NAME),
-			);
+			expect(await eventually(() => session.hasMCPManagerTool(MCP_TOOL_NAME), Boolean)).toBe(true);
+			const activeNames = session.getActiveToolNames();
 			expect(activeNames).toContain("read");
 			expect(activeNames).not.toContain("write");
-			expect(activeNames).toContain(MCP_TOOL_NAME);
+			expect(activeNames).not.toContain(MCP_TOOL_NAME);
 			expect(session.getToolCommandEntries()).toEqual([]);
 			expect(textOf(await session.getToolByName(MCP_TOOL_NAME)?.execute("deferred", {}))).toBe(TOOL_RESULT);
 		});
@@ -310,15 +308,13 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		});
 	}, 20_000);
 
-	it("mounts deferred tools when an explicit session includes bash", async () => {
+	it("does not mount unrequested deferred tools just because bash was requested", async () => {
 		await withSession({ hasUI: true, toolNames: ["bash"] }, async session => {
-			const mountedNames = await eventually(
-				() => session.getToolCommandEntries().map(entry => entry.name),
-				names => names.includes(MCP_TOOL_NAME),
-			);
+			expect(await eventually(() => session.hasMCPManagerTool(MCP_TOOL_NAME), Boolean)).toBe(true);
+			const mountedNames = session.getToolCommandEntries().map(entry => entry.name);
 			expect(session.getActiveToolNames()).not.toContain("read");
 			expect(session.getActiveToolNames()).not.toContain(MCP_TOOL_NAME);
-			expect(mountedNames).toContain(MCP_TOOL_NAME);
+			expect(mountedNames).not.toContain(MCP_TOOL_NAME);
 		});
 	}, 20_000);
 

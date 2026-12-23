@@ -149,6 +149,15 @@ describe("agy conversation sweep", () => {
 		return file;
 	}
 
+	it("keeps every conversation by default", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sweep-"));
+		dirs.push(root);
+		const now = Date.now();
+		const idle = store(path.join(root, "a"), 15 * DAY_MS, now);
+		await sweepConversations(root, now);
+		expect(fs.existsSync(idle)).toBe(true);
+	});
+
 	it("deletes conversations idle for 14 days in every account, at most once a day", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sweep-"));
 		dirs.push(root);
@@ -156,27 +165,18 @@ describe("agy conversation sweep", () => {
 		const idle = store(path.join(root, "a"), 15 * DAY_MS, now);
 		const recent = store(path.join(root, "b"), 13.5 * DAY_MS, now);
 
-		await sweepConversations(root, now);
-		expect(fs.existsSync(idle)).toBe(false);
-		expect(fs.existsSync(`${idle}.ledger`)).toBe(false);
-		expect(fs.existsSync(recent)).toBe(true);
-
-		// Idle past 14 days by now, but the day since the last sweep has not passed.
-		await sweepConversations(root, now + 0.75 * DAY_MS);
-		expect(fs.existsSync(recent)).toBe(true);
-	});
-
-	it("keeps every conversation while the sweep is turned off", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sweep-"));
-		dirs.push(root);
-		const now = Date.now();
-		const idle = store(path.join(root, "a"), 15 * DAY_MS, now);
-		configureAgyConversationSweep(false);
+		configureAgyConversationSweep(true);
 		try {
 			await sweepConversations(root, now);
+			expect(fs.existsSync(idle)).toBe(false);
+			expect(fs.existsSync(`${idle}.ledger`)).toBe(false);
+			expect(fs.existsSync(recent)).toBe(true);
+
+			// Idle past 14 days by now, but the day since the last sweep has not passed.
+			await sweepConversations(root, now + 0.75 * DAY_MS);
 		} finally {
-			configureAgyConversationSweep(true);
+			configureAgyConversationSweep(false);
 		}
-		expect(fs.existsSync(idle)).toBe(true);
+		expect(fs.existsSync(recent)).toBe(true);
 	});
 });

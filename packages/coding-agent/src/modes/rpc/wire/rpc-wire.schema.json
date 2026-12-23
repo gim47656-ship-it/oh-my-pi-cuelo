@@ -2478,6 +2478,12 @@
 					"items": {
 						"type": "string"
 					}
+				},
+				"dependsOn": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
 				}
 			},
 			"required": [
@@ -4918,6 +4924,24 @@
 			],
 			"description": "The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."
 		},
+		"TodoChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "todo_changed"
+				},
+				"phases": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/TodoPhase"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"phases"
+			]
+		},
 		"IrcMessageEvent": {
 			"type": "object",
 			"properties": {
@@ -5129,6 +5153,9 @@
 				},
 				{
 					"$ref": "#/$defs/TodoUpdatedEvent"
+				},
+				{
+					"$ref": "#/$defs/TodoChangedEvent"
 				},
 				{
 					"$ref": "#/$defs/IrcMessageEvent"

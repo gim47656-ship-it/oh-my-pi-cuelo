@@ -2642,6 +2642,7 @@ describe("openai-codex streaming", () => {
 			expect(ws.requests).toHaveLength(3);
 			expect(ws.sockets.some(socket => socket.readyState === MockWebSocket.CLOSED)).toBe(true);
 			expect(result.stopReason).toBe("error");
+			expect(AIError.retriable(result.errorId)).toBe(true);
 			expect(result.errorMessage).toContain("whitespace-only tool-call argument delta");
 			expect(result.errorMessage).toContain(itemId);
 		},
@@ -2671,6 +2672,7 @@ describe("openai-codex streaming", () => {
 
 		expect(ws.requests).toHaveLength(3);
 		expect(result.stopReason).toBe("error");
+		expect(AIError.retriable(result.errorId)).toBe(false);
 		expect(result.errorMessage).toContain("repeated a 3-line block");
 		expect(result.errorMessage).toContain("ctc_rows");
 		expect(result.content.some(block => block.type === "toolCall")).toBe(false);

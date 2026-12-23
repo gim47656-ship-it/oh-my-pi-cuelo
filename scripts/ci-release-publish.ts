@@ -263,7 +263,7 @@ async function rewriteManifest(pkg: PublishPackage, write: boolean): Promise<Pac
 	return manifest;
 }
 
-async function preparePackage(pkg: PublishPackage): Promise<PackageManifest> {
+export async function preparePackage(pkg: PublishPackage): Promise<PackageManifest> {
 	const pkgDir = path.join(repoRoot, pkg.dir);
 	for (const argv of pkg.preBuild ?? []) {
 		await $`${argv}`.cwd(pkgDir);

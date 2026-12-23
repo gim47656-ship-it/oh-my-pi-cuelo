@@ -256,6 +256,7 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
 		settings: options.settings,
+		toolSession: options.toolSession,
 		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
 	});
 	if (options.settings) kernelEnvKeys.set(kernel, envPassthroughKey(options.settings));
@@ -405,7 +406,7 @@ async function executeWithKernel(
 
 async function ensureKernelAvailable(cwd: string, options: PythonExecutorOptions): Promise<void> {
 	const availability = await waitForPromiseWithCancellation(
-		checkPythonKernelAvailability(cwd, options.interpreter, { settings: options.settings }),
+		checkPythonKernelAvailability(cwd, options.interpreter, { settings: options.settings, scopeSession: options.toolSession }),
 		options,
 		PythonExecutionCancelledError,
 	);

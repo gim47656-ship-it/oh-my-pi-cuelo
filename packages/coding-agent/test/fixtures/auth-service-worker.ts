@@ -13,6 +13,7 @@ export interface AuthProbe {
 	key(provider: string, sessionId: string): Promise<string | undefined>;
 	keyError(provider: string, sessionId: string): Promise<{ missingApiKey: boolean; message: string }>;
 	accountId(provider: string, sessionId: string): Promise<string | undefined>;
+	pinInfo(provider: string, sessionId: string): Promise<{ label: string | undefined; seats: number[] }>;
 	restrict(provider: string, sessionId: string, identityKeys: string[]): Promise<number>;
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
@@ -66,6 +67,10 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			}
 		},
 		accountId: async (provider, sessionId) => storage.oauth.identity(provider, sessionId)?.accountId,
+		pinInfo: async (provider, sessionId) => ({
+			label: storage.sessions.exactLabel(provider, sessionId),
+			seats: storage.credentials.oauthSeatIds(provider),
+		}),
 		restrict: async (provider, sessionId, identityKeys) =>
 			leases.push(storage.sessions.restrict(provider, sessionId, identityKeys)) - 1,
 		unrestrict: async (provider, sessionId, handle) => {
