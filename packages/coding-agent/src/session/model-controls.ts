@@ -531,12 +531,19 @@ export class ModelControls {
 		});
 	}
 
+	/** Responses routes, plus Main Opus: live runs kept its prompt cache across per-message effort changes. */
+	#localStepRoute(model: Model): boolean {
+		const route = localEffortRoute(model);
+		return route === "responses" || (route === "anthropic" && model.id.startsWith("claude-opus-") &&
+			!this.#autoLoad.child && !Reflect.has(this.#host.settings, Symbol.for("cuelo.makerEffort")));
+	}
+
 	startLocalEffortStep(messages: readonly LocalEffortMessage[], context: LocalEffortContext): void {
 		this.#clearLocalEffortStep();
 		const model = this.#model;
 		const result = context.toolResults.at(-1);
 		if (!this.#autoThinking || !model || !result || context.message.role !== "assistant" ||
-			localEffortRoute(model) !== "responses" || this.#localEffortRejected(model) ||
+			!this.#localStepRoute(model) || this.#localEffortRejected(model) ||
 			this.#holdLocalStepGeneration === this.#host.promptGeneration()) return;
 		// A replayed assistant tail can yield a new tool result. Its durable
 		// decision, if any, wins over inference, even when it originally skipped.
