@@ -459,12 +459,12 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	/** A finished side request: forget its map entry, stop agy and delete the conversations this host created. */
+	/** Stop the side session while retaining its history. */
 	releaseSession(sessionId: string): Promise<void> | undefined {
 		const session = this.#session;
 		if (session?.id !== sessionId) return;
 		session.states.delete(session.key);
-		return this.dispose().catch(error => {
+		return this.dispose(false).catch(error => {
 			logger.debug("Antigravity CLI released session did not dispose cleanly", { error: String(error) });
 		});
 	}
@@ -477,8 +477,8 @@ export class AgyHost implements ProviderSessionState {
 		this.#unreportedUsage = undefined;
 	}
 
-	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
-	async dispose(): Promise<void> {
+	/** Only ephemeral hosts without a session discard their own conversations. */
+	async dispose(discardConversations = true): Promise<void> {
 		this.close();
 		await withTimeout(
 			Promise.all(this.#exits),
@@ -486,7 +486,9 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI did not exit",
 			this.#options.schedule,
 		);
-		await Promise.all([...this.#ownedConversations].map(([id, dir]) => deleteConversation(dir, id)));
+		if (discardConversations) {
+			await Promise.all([...this.#ownedConversations].map(([id, dir]) => deleteConversation(dir, id)));
+		}
 		this.#ownedConversations.clear();
 		this.#resumedConversations.clear();
 	}

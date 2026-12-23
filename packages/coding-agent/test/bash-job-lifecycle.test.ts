@@ -9,6 +9,7 @@ import { BashTool } from "../src/tools/bash";
 import { releaseShellSessions } from "../src/exec/bash-executor";
 import { runEvalShell } from "../src/eval/shell-bridge";
 import { WriteTool } from "../src/tools/write";
+import { formatAsyncSuccessPreview } from "../src/session/async-job-delivery";
 
 let dir: TempDir;
 let manager: AsyncJobManager;
@@ -80,7 +81,7 @@ it("refuses a shell launch at capacity without starting untracked work", async (
 	try {
 		const tool = new BashTool({ ...session(), asyncJobManager: full });
 		const result = await tool.execute("no-slot", { command: "echo ran > marker &" });
-		expect(result.isError).toBe(true);
+		expect(result.details?.exitCode).toBe(1);
 		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("background job limit") });
 		expect(result.details?.backgroundJobs).toBeUndefined();
 		expect(full.getAllJobs().map(job => job.type)).toEqual(["task"]);
@@ -331,4 +332,14 @@ it.skipIf(process.platform === "win32")("gives a background job the session iden
 	if (!result.details?.async?.jobId) throw new Error("expected background job");
 	await manager.waitForAll();
 	expect(await Bun.file(dir.join("env.txt")).text()).toBe(`${dir.path()}|${sessionFile}|bg-env`);
+});
+
+it("links a minimized success preview to the raw capture instead of saving a copy", async () => {
+	const job: Pick<AsyncJob, "type" | "status" | "latestDetails"> = {
+		type: "bash",
+		status: "completed",
+		latestDetails: { exitCode: 0, meta: { minimized: { filter: "f", inputBytes: 2, outputBytes: 1, artifactId: "raw" } } },
+	};
+	const preview = await formatAsyncSuccessPreview("x".repeat(13_000), job as AsyncJob, async () => "copy");
+	expect(preview).toEndWith("full output at local://raw.log");
 });

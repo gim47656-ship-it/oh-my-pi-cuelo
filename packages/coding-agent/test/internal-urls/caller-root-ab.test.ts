@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { registerArtifactsDir, resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -161,6 +161,40 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 		const rootC = path.join(dir, "c", "main.jsonl");
 		await grep(rootC, "B", "history");
 		await grep(rootC, "B", "agent");
+	});
+
+	it("R1-OAI-2: an unsaved root can read its own temp lease, not another root's registrations", async () => {
+		const registry = new AgentRegistry();
+		const own = path.join(dir, "unsaved-a");
+		const ownLease = path.join(dir, "lease-a");
+		const foreign = path.join(dir, "lease-b");
+		const unowned = path.join(dir, "lease-unowned");
+		const session = { ...makeSession(dir), agentRegistry: registry, getAgentId: () => "RootA" };
+		await Bun.write(path.join(own, "Worker.md"), "OWN OUTPUT");
+		await Bun.write(path.join(ownLease, "Owned.md"), "OWN LEASE");
+		await Bun.write(path.join(foreign, "Foreign.md"), "FOREIGN OUTPUT");
+		await Bun.write(path.join(unowned, "Unowned.md"), "UNATTRIBUTED OUTPUT");
+		const unregister = [
+			registerArtifactsDir(ownLease, session),
+			registerArtifactsDir(foreign, { ...session, agentRegistry: new AgentRegistry() }),
+			registerArtifactsDir(unowned),
+		];
+		const context = {
+			agentRegistry: registry,
+			session,
+			localProtocolOptions: { getArtifactsDir: () => own },
+		};
+		const router = InternalUrlRouter.instance();
+		try {
+			expect(resourceText(await router.resolve("agent://Worker", context))).toContain("OWN OUTPUT");
+			expect(resourceText(await router.resolve("agent://Owned", context))).toContain("OWN LEASE");
+			await expect(router.resolve("agent://Foreign", context)).rejects.toThrow("Foreign");
+			await expect(router.resolve("agent://Unowned", context)).rejects.toThrow("Unowned");
+			expect(readdirs).not.toContain(foreign);
+			expect(readdirs).not.toContain(unowned);
+		} finally {
+			for (const cleanup of unregister) cleanup();
+		}
 	});
 
 	it("agent://Worker/<field> pairs the sidecar with the SAME root as the matched Worker.md", async () => {

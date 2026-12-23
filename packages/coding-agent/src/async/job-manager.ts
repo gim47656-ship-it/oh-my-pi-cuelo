@@ -177,6 +177,7 @@ export interface AsyncJob {
 	resultTail?: JobResultTail;
 	/** Unused long-first-wait credit: this job spent its nonzero foreground window before promotion. */
 	foregroundWindowSpent?: boolean;
+	completion?: Readonly<{ agentId: string; startTime: number; output: string }>;
 	id: string;
 	type: AsyncJobType;
 	status: "running" | "completed" | "failed" | "cancelled";
@@ -389,6 +390,7 @@ interface AsyncJobDelivery {
 		| "agentOutputPublished"
 		| "latestDetails"
 		| "request"
+		| "completion"
 	>;
 }
 
@@ -1042,7 +1044,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const job = this.#jobs.get(id);
 		if (!job) return false;
 		if (filter && job.ownerId !== filter.ownerId) return false;
-		if (job.status !== "running") return false;
+		if (job.status !== "running" || job.latestDetails?.cancelRefusal) return false;
 		job.status = "cancelled";
 		job.abortController.abort();
 		this.#notifyJobsChanged(id);
@@ -1279,7 +1281,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#cancelJobs(filter?: AsyncJobFilter, reason?: unknown): void {
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
-			if (job.status !== "running") continue;
+			if (job.status !== "running" || job.latestDetails?.cancelRefusal) continue;
 			job.status = "cancelled";
 			job.abortController.abort(reason);
 			this.#notifyJobsChanged(job.id);
@@ -1986,6 +1988,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						label: job.label,
 						intent: job.intent,
 						structured: job.structured,
+						completion: job.completion,
 						agentId: job.agentId,
 						agentOutputPublished: job.agentOutputPublished,
 						latestDetails: job.latestDetails,

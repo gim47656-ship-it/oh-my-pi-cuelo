@@ -198,6 +198,7 @@ class RemoteCredentials
 			get: "callSync",
 			all: "callSync",
 			list: "callSync",
+			oauthSeatIds: "callSync",
 			has: "callSync",
 			hasOAuth: "callSync",
 			hasSubscription: "callSync",
@@ -353,7 +354,8 @@ interface RemoteLease {
 
 class RemoteSessions
 	extends remoteClass<AuthStorageProtocol>()(
-		{ pin: "callSync", permits: "callSync", release: "callSync" },
+		{ pin: "callSync", exactLabel: "callSync", permits: "callSync", release: "callSync",
+			isRestricted: "callSync", isExplicit: "callSync", releaseAutomatic: "callSync" },
 		"sessions.",
 	)
 	implements SessionsApi

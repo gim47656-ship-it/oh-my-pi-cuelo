@@ -2137,6 +2137,123 @@ describe("computer worker round trips", () => {
 		});
 	});
 
+	it("R1-OAI-7: checks the parent of a lone positional stale-ref match in a large pool", async () => {
+		const native = new FakeNativeSession();
+		const parent = (title: string): AxNode => ({ ...axNode, ref: "parent", role: "row", title });
+		let refresh = false;
+		let nextParent = "Other row";
+		const candidates = Array.from({ length: 9 }, (_, i) => ({ ...axNode, ref: `fresh-${i}`, x: axNode.x! + i * 50 }));
+		native.axFind = async () => {
+			const nodes = refresh ? candidates : [axNode];
+			return { nodes, complete: true, visited: nodes.length, truncated: false, unread: 0 };
+		};
+		native.axNode = async ref => {
+			if (refresh && ref === axNode.ref) throw new Error("StaleRef: old control");
+			return candidates.find(candidate => candidate.ref === ref) ?? axNode;
+		};
+		vi.spyOn(native, "axParent").mockImplementation(async (ref?: string) =>
+			ref === axNode.ref ? parent("Original row") : ref === "fresh-0" ? parent(nextParent) : null);
+		const press = vi.spyOn(native, "axClick");
+		const { value, error } = worker(native);
+		await value('const win = await desktop.window("42"); (await win.find({role: "button"})).length');
+		refresh = true;
+		const click = 'const win = await desktop.window("42"); await win.ref("e1").click()';
+		expect((await error(click)).message).toContain("reacquire refused (parent-mismatch)");
+		expect(press).not.toHaveBeenCalled();
+		nextParent = "Original row";
+		await value(click);
+		expect(press).toHaveBeenCalledWith("fresh-0", expect.anything());
+	});
+
+	it("R1-OAI-1: refuses to move a stale snapshot ref onto a same-titled sibling under unnamed rows", async () => {
+		const native = new FakeNativeSession();
+		const rows = (deletes: string[]) =>
+			[
+				'- window "Editor" [ref=e0]',
+				'  - list "Files" [ref=e3]',
+				...deletes.flatMap((ref, index) => [`    - row [ref=r${index}]`, `      - button "Delete" [ref=${ref}]`]),
+			].join("\n");
+		let snapshot = rows(["e1", "e2"]);
+		let survivor: AxNode = { ...axNode, ref: "e2", title: "Delete" };
+		native.axSnapshot = async () => ({ text: snapshot });
+		native.axNode = async ref => {
+			if (ref === "e1") throw new Error("StaleRef: row removed");
+			return survivor;
+		};
+		native.axFind = async () => ({ nodes: [survivor], complete: true, visited: 1, truncated: false, unread: 0 });
+		vi.spyOn(native, "axParent").mockImplementation(async (ref?: string) => {
+			if (ref === survivor.ref) return { ...axNode, ref: "r0", role: "row", title: undefined };
+			if (ref === "r0") return { ...axNode, ref: "e3", role: "list", title: "Files" };
+			if (ref === "e3") return { ...axNode, ref: "e0", role: "window", title: "Editor" };
+			return null;
+		});
+		const perform = vi.spyOn(native, "axPerform");
+		const { value, error } = worker(native);
+		const press = 'const win = await desktop.window("42"); await win.ax(); await win.ref("e1").press()';
+		expect((await error(press)).message).toContain("reacquire refused (ambiguous)");
+		expect(perform).not.toHaveBeenCalled();
+
+		// A snapshot with one such button still lets its re-rendered replacement take the input.
+		snapshot = rows(["e1"]);
+		survivor = { ...survivor, ref: "e9" };
+		await value(press);
+		expect(perform.mock.calls.map(call => call.slice(0, 2))).toEqual([["e9", "press"]]);
+	});
+
+	it("R1-OAI-1: refuses to move a stale find() ref onto an identical sibling found in the same batch", async () => {
+		const native = new FakeNativeSession();
+		const first: AxNode = { ...axNode, ref: "b1", title: "Delete" };
+		const second: AxNode = { ...axNode, ref: "b2", title: "Delete", y: axNode.y! + 40 };
+		let stale = false;
+		native.axFind = async () => {
+			const nodes = stale ? [second] : [first, second];
+			return { nodes, complete: true, visited: nodes.length, truncated: false, unread: 0 };
+		};
+		native.axNode = async ref => {
+			if (stale && ref === first.ref) throw new Error("StaleRef: row removed");
+			return ref === second.ref ? second : first;
+		};
+		vi.spyOn(native, "axParent").mockImplementation(async (ref?: string) => {
+			if (ref === first.ref || ref === second.ref) return { ...axNode, ref: "l1", role: "list", title: "Files" };
+			if (ref === "l1") return { ...axNode, ref: "w1", role: "window", title: "Editor" };
+			return null;
+		});
+		const perform = vi.spyOn(native, "axPerform");
+		const { value, error } = worker(native);
+		expect(await value('const win = await desktop.window("42"); (await win.find({role: "button"})).length')).toBe(2);
+		stale = true;
+		expect((await error('const win = await desktop.window("42"); await win.ref("b1").press()')).message).toContain(
+			"reacquire refused (ambiguous)",
+		);
+		expect(perform).not.toHaveBeenCalled();
+	});
+
+	it("refuses to move a ref from an incomplete find() onto a same-named control elsewhere", async () => {
+		const native = new FakeNativeSession();
+		const first: AxNode = { ...axNode, ref: "b1", title: "Delete" };
+		let survivor: AxNode = { ...axNode, ref: "b2", title: "Delete", y: axNode.y! + 400 };
+		let stale = false;
+		native.axFind = async () => ({ nodes: [stale ? survivor : first], complete: stale, visited: 1, truncated: !stale, unread: 0 });
+		native.axNode = async ref => {
+			if (stale && ref === first.ref) throw new Error("StaleRef: row removed");
+			return stale ? survivor : first;
+		};
+		vi.spyOn(native, "axParent").mockImplementation(async (ref?: string) =>
+			ref === "l1" ? { ...axNode, ref: "w1", role: "window", title: "Editor" } : { ...axNode, ref: "l1", role: "list", title: "Files" });
+		const perform = vi.spyOn(native, "axPerform");
+		const { value, error } = worker(native);
+		await value('const win = await desktop.window("42"); (await win.find({role: "button", limit: 1})).length');
+		stale = true;
+		const press = 'const win = await desktop.window("42"); await win.ref("b1").press()';
+		expect((await error(press)).message).toContain("reacquire refused (ambiguous)");
+		expect(perform).not.toHaveBeenCalled();
+
+		// A re-rendered control in the same place still takes the input.
+		survivor = { ...first, ref: "b3" };
+		await value(press);
+		expect(perform.mock.calls.map(call => call.slice(0, 2))).toEqual([["b3", "press"]]);
+	});
+
 	it("returns and reports a drag the native side made as a text selection", async () => {
 		const native = new FakeNativeSession();
 		const { run } = worker(native);
@@ -2152,7 +2269,7 @@ describe("computer worker round trips", () => {
 		expect(text).toContain("no mouse input");
 		expect(text).not.toContain("\n");
 		native.dragSelection = null;
-		expect(payloadOf(await drag())).toMatchObject({ returnValue: undefined, displays: [] });
+		expect(payloadOf(await drag())).toMatchObject({ returnValue: { action: "drag", status: "unverified" }, displays: [] });
 		// The notice stays one short line, JSON escaping included; the return value keeps the selection whole.
 		for (const [selection, full] of [
 			["a".repeat(300), "a".repeat(300)],
@@ -2177,7 +2294,7 @@ describe("computer worker round trips", () => {
 		const result = await worker(native).run(
 			'const win = await desktop.window("42"); await win.drag([[1, 2], [30, 2]])',
 		);
-		expect(payloadOf(result).returnValue).toBeUndefined();
+		expect(payloadOf(result).returnValue).toMatchObject({ action: "drag", status: "unverified" });
 		expect(payloadOf(result).displays).toEqual([{ type: "text", text: native.dragNote }]);
 	});
 

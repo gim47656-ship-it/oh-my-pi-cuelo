@@ -5,11 +5,13 @@ import * as path from "node:path";
 import {
 	$envExact,
 	$otelEnv,
+	checkCueloSandboxGit,
 	claimOmpOtelEnvFileEntry,
 	filterChildShellEnv,
 	filterProcessEnv,
 	getDbBusyTimeoutMs,
 	parseEnvFile,
+	prepareCueloSandboxEnv,
 	setInteractiveHost,
 	stripGitRepoLocationEnv,
 	withOmpOtelEnv,
@@ -31,6 +33,174 @@ function tempProject(dotenv: string, extra: Record<string, string> = {}): string
 	for (const name in files) fs.writeFileSync(path.join(dir, name), files[name]!);
 	return dir;
 }
+
+describe("CUELO sandbox git cleanup", () => {
+	const tempDir = (): string => {
+		const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-sandbox-git-")));
+		tempDirs.push(dir);
+		return dir;
+	};
+	const git = (cwd: string, ...args: string[]): void => {
+		const result = Bun.spawnSync(
+			["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", ...args],
+			{ env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } },
+		);
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+	};
+
+	it("leaves a pre-existing nested repository alone when it is staged as a gitlink", () => {
+		const root = tempDir();
+		const home = tempDir();
+		git(root, "init", "-q");
+		const child = path.join(root, "child");
+		fs.mkdirSync(child);
+		git(child, "init", "-q");
+		fs.writeFileSync(path.join(child, "file.txt"), "x");
+		git(child, "add", "file.txt");
+		git(child, "commit", "-qm", "child");
+		prepareCueloSandboxEnv({}, root, home, home);
+		git(root, "add", "child");
+		checkCueloSandboxGit(root);
+		expect(fs.statSync(path.join(child, ".git")).isDirectory()).toBe(true);
+		expect(fs.readdirSync(child).filter(name => name.includes("cuelo-quarantine"))).toEqual([]);
+	});
+
+	it.skipIf(onWindows)("leaves a pre-existing alias alone when only the index stages a gitlink there", () => {
+		const root = tempDir();
+		const home = tempDir();
+		git(root, "init", "-q");
+		git(root, "commit", "-qm", "root", "--allow-empty");
+		const child = path.join(root, "child");
+		fs.symlinkSync(tempDir(), child);
+		prepareCueloSandboxEnv({}, root, home, home);
+		const head = fs.readFileSync(path.join(root, ".git", "refs", "heads", "main"), "utf8").trim();
+		git(root, "update-index", "--add", "--cacheinfo", `160000,${head},child`);
+		checkCueloSandboxGit(root);
+		expect(fs.readdirSync(root).sort()).toEqual([".git", "child"]);
+	});
+
+	it("still quarantines a nested repository the sandbox created and staged", () => {
+		const root = tempDir();
+		const home = tempDir();
+		git(root, "init", "-q");
+		prepareCueloSandboxEnv({}, root, home, home);
+		// Kernel birth times use a coarse clock; step past one tick so the new repository is clearly younger.
+		Bun.sleepSync(20);
+		const child = path.join(root, "child");
+		fs.mkdirSync(child);
+		git(child, "init", "-q");
+		fs.writeFileSync(path.join(child, "file.txt"), "x");
+		git(child, "add", "file.txt");
+		git(child, "commit", "-qm", "child");
+		git(root, "add", "child");
+		expect(checkCueloSandboxGit(root)).toContain("quarantined newly created Git metadata");
+		expect(fs.existsSync(path.join(child, ".git"))).toBe(false);
+	});
+
+	it("quarantines a repository initialized after the snapshot inside a pre-existing empty .git directory", () => {
+		const root = tempDir();
+		const home = tempDir();
+		git(root, "init", "-q");
+		const child = path.join(root, "child");
+		fs.mkdirSync(path.join(child, ".git"), { recursive: true });
+		prepareCueloSandboxEnv({}, root, home, home);
+		Bun.sleepSync(20);
+		git(child, "init", "-q");
+		fs.writeFileSync(path.join(child, "file.txt"), "x");
+		git(child, "add", "file.txt");
+		git(child, "commit", "-qm", "child");
+		git(root, "add", "child");
+		expect(checkCueloSandboxGit(root)).toContain("quarantined newly created Git metadata");
+		expect(fs.existsSync(path.join(child, ".git"))).toBe(false);
+	});
+
+	it.skipIf(onWindows)(
+		"quarantines a staged gitlink whose .git entry is a FIFO instead of blocking on it",
+		() => {
+			const root = tempDir();
+			const home = tempDir();
+			git(root, "init", "-q");
+			const child = path.join(root, "child");
+			fs.mkdirSync(child);
+			git(child, "init", "-q");
+			fs.writeFileSync(path.join(child, "file.txt"), "x");
+			git(child, "add", "file.txt");
+			git(child, "commit", "-qm", "child");
+			// The snapshot and cleanup run in a child process: a blocking FIFO open would hang it, never this suite.
+			const script = [
+				`import { prepareCueloSandboxEnv, checkCueloSandboxGit } from ${JSON.stringify(envModulePath)};`,
+				"import * as fs from 'node:fs';",
+				`const root = ${JSON.stringify(root)}, child = ${JSON.stringify(child)};`,
+				`prepareCueloSandboxEnv({}, root, ${JSON.stringify(home)}, ${JSON.stringify(home)});`,
+				"Bun.sleepSync(20);",
+				"Bun.spawnSync(['git', '-C', root, 'add', 'child'], { env: { PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });",
+				"fs.renameSync(child + '/.git', child + '/saved');",
+				"Bun.spawnSync(['mkfifo', child + '/.git']);",
+				"process.stdout.write(checkCueloSandboxGit(root));",
+			].join("\n");
+			const result = Bun.spawnSync([process.execPath, "--no-install", "--eval", script], { timeout: 10_000 });
+			expect({ exitCode: result.exitCode, stderr: result.stderr.toString() }).toEqual({ exitCode: 0, stderr: "" });
+			expect(result.stdout.toString()).toContain("quarantined newly created Git metadata");
+			expect(fs.existsSync(path.join(child, ".git"))).toBe(false);
+		},
+		15_000,
+	);
+
+	it("does not treat a gitfile naming an ordinary directory as Git metadata", () => {
+		const dir = tempDir();
+		const home = tempDir();
+		const docs = path.join(dir, "docs");
+		fs.mkdirSync(docs);
+		fs.writeFileSync(path.join(dir, ".git"), "gitdir: docs\n");
+		prepareCueloSandboxEnv({}, dir, home, home);
+		expect(fs.readdirSync(docs)).toEqual([]);
+		fs.writeFileSync(path.join(docs, "config"), "project config");
+		checkCueloSandboxGit(dir);
+		expect(fs.readdirSync(docs)).toEqual(["config"]);
+		expect(fs.readFileSync(path.join(docs, "config"), "utf8")).toBe("project config");
+	});
+
+	it.skipIf(onWindows)("does not treat a .git symlink to an ordinary directory as Git metadata", () => {
+		const dir = tempDir();
+		const home = tempDir();
+		const docs = path.join(dir, "docs");
+		fs.mkdirSync(docs);
+		fs.symlinkSync("docs", path.join(dir, ".git"));
+		prepareCueloSandboxEnv({}, dir, home, home);
+		expect(fs.readdirSync(docs)).toEqual([]);
+		fs.writeFileSync(path.join(docs, "config"), "project config");
+		checkCueloSandboxGit(dir);
+		expect(fs.readdirSync(docs)).toEqual(["config"]);
+		expect(fs.readFileSync(path.join(docs, "config"), "utf8")).toBe("project config");
+	});
+
+	it("does not treat a commondir naming an ordinary directory as a common Git directory", () => {
+		const dir = tempDir();
+		const home = tempDir();
+		fs.mkdirSync(path.join(dir, ".git"));
+		fs.writeFileSync(path.join(dir, ".git", "commondir"), "..\n");
+		prepareCueloSandboxEnv({}, dir, home, home);
+		fs.writeFileSync(path.join(dir, "config"), "project");
+		checkCueloSandboxGit(dir);
+		expect(fs.readFileSync(path.join(dir, "config"), "utf8")).toBe("project");
+		expect(fs.readdirSync(dir).sort()).toEqual([".git", "config"]);
+	});
+
+	it.each([
+		["an empty", ""],
+		["a self-referencing", "gitdir: .\n"],
+	])("does not treat a workspace with %s .git file as Git metadata", (_label, pointer) => {
+		const dir = tempDir();
+		const home = tempDir();
+		fs.writeFileSync(path.join(dir, ".git"), pointer);
+		prepareCueloSandboxEnv({}, dir, home, home);
+		expect(fs.readdirSync(dir).sort()).toEqual([".git"]);
+		fs.writeFileSync(path.join(dir, "config"), "project config");
+		checkCueloSandboxGit(dir);
+		expect(fs.readFileSync(path.join(dir, "config"), "utf8")).toBe("project config");
+		expect(fs.readdirSync(dir).sort()).toEqual([".git", "config"]);
+	});
+});
 
 /** Runs a script in a fresh Bun (module-load dotenv state included) and parses the JSON it writes. */
 async function runFresh(

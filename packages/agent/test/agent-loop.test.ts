@@ -1193,6 +1193,90 @@ describe("agentLoop with AgentMessage", () => {
 		expect(toolResults(messages).map(result => result.isError)).toEqual([false, false, false, false]);
 	});
 
+	it("finishes a started tool whose own earlierSettled wait outlives a user steer", async () => {
+		const gateA = Promise.withResolvers<void>();
+		const bWaiting = Promise.withResolvers<void>();
+		let steps = 0;
+		const queue: AgentMessage[] = [];
+		const held = tool({
+			name: "a",
+			async execute() {
+				await gateA.promise;
+				return { content: [{ type: "text", text: "a" }] };
+			},
+		});
+		const worker = tool({
+			name: "b",
+			async execute(_toolCallId, _params, _signal, _onUpdate, context) {
+				steps += 1;
+				const wait = earlierSettledOf(context)(call => call.name === "a");
+				bWaiting.resolve();
+				await wait;
+				steps += 1;
+				return { content: [{ type: "text", text: "b" }] };
+			},
+		});
+		const run = runLoop({
+			tools: [held, worker],
+			responses: [{ content: [call("a", {}, "a-1"), call("b", {}, "b-1")] }, DONE, DONE],
+			getToolContext: withToolCall,
+			peekSteeringMessages: () => queue,
+			getSteeringMessages: async () => queue.splice(0),
+		});
+		await bWaiting.promise;
+		queue.push(createUserMessage("steer"));
+		gateA.resolve();
+		const { messages } = await run;
+		expect(steps).toBe(2);
+		expect(toolResults(messages).map(result => [result.toolCallId, result.isError, toolResultText(result)])).toEqual([
+			["a-1", false, "a"],
+			["b-1", false, "b"],
+		]);
+	});
+
+	it("applies transformAssistantMessage to visible text committed by a steering restart", async () => {
+		const contexts: string[][] = [];
+		const ended: string[] = [];
+		const streamed = Promise.withResolvers<void>();
+		const agent = new Agent({
+			initialState: { model: createMockModel({ responses: [] }).model, systemPrompt: [""], tools: [] },
+			transformAssistantMessage: message => {
+				for (const block of message.content) {
+					if (block.type === "text") block.text = block.text.replace("RAW", "CANONICAL");
+				}
+			},
+			streamFn: (_model, ctx) => {
+				contexts.push(ctx.messages.map(message => textOf(message)));
+				const stream = new AssistantMessageEventStream();
+				if (contexts.length === 1) {
+					const partial = createAssistantMessage([{ type: "text", text: "" }]);
+					queueMicrotask(() => {
+						stream.push({ type: "start", partial });
+						stream.push({ type: "text_start", contentIndex: 0, partial });
+						partial.content[0] = { type: "text", text: "RAW" };
+						stream.push({ type: "text_delta", contentIndex: 0, delta: "RAW", partial });
+						streamed.resolve();
+					});
+				} else {
+					queueMicrotask(() =>
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage([{ type: "text", text: "ok" }]) }),
+					);
+				}
+				return stream;
+			},
+		});
+		agent.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant") ended.push(textOf(event.message));
+		});
+		const run = agent.prompt("Q?");
+		await streamed.promise;
+		await Bun.sleep(10);
+		agent.steer(createUserMessage("steer"));
+		await run;
+		expect(ended).toEqual(["CANONICAL", "ok"]);
+		expect(contexts[1]).toEqual(["Q?", "CANONICAL", "steer"]);
+	});
+
 	const callArgs = { path: "src" };
 	it.each<{
 		label: string;
