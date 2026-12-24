@@ -127,7 +127,7 @@ export async function runInteractiveBashPty(
 	/** The console's sheet while it shows: the first one (from `onHandle`), or one shown again from its job line. */
 	let sheet: { close(): void } | undefined;
 	try {
-		return await ui.custom<BashInteractiveResult>(
+		const result = await ui.custom<BashInteractiveResult>(
 			(host, _theme, _keybindings, done) => {
 				const session = new PtySession();
 				const size = untrack(() => host.size());
@@ -254,6 +254,7 @@ export async function runInteractiveBashPty(
 				},
 			},
 		);
+		return result;
 	} finally {
 		teardown?.();
 		await sink.dispose();

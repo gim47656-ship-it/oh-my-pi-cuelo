@@ -1192,7 +1192,7 @@ describe("AgyHost on-disk conversations", () => {
 		}
 	});
 
-	it("releasing a side session stops its agy and deletes its fork while the main session continues", async () => {
+	it("releasing a side session stops agy and retains its fork while the main session continues", async () => {
 		const harness = new Harness();
 		const prompts: ContentBlock[][] = [];
 		const options = { schedule: harness.schedule, startTransport: toolLoop(harness, prompts) };
@@ -1215,7 +1215,7 @@ describe("AgyHost on-disk conversations", () => {
 			expect([...states.keys()]).toEqual(["main-key"]);
 			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true]);
 			await cleanup;
-			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(forkStore)).toBe(true);
 			expect(fs.existsSync(mainStore)).toBe(true);
 			const answer = await run(main, harness, messages, harness.geminiDir, "v1");
 			expect(answer.output.stopReason).toBe("stop");

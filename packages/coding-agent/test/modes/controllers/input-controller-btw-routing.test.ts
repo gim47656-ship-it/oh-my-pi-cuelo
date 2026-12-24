@@ -23,8 +23,8 @@ function streaming(target?: "steer" | "aside", takes = true) {
 }
 
 describe("Enter while main works", () => {
-	it("by default (aside), hands a plain message to the side conversation as typed, and main gets nothing", async () => {
-		const t = streaming();
+	it("with aside, hands a plain message to the side conversation as typed, and main gets nothing", async () => {
+		const t = streaming("aside");
 		await t.submit("also add new arrivals");
 		expect(t.askBtwWhileWorking).toHaveBeenCalledTimes(1);
 		expect(t.askBtwWhileWorking.mock.calls[0]![0]).toMatchObject({
@@ -34,8 +34,9 @@ describe("Enter while main works", () => {
 		expect(t.session.prompt).not.toHaveBeenCalled();
 	});
 
-	it("steers as before with steer, for slash input, and when no side turn took the message", async () => {
+	it("steers by default, with steer, for slash input, and when no side turn took the message", async () => {
 		for (const [t, text] of [
+			[streaming(), "also add new arrivals"],
 			[streaming("steer"), "also add new arrivals"],
 			[streaming("aside"), "/unknown thing"],
 			[streaming("aside", false), "also add new arrivals"],

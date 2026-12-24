@@ -161,6 +161,14 @@ const PREMATURE_STREAM_CLOSE_ERROR_RE =
 // (`code=upstream_stream_truncated`, as Codex and Anthropic diagnostics render
 // it): the transport, not the model, ended the turn.
 const GATEWAY_STREAM_TRUNCATION_ERROR_RE = /\bcode=upstream_stream_truncated\b/;
+// CUELO: the Codex provider's whitespace-only tool-call argument breaker
+// (openai-codex-responses.ts observeWhitespaceToolCallArgumentsDelta). The
+// degenerate call is dropped before the error surfaces and never runs, so the
+// interrupted turn recovers like a mid-stream transport failure. The whole
+// breaker message is matched (openai-codex-responses.ts:924 template), so an
+// error that quotes it before or after other text never qualifies.
+const CODEX_WHITESPACE_TOOL_CALL_LOOP_ERROR_RE =
+	/^Interrupted OpenAI Codex response after [0-9]+ consecutive whitespace-only tool-call argument delta events \([0-9]+ chars(?:, sequence [0-9]+\.\.[0-9]+)?\)(?: for item \S+?)?\.$/;
 
 /**
  * Bare abort sentinels with no provider reason: our own `"Request was aborted"`
@@ -2271,7 +2279,30 @@ export class TurnRecovery {
 			HTTP2_STREAM_RESET_ERROR_RE.test(errorMessage) ||
 			AIError.PYTHON_HTTP2_STREAM_RESET_PATTERN.test(errorMessage) ||
 			AIError.PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(errorMessage) ||
-			PREMATURE_STREAM_CLOSE_ERROR_RE.test(errorMessage)
+			PREMATURE_STREAM_CLOSE_ERROR_RE.test(errorMessage) ||
+			CODEX_WHITESPACE_TOOL_CALL_LOOP_ERROR_RE.test(errorMessage)
+		);
+	}
+
+	/**
+	 * CUELO retry.codexWhitespaceLoopFallback: the Codex whitespace-only
+	 * tool-call argument loop may walk the fallback chain once same-model
+	 * recovery is spent, whatever retry.fallbackOn says. Identity is the whole
+	 * breaker message from the Codex Responses provider plus the Transient
+	 * class the CodexWhitespaceToolCallLoopError name gets in AIError.classify.
+	 * Every other failure keeps retry.fallbackOn.
+	 */
+	#codexWhitespaceLoopFallbackAdmits(
+		message: AssistantMessage,
+		id: number,
+		retrySettings: { codexWhitespaceLoopFallback?: boolean },
+	): boolean {
+		return (
+			retrySettings.codexWhitespaceLoopFallback === true &&
+			message.stopReason === "error" &&
+			message.api === "openai-codex-responses" &&
+			AIError.retriable(id) &&
+			CODEX_WHITESPACE_TOOL_CALL_LOOP_ERROR_RE.test(message.errorMessage ?? "")
 		);
 	}
 	/**
@@ -2355,7 +2386,8 @@ export class TurnRecovery {
 	isClassifierRefusal(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		const stopType = message.stopDetails?.type;
-		return stopType === "refusal" || stopType === "sensitive";
+		return stopType === "refusal" || stopType === "sensitive" ||
+			AIError.is(AIError.classifyMessage(message), AIError.Flag.ContentBlocked);
 	}
 
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
@@ -2563,6 +2595,11 @@ export class TurnRecovery {
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
 		const sessionId = this.#host.sessionManager.getSessionId();
+		// Usage preflight for an exact summon evaluates only its selected identity.
+		const exactAccountLabel = this.#host.modelRegistry.authStorage.sessions.exactLabel(
+			currentModel.provider,
+			this.#host.sessionId(),
+		);
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
 		try {
@@ -2583,6 +2620,11 @@ export class TurnRecovery {
 			return false;
 		}
 		if (signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
+		if (exactAccountLabel && health.state === "depleted") {
+			throw new Error(
+				`[CharacterSummonRuntime] ${exactAccountLabel}의 지정 OAuth 계정이 계정 한도 또는 차단 상태입니다. 다른 계정이나 모델로 대체하지 않았습니다.`,
+			);
+		}
 		const selectedAccount = health.accounts.find(account => account.selected);
 		if (health.state === "healthy") {
 			// A healthy sibling does not end the selected account's reserve episode.
@@ -3151,7 +3193,19 @@ export class TurnRecovery {
 		if (this.isClassifierRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
 		if (AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.UserInterrupt)) return false;
-		if (!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))) return false;
+		// CUELO: a Codex whitespace loop with committed text reaches this consult only
+		// after handleCommittedTextStreamStall spent its cap. #applyRetryPolicy keeps
+		// its text and thinking in context, so neither veto below applies to it; a
+		// turn with a tool call, image or server tool keeps both.
+		const codexWhitespaceCommittedText =
+			this.#codexWhitespaceLoopFallbackAdmits(message, id, retrySettings) &&
+			message.content.every(block => block.type === "text" || block.type === "thinking");
+		if (
+			!codexWhitespaceCommittedText &&
+			!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))
+		) {
+			return false;
+		}
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
 		const contextWindow = model.contextWindow ?? 0;
 		const textAmbiguousOverflow = AIError.isTextAmbiguousContextOverflow(id, message, contextWindow);
@@ -3162,7 +3216,7 @@ export class TurnRecovery {
 		) {
 			return false;
 		}
-		if (this.#hasReplayUnsafeOutput(message)) return false;
+		if (!codexWhitespaceCommittedText && this.#hasReplayUnsafeOutput(message)) return false;
 		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
 		return this.retryFallbackChainKeys(currentSelector).some(
 			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
@@ -3332,6 +3386,7 @@ export class TurnRecovery {
 	 * its dead ends leaves the saga for the caller to close.
 	 */
 	async #applyRetryPolicy(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+		if (this.isClassifierRefusal(message)) return false;
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
@@ -3404,8 +3459,16 @@ export class TurnRecovery {
 			model !== undefined &&
 			AIError.is(id, AIError.Flag.UsageLimit) &&
 			requestProvider !== model.provider;
+		// CUELO retry.codexWhitespaceLoopFallback (#codexWhitespaceLoopFallbackAdmits).
+		const codexWhitespaceLoopFallback = this.#codexWhitespaceLoopFallbackAdmits(message, id, retrySettings);
+		// The committed-text whitespace loop arrives as a hard-error consult
+		// (isHardErrorFallbackEligible): keep its committed text in context; the
+		// reminder appended below makes the kept turn a legal continuation.
+		const codexWhitespaceCommittedText =
+			codexWhitespaceLoopFallback && options?.hardErrorFallback === true && this.#hasReplayUnsafeOutput(message);
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
+			codexWhitespaceCommittedText ||
 			(!schemaEnforcementFailure &&
 				(classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
@@ -3591,10 +3654,30 @@ export class TurnRecovery {
 			switchedCredential = false;
 			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
 		}
-		const allowModelFallback = options?.allowModelFallback !== false && !this.#host.modelFallbackDisabled?.();
+		const exactAccountLabel = currentModel
+			? this.#host.modelRegistry.authStorage.sessions.exactLabel(
+					currentModel.provider,
+					this.#host.sessionId(),
+				)
+			: undefined;
+		const allowModelFallback = options?.allowModelFallback !== false && exactAccountLabel === undefined && !this.#host.modelFallbackDisabled?.();
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
 			: undefined;
+		if (exactAccountLabel && !staleUsageLimit && AIError.is(id, AIError.Flag.UsageLimit)) {
+			message.errorMessage = `[CharacterSummonRuntime] ${exactAccountLabel}의 지정 OAuth 계정이 요청 중 계정 한도에 도달했습니다. 다른 계정이나 모델로 대체하지 않았습니다. 원본 오류: ${errorMessage}`;
+			await this.persistTerminalEmptyErrorTurn(message);
+			await this.#host.emitSessionEvent({
+				type: "auto_retry_end",
+				success: false,
+				attempt: this.#retryAttempt,
+				finalError: message.errorMessage,
+			});
+			this.#clearPendingRetryErrors();
+			this.#retryAttempt = 0;
+			this.resolveRetry();
+			return false;
+		}
 		if (accountPolicyDenial && currentModel) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
@@ -3774,7 +3857,10 @@ export class TurnRecovery {
 			if (
 				allowModelFallback &&
 				retrySettings.modelFallback &&
-				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
+				(retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) ||
+					// CUELO: only after same-model recovery is spent - the retry budget on
+					// the replay/preserved paths, the stall-continue cap on committed text.
+					(codexWhitespaceLoopFallback && (retryBudgetExhausted || codexWhitespaceCommittedText))) &&
 				!staleUsageLimit &&
 				!thinkingLoop &&
 				!sameModelSteerReplay &&
@@ -4008,6 +4094,23 @@ export class TurnRecovery {
 		}
 
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
+		// CUELO: the kept committed-text turn ends in an assistant message, which
+		// continue() rejects and newer models refuse as a prefill. Append the
+		// reminder handleCommittedTextStreamStall uses so the fallback model picks
+		// up where the text stopped.
+		if (codexWhitespaceCommittedText && switchedModel) {
+			this.#host.agent.appendMessage({
+				role: "developer",
+				content: [
+					{
+						type: "text",
+						text: prompt.render(streamStallContinueTemplate, { retryCount: this.#retryAttempt, maxRetries }),
+					},
+				],
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+		}
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
 		const retryAbortController = this.#armRetryWait();

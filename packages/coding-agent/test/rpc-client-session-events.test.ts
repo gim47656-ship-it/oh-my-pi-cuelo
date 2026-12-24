@@ -32,21 +32,25 @@ describe("RpcClient session event filter", () => {
 		try {
 			await client.start();
 			const types: string[] = [];
+			const todoUpdates: unknown[] = [];
 			const drained = Promise.withResolvers<void>();
 			client.onSessionEvent(event => {
 				types.push(event.type);
+				if (event.type === "todo_changed") todoUpdates.push(event.phases);
 				if (event.type === "queue_update") drained.resolve();
 			});
 
-			// The three event types the filter used to drop, followed by an
-			// already-accepted type as an in-order drain barrier.
+			// Follow the forwarded types with an in-order drain barrier.
 			agent.emit({ type: "config_warnings_changed" });
 			agent.emit({ type: "advisor_cost_changed" });
 			agent.emit({ type: "advisor_yielded" });
+			const phases = [{ name: "Port", tasks: [{ content: "Pack", status: "pending", dependsOn: ["Verify"] }] }];
+			agent.emit({ type: "todo_changed", phases });
 			agent.emit({ type: "queue_update", steering: [], followUp: [], liveSteered: 0 });
 			await drained.promise;
 
-			expect(types).toEqual(["config_warnings_changed", "advisor_cost_changed", "advisor_yielded", "queue_update"]);
+			expect(types).toEqual(["config_warnings_changed", "advisor_cost_changed", "advisor_yielded", "todo_changed", "queue_update"]);
+			expect(todoUpdates).toEqual([phases]);
 		} finally {
 			await client.stop();
 		}

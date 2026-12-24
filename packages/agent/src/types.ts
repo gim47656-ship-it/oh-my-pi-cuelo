@@ -425,6 +425,10 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * messages are still delivered at the next injection boundary.
 	 */
 	hasSteeringMessages?: () => boolean | SteeringQueueState | Promise<boolean | SteeringQueueState>;
+	/** Non-consuming full queue snapshot for generation-time user steering. */
+	peekSteeringMessages?: () => readonly AgentMessage[];
+	/** Notify an active response before newly queued user steering can race speculative admission. */
+	onUserSteeringQueued?: (listener: () => void) => () => void;
 
 	/**
 	 * Wakes the in-flight tool interrupt watcher when a steering message is queued.
@@ -621,7 +625,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * at run-loop start. Use this so mid-run thinking-level changes apply on
 	 * the next model call instead of waiting for the next prompt.
 	 */
-	getReasoning?: () => Effort | undefined;
+	/** A deferred effort reader commits synchronously at provider dispatch. */
+	getReasoning?: (messages: readonly AgentMessage[], model: Model, signal?: AbortSignal) =>
+		Effort | undefined | (() => Effort | undefined) | Promise<() => Effort | undefined>;
 	/**
 	 * Dynamic `textToolCalls`, read per LLM call for the model it goes to: allowing it mid-run reaches the
 	 * next request, and a model switched to mid-run does not inherit what another was allowed.
@@ -923,6 +929,7 @@ export interface SpeculativeToolExecutionConfig {
  */
 export interface BeforeToolCallResult {
 	block?: boolean;
+	refusedBy?: string;
 	reason?: string;
 	args?: Record<string, unknown>;
 	additionalContext?: string;

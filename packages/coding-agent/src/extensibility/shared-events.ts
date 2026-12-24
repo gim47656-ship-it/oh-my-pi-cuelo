@@ -453,8 +453,10 @@ export type ToolResultEvent =
 export interface ToolCallEventResult {
 	/** If true, block the tool from executing */
 	block?: boolean;
-	/** Reason for blocking (returned to LLM as error) */
+	/** Reason for blocking, returned to the model without executing. */
 	reason?: string;
+	/** Stable guard ID; defaults to the extension source name. */
+	refusedBy?: string;
 	/**
 	 * Replacement input the tool executes with, instead of the original arguments. Ignored when
 	 * `block` is true. This is the raw execution input passed to the tool's `execute` (the handler

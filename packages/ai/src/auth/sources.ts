@@ -463,6 +463,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	readonly pollExternalChanges?: CredentialRowStore["pollExternalChanges"];
 	readonly acknowledgeLocalChanges?: CredentialRowStore["acknowledgeLocalChanges"];
 	readonly listDisabledCredentials?: CredentialRowStore["listDisabledCredentials"];
+	readonly listOAuthSeatHolderIds?: CredentialRowStore["listOAuthSeatHolderIds"];
 	readonly tryUpdateAuthCredentialIfMatches?: CredentialRowStore["tryUpdateAuthCredentialIfMatches"];
 	readonly deleteCachePrefix?: CredentialCacheStore["deleteCachePrefix"];
 
@@ -508,6 +509,9 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		if (has(base, "acknowledgeLocalChanges")) this.acknowledgeLocalChanges = () => base.acknowledgeLocalChanges();
 		if (has(base, "listDisabledCredentials")) {
 			this.listDisabledCredentials = (...args) => base.listDisabledCredentials(...args);
+		}
+		if (has(base, "listOAuthSeatHolderIds")) {
+			this.listOAuthSeatHolderIds = provider => base.listOAuthSeatHolderIds(provider);
 		}
 		if (has(base, "deleteCachePrefix")) this.deleteCachePrefix = prefix => base.deleteCachePrefix(prefix);
 		if (has(base, "recordUsageSnapshots")) this.recordUsageSnapshots = entries => base.recordUsageSnapshots(entries);

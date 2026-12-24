@@ -335,13 +335,11 @@ function normalizeCedarList(status: CedarStatus, orgId?: string, baseUrl?: strin
 	const now = Date.now();
 	const cooldownActive = status.cooldownUntil !== undefined && Date.parse(status.cooldownUntil) > now;
 	let availableCount = 0;
-	let selectedCredit: UsageResetCredit | undefined;
+	let redeemableCount = 0; // CUELO: all usable Cedar grants
 	const credits = status.grants.map<UsageResetCredit>(grant => {
 		const expired = grant.expiresAt !== undefined && Date.parse(grant.expiresAt) <= now;
-		const selected = grant.id === status.nextGrantId;
 		const usable =
 			status.eligible &&
-			selected &&
 			grant.usableNow &&
 			!grant.paused &&
 			!expired &&
@@ -371,12 +369,12 @@ function normalizeCedarList(status: CedarStatus, orgId?: string, baseUrl?: strin
 			...(grant.expiresAt ? { expiresAt: grant.expiresAt } : {}),
 			status: creditStatus,
 		};
-		if (selected) selectedCredit = credit;
+		if (usable) redeemableCount += grant.remainingCount;
 		return credit;
 	});
 	return {
 		availableCount,
-		redeemableCount: selectedCredit?.usable ? (selectedCredit.remainingCount ?? 0) : 0,
+		redeemableCount,
 		...(status.nextGrantId && status.eligible ? { nextCreditId: status.nextGrantId } : {}),
 		eligible: status.eligible,
 		...(status.reason ? { reason: status.reason } : cooldownActive ? { reason: "cooldown" } : {}),
@@ -580,7 +578,7 @@ function normalizeConsumeCode(result: string): string {
 }
 
 export type ClaudeResetConsumeAuth = ClaudeResetAuth & { credit: UsageResetCredit; redeemRequestId?: string };
-/** Spend exactly the server-selected Claude reset. Mutation requests are never retried. */
+/** Spend exactly the requested usable Claude reset. Mutation requests are never retried. */
 export async function consumeClaudeResetCredit(auth: ClaudeResetConsumeAuth): Promise<ClaudeResetConsumeResult> {
 	const program = auth.credit.program;
 	if (program !== CEDAR_PROGRAM && program !== JUNIPER_PROGRAM) {

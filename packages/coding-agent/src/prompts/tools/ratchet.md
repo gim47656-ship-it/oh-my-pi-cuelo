@@ -120,7 +120,7 @@ Each round `vN`:
    Early rounds may try a different lever (tool description, effort) instead of rewording.
 2. **Apply** — de-fluff first (drop platitudes, restated defaults, "be careful"). Edit only `change` paths;
    write `vN/change.md` (first line = one-line summary, then why) and `vN/change.patch`. Config levers: probe one case before the full pass.
-3. **Run** — `r.check("vN")`, then its command with `bash` async. Stay idle or answer the user; results auto-deliver.
+3. **Run** — `r.check("vN")`, then run its command with `bash`. If it returns a job ID, use `wait` when you need the result.
 4. **Gate** — `r.gate("vN", change=<one line>)` and obey it:
    - `keep` → build on it
    - `revert` → `git apply -R vN/change.patch`

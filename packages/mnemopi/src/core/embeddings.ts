@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel, FlagEmbedding } from "fastembed";
-import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
+import { fastembedRuntimeInstallPlan, loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
 import {
 	type EmbeddingOutput,
 	getMnemopiRuntimeOptions,
@@ -316,8 +316,30 @@ export type EmbeddingRole = "query" | "document";
  * alongside each row in `memory_embeddings.model` so migrations can re-embed when
  * the active model changes.
  */
+// HANSE: local embedding fingerprint and e5 prefixes
+const E5_PREFIX_STAMP = "e5-prefix-v1";
+
+/** The local fastembed model in use (no injected provider, not an API model), or null. */
+function localEmbeddingModel(): string | null {
+	if (resolveEmbeddingProvider(activeEmbeddingOptions()?.provider) !== undefined || providerOverride !== null) return null;
+	const model = defaultModel();
+	return isApiModel(model) ? null : model;
+}
+
+export function usesE5Prefix(): boolean {
+	const model = localEmbeddingModel();
+	return model !== null && /(^|[/_-])e5([-_]|$)/i.test(model);
+}
+
+/** Adds the e5 retrieval prefix for local e5 models; other models embed the text as-is. */
+export function e5Prefixed(kind: "query" | "passage", texts: readonly string[]): readonly string[] {
+	return usesE5Prefix() ? texts.map(text => `${kind}: ${text}`) : texts;
+}
+
 export function currentEmbeddingModel(): string {
-	return defaultModel();
+	const model = localEmbeddingModel();
+	if (model === null) return defaultModel();
+	return `${model}#${fastembedRuntimeInstallPlan().versionKey}${usesE5Prefix() ? `#${E5_PREFIX_STAMP}` : ""}`;
 }
 
 export function isApiModel(modelName: string): boolean {
@@ -760,7 +782,7 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 	if (text === "" || embeddingsDisabled()) {
 		return null;
 	}
-	const input = (activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? "") + text;
+	const input = (activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? (usesE5Prefix() ? "query: " : "")) + text;
 	const key = queryCacheKey(input);
 	const cached = queryCache.get(key);
 	if (cached !== undefined) {

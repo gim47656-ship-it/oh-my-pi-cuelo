@@ -20,6 +20,7 @@ import type { AccountPolicies } from "./policy";
 import { authCredentialEquals, type CredentialPool } from "./pool";
 import {
 	orderUsageRankedCandidates,
+	PRIMARY_WINDOW_HOT_FRACTION,
 	planPriority,
 	type ApiKeyCandidate,
 	type ApiKeySelection,
@@ -44,10 +45,13 @@ import {
 	isUsageLimitReached,
 	normalizeUsageFraction,
 	remainingUsageFraction,
+	reserveUsageLimits,
 	scopedUsageLimits,
 	usageResetAtMs,
+	windowPaceSlack,
 	windowRequiredDrain,
 } from "./usage-report";
+import { resolveUsedFraction } from "../usage";
 
 /** Temporary block after a transient OAuth refresh failure. */
 export const OAUTH_REFRESH_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
@@ -130,10 +134,25 @@ function isSessionPinWarm(strategy: CredentialRankingStrategy | undefined, lastU
 export class CredentialSelector {
 	/** Tracks next credential index per provider:type key for round-robin distribution (non-session use). */
 	#providerRoundRobinIndex: Map<string, number> = new Map();
+	readonly #resolving = new Map<number, number>();
+
 	#deps: CredentialSelectorDeps;
 
 	constructor(deps: CredentialSelectorDeps) {
 		this.#deps = deps;
+	}
+
+	#reserveResolution(id: number | undefined): Disposable | undefined {
+		if (id === undefined) return undefined;
+		const pending = this.#resolving;
+		pending.set(id, (pending.get(id) ?? 0) + 1);
+		return {
+			[Symbol.dispose]() {
+				const remaining = pending.get(id)! - 1;
+				if (remaining) pending.set(id, remaining);
+				else pending.delete(id);
+			},
+		};
 	}
 
 	/** Restart round-robin assignments after a provider's credential set changes. */
@@ -778,6 +797,7 @@ export class CredentialSelector {
 		// and the fallback passes below, so none of them can route back to it.
 		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
 
+		const sessionCredential = this.#deps.affinity.get(provider, sessionId, true);
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
 		// selection started with even if a peer reorders the live pool.
@@ -821,7 +841,6 @@ export class CredentialSelector {
 			strategy,
 			hasPlanRequirement || tier?.gate !== undefined,
 		);
-		const sessionCredential = this.#deps.affinity.get(provider, sessionId);
 		const sessionPreferredIndex = sessionCredential?.type === "oauth" ? sessionCredential.index : undefined;
 		const sessionPreferredCredential =
 			sessionPreferredIndex !== undefined
@@ -862,6 +881,53 @@ export class CredentialSelector {
 			(rankDespitePin ||
 				(sessionPreferredUsage !== undefined &&
 					remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0));
+		const balance = provider === "anthropic" || provider === "openai-codex";
+		// Exact summons and explicit pins on balanced providers never rank siblings.
+		// Known blocks fail before a provider request; a request-time usage error
+		// is handled by TurnRecovery without credential or model fallback.
+		if (sessionCredential?.type === "oauth" && (sessionCredential.exactLabel || (balance && sessionPinIsExplicit))) {
+			if (!sessionCredential.exactLabel && enforceAccounts) {
+				const account = sessionPreferredCredential && oauthAccountKey(sessionPreferredCredential);
+				if (!account || !accountIds?.has(account)) throw new Error("Pinned OAuth account unavailable");
+			}
+			const exactSelection = credentials.find(entry => entry.index === sessionCredential.index);
+			if (!exactSelection) return undefined;
+			const exactCredentialId = credentialIds[exactSelection.index];
+			using reservation = this.#reserveResolution(balance ? exactCredentialId : undefined);
+			if (options?.forceRefresh) {
+				// Step (b) of the auth-retry policy re-mints the SAME account only.
+				try {
+					const refreshed = await this.#deps.refresher.refresh(
+						provider,
+						{ ...exactSelection.credential, expires: 0 },
+						exactCredentialId,
+						options.signal,
+					);
+					const updated = mergeRefreshedCredential(exactSelection.credential, refreshed);
+					exactSelection.credential = updated;
+					if (exactCredentialId !== undefined) this.#deps.pool.replaceById(provider, exactCredentialId, updated);
+				} catch (error) {
+					if (!sessionCredential.exactLabel) throw new Error("Pinned OAuth account unavailable", { cause: error });
+					logger.debug("Exact summon forced refresh failed", { provider, error: String(error) });
+				}
+			}
+			const resolved = await this.tryOAuth(provider, exactSelection, providerKey, sessionId, options, {
+				checkUsage,
+				allowBlocked: false,
+				planGate,
+				enforcePlanRequirement: hasPlanRequirement,
+				strategy,
+				rankingContext,
+				blockScope,
+				blockScopes,
+				allowFallback: false,
+				sessionBasis: sessionCredential,
+			});
+			if (!sessionCredential.exactLabel && (!resolved || resolved.credentialId !== sessionCredential.credentialId)) {
+				throw new Error("Pinned OAuth account unavailable");
+			}
+			return resolved;
+		}
 		// When ranking, seed the pinned credential first in the evaluation order so it wins genuine
 		// ties (the ranked comparator falls back to `orderPos`) without overriding a strictly-better
 		// sibling — this respects the residual value of a same-account shared static prefix that other
@@ -925,6 +991,56 @@ export class CredentialSelector {
 		const explicitPin = sessionPinIsExplicit
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
+		// CUELO: balance weekly pace only within available service-tier slots.
+		if (balance && shouldRank && strategy) {
+			const nowMs = Date.now();
+			const recent = this.#deps.affinity.recentSessionCounts(provider, nowMs, 5 * 60_000, sessionId);
+			const weekly = candidates.map(candidate => {
+				const credential = candidate.selection.credential;
+				const currentIndex = this.#currentCredentialIndex(provider, credentialIds, candidate.selection.index);
+				if (
+					candidate.inReserve === true || candidate.allowanceSpent === true ||
+					((credential.refresh ?? "").trim().length === 0 && nowMs + oauthRefreshSkewMs(provider) >= credential.expires) ||
+					// Ranking awaited usage reads, so the pool may have moved this row since the snapshot.
+					currentIndex === -1 || this.#deps.blocks.isBlocked(provider, providerKey, currentIndex, blockScopes) ||
+					(planGate && planGate(candidate.usage) === false)
+				) return undefined;
+				const usage = candidate.usage;
+				const limits = usage ? reserveUsageLimits(strategy, usage, rankingContext) : [];
+				if (isUsageLimitReached(limits)) return undefined;
+				const { primary } = usage ? strategy.findWindowLimits(usage, rankingContext) : {};
+				const weeks = limits.filter(limit => limit.scope.windowId === "7d" || limit.window?.id === "7d");
+				// A weekly-only report still breaks ties within the unknown 5h bucket.
+				const measured = candidate.usageChecked && (weeks.length > 0 || provider === "openai-codex") &&
+					limits.every(limit => {
+						const used = resolveUsedFraction(limit);
+						return limit.status !== "unknown" && typeof used === "number" &&
+							Number.isFinite(used) && used >= 0 && used < 1;
+					});
+				const id = credentialIds[candidate.selection.index];
+				const load = id === undefined ? 0 : (recent.get(id) ?? 0) + (this.#resolving.get(id) ?? 0);
+				const five = measured && primary ? resolveUsedFraction(primary) : undefined;
+				return {
+					tier: candidate.serviceTierOffered === true ? 0 : candidate.serviceTierOffered === false ? 2 : 1,
+					slack: (measured && weeks.length ? Math.min(...weeks.map(limit => windowPaceSlack(limit, nowMs, 7 * 86_400_000))) : 0) - load * 0.04,
+					five: five ?? 0,
+					group: five === undefined ? 2 : Number(five >= PRIMARY_WINDOW_HOT_FRACTION),
+					used: measured && weeks.length ? Math.max(...weeks.map(limit => resolveUsedFraction(limit)!)) : 0,
+					priority: candidate.accountPriority ?? 0,
+					index: candidate.selection.index,
+				};
+			});
+			// Preserve upstream slots for blocked, exhausted, reserve or ineligible accounts.
+			const slots = candidates.flatMap((_candidate, pos) => weekly[pos] ? [pos] : []);
+			const preferred = [...slots].sort((left, right) => {
+				const a = weekly[left]!;
+				const b = weekly[right]!;
+				return a.tier - b.tier || a.group - b.group ||
+					(Math.abs(b.slack - a.slack) > 1e-12 ? b.slack - a.slack : 0) ||
+					a.used - b.used || a.five - b.five || b.priority - a.priority || a.index - b.index;
+			}).map(pos => candidates[pos]!);
+			slots.forEach((pos, order) => { candidates[pos] = preferred[order]!; });
+		}
 		const preflightFailures = new Set<OAuthCandidate>();
 		// The last retryable refresh error (network, timeout, 5xx) that removed a candidate.
 		// When no candidate resolves, it is rethrown so callers retry instead of reporting
@@ -970,7 +1086,7 @@ export class CredentialSelector {
 			);
 			const pinOffersTier = preferredCandidate.serviceTierOffered === true;
 			if (
-				rankedWinner?.reclaimReady === true &&
+				!balance && rankedWinner?.reclaimReady === true &&
 				(rankedWinner.accountPriority ?? 0) > (preferredCandidate.accountPriority ?? 0) &&
 				!(pinOffersTier && rankedWinner.serviceTierOffered !== true)
 			) {
@@ -985,7 +1101,7 @@ export class CredentialSelector {
 					return true;
 				}
 				if (
-					preferredCandidate.inReserve === true &&
+					!balance && preferredCandidate.inReserve === true &&
 					candidate.reserveMeasured === true &&
 					candidate.inReserve === false
 				) {
@@ -1017,6 +1133,9 @@ export class CredentialSelector {
 			: undefined;
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
+		// Reserve before the first preflight await, including calls without a session id.
+		const reserved = balance && candidates.length ? credentialIds[candidates[0]!.selection.index] : undefined;
+		using reservation = this.#reserveResolution(reserved);
 		let preflightRows: StoredAuthCredential[] | undefined;
 		await Promise.all(
 			candidates.map(async candidate => {
@@ -1142,6 +1261,14 @@ export class CredentialSelector {
 			}),
 		);
 
+		// CUELO: a pin removed during preflight needs fresh id-based selection.
+		if (
+			balance &&
+			sessionCredential?.credentialId !== undefined &&
+			!this.#deps.pool.entries(provider).some(entry => entry.id === sessionCredential.credentialId)
+		) {
+			return this.resolveOAuth(provider, sessionId, options);
+		}
 		const pinEvictedAfterPreflight = automaticPinWouldBeEvicted(true);
 		if (
 			!hasPlanRequirement &&
@@ -1171,7 +1298,7 @@ export class CredentialSelector {
 		// unenforced and the pin is not known-ineligible) so an active session never
 		// silently migrates accounts mid-conversation; blocked, exhausted, or
 		// known-ineligible pins still fall through to the ranked sibling.
-		if (hasPlanRequirement && sessionPreferredCandidate > 0 && !pinEvictedAfterPreflight) {
+		if (hasPlanRequirement && (sessionPinIsExplicit || sessionPreferredIsWarm) && sessionPreferredCandidate > 0 && !pinEvictedAfterPreflight) {
 			const preferred = candidates[sessionPreferredCandidate]!;
 			const planEligibility = planGate?.(preferred.usage);
 			if (planEligibility === true || (!enforcePlanRequirement && planEligibility !== false)) {
@@ -1194,6 +1321,7 @@ export class CredentialSelector {
 			? [explicitPin, ...candidates.filter(candidate => candidate !== explicitPin)]
 			: candidates;
 
+		const weeklyFallbackPass = passes.find(pass => pass.allowBlocked);
 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
 		for (const pass of passes) {
 			if (pass.allowBlocked && checkPoolExhaustion) {
@@ -1205,6 +1333,17 @@ export class CredentialSelector {
 					blockScopes,
 				);
 				if (reason) throw new AIError.MissingApiKeyError(provider, reason);
+			}
+			// CUELO: the strict pass found nothing. A weekly-exhausted Anthropic pool hands the
+			// request to the cascade's fallback key file, when the cascade read a key from it,
+			// instead of a last-resort blocked seat.
+			if (
+				pass === weeklyFallbackPass &&
+				options?.cueloOnWeeklyExhausted !== undefined &&
+				(await this.cueloWeeklyExhausted(provider, sessionId, options)) &&
+				options.cueloOnWeeklyExhausted()
+			) {
+				return undefined;
 			}
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
 				if (preflightFailures.has(candidate)) continue;
@@ -1241,6 +1380,78 @@ export class CredentialSelector {
 			throw new AIError.OAuthRefreshUnavailableError(provider, transientRefreshFailure);
 		}
 		return undefined;
+	}
+
+	/**
+	 * CUELO: true when every OAuth seat this session may use for an Anthropic request is
+	 * blocked AND its usage report shows an exhausted weekly (7d) window, scoped to the
+	 * request model, whose reset is still ahead. 5h-only exhaustion, auth/refresh/plan
+	 * failures, or a missing report answer false so the upstream last-resort ladder runs.
+	 * The answer is re-validated after the report awaits: the same eligible seats (by durable
+	 * row id), all still blocked and all still inside their exhausted week.
+	 */
+	async cueloWeeklyExhausted(
+		provider: string,
+		sessionId: string | undefined,
+		options?: AuthApiKeyOptions,
+	): Promise<boolean> {
+		if (provider !== "anthropic") return false;
+		const strategy = this.#deps.strategies(provider);
+		if (!strategy) return false;
+		const nowMs = Date.now();
+		await this.#deps.pool.adoptExternalChanges();
+		type CueloSeat = { id: number; credential: OAuthCredential; index: number };
+		const eligibleSeats = (): CueloSeat[] =>
+			this.#deps.pool
+				.entries(provider)
+				.map((entry, index) => ({ id: entry.id, credential: entry.credential, index }))
+				.filter(
+					(seat): seat is CueloSeat =>
+						seat.credential.type === "oauth" && this.#deps.affinity.allows(provider, sessionId, seat.credential),
+				);
+		const seats = eligibleSeats();
+		if (seats.length === 0) return false;
+		const providerKey = providerTypeKey(provider, "oauth");
+		const rankingContext: CredentialRankingContext = { modelId: options?.modelId };
+		const blockScopes = credentialBlockScopesForRequest(
+			strategy,
+			rankingContext,
+			strategy.blockScope?.(rankingContext),
+		);
+		const allBlocked = (current: CueloSeat[]) =>
+			current.every(seat => this.#deps.blocks.isBlocked(provider, providerKey, seat.index, blockScopes));
+		if (!allBlocked(seats)) return false;
+		// Latest exhausted-week reset per seat, kept for the re-check below (no refetch).
+		const weeklyResets: number[] = [];
+		for (const seat of seats) {
+			const usage = await this.#deps.usage.report(provider, seat.credential, {
+				...options,
+				timeoutMs: this.#deps.usage.requestTimeoutMs,
+			});
+			if (!usage) return false;
+			let weeklyResetAt: number | undefined;
+			for (const limit of scopedUsageLimits(strategy, usage, rankingContext)) {
+				const resetsAt = limit.window?.resetsAt;
+				if (
+					(limit.scope.windowId === "7d" || limit.window?.id === "7d") &&
+					isUsageLimitReached([limit]) &&
+					typeof resetsAt === "number" &&
+					resetsAt > nowMs
+				) {
+					weeklyResetAt = Math.max(weeklyResetAt ?? resetsAt, resetsAt);
+				}
+			}
+			if (weeklyResetAt === undefined) return false;
+			weeklyResets.push(weeklyResetAt);
+		}
+		// The awaits may have outlived a weekly reset, a block, or a pool change (seat added,
+		// removed or replaced): any of them leaves the decision to the next resolve.
+		const recheckNowMs = Date.now();
+		if (weeklyResets.some(resetsAt => resetsAt <= recheckNowMs)) return false;
+		const current = eligibleSeats();
+		const probedIds = new Set(seats.map(seat => seat.id));
+		if (current.length !== seats.length || current.some(seat => !probedIds.has(seat.id))) return false;
+		return allBlocked(current);
 	}
 
 	#syncOAuthSelectionFromStore(

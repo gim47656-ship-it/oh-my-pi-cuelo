@@ -408,6 +408,25 @@ describe("jfind cascade", () => {
 		expect(new Set(fallback.map(match => match.rel))).toEqual(new Set(["dense.ts", "sparse.ts"]));
 	});
 
+	it("retains literal matches when only the folder judge responds", async () => {
+		const files: Record<string, string> = { "src/auth.ts": "export const refreshToken = 1;\n" };
+		for (let i = 0; i < 129; i++) files[`pkg/filler${i}.ts`] = `export const filler${i} = ${i};\n`;
+		const dir = await tree(files);
+		const judge = new FakeJudge(request => {
+			const criteria = stateOf(request).criteria;
+			return criteria && typeof criteria === "object" && "folder" in criteria && !("file" in criteria)
+				? 0
+				: new Error("file judgments unavailable");
+		});
+		const result = await cascade(dir, { query: "refresh token", extraKeywords: ["refreshToken"], judge });
+		expect(result.hits).toEqual([]);
+		expect(result.coverage).toBe("partial");
+		expect(result.stats.requests - result.stats.failed).toBe(1);
+		expect(result.lexicalFallback).toContainEqual({
+			rel: "src/auth.ts", line: 1, snippet: "export const refreshToken = 1;",
+		});
+	});
+
 	it("keeps an empty result complete when the judge answered and nothing matched", async () => {
 		const dir = await tree({ "a.ts": "export const unrelated = 1;\n" });
 		const result = await cascade(dir, { judge: new FakeJudge(() => 0.05) });
@@ -605,7 +624,7 @@ describe("jfind cascade", () => {
 			throw new Error("scan cancelled");
 		});
 		const result = await cascade(dir, {
-			judge: new FakeJudge(request => (stateOf(request).file === fillerName(29) ? 1 : 0.5)),
+			judge: new FakeJudge((request, key) => (sourceFile(request, key) === fillerName(29) ? 1 : 0.5)),
 			deadline: new AbortController().signal,
 			deadlineAt: performance.now() + 20_000,
 		});
@@ -664,13 +683,19 @@ describe("jfind cascade", () => {
 		for (const result of results) expect(result.coverage).toBe("complete");
 	});
 
-	/** Only the named file can finish before the deadline, and only if it gets a worker immediately. */
+	function sourceFile(request: JudgmentRequest, key: string): string | undefined {
+		const question = request.questions[key];
+		const match = question && "instructions" in question && String(question.instructions).match(/ Source file: (".*")\.$/);
+		return match ? JSON.parse(match[1]!) : undefined;
+	}
+
+	/** Only the batch containing the named file finishes before the deadline. */
 	function verifyBeforeDeadline(dir: string, judge: Judge, fastFile: string) {
 		const deadline = new AbortController();
-		const verifyJudge = new FakeJudge(() => 1);
+		const verifyJudge = new FakeJudge((request, key) => sourceFile(request, key) === fastFile ? 1 : 0);
 		const verify = verifyJudge.judge.bind(verifyJudge);
 		vi.spyOn(verifyJudge, "judge").mockImplementation(async request => {
-			if (stateOf(request).file === fastFile) return verify(request);
+			if (Object.keys(request.questions).some(key => sourceFile(request, key) === fastFile)) return verify(request);
 			await macrotask();
 			deadline.abort();
 			throw new Error("interrupted");
@@ -691,7 +716,7 @@ describe("jfind cascade", () => {
 		});
 		const result = await verifyBeforeDeadline(await tree(files), judge, fillerName(8));
 		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(8)]);
-		expect(result.timeout).toEqual({ verified: 1, passages: 33 });
+		expect(result.timeout).toEqual({ verified: 3, passages: 33 });
 	});
 
 	it("verifies strong sketches before an unanswered batch can exhaust the deadline or passage cap", async () => {
@@ -714,9 +739,9 @@ describe("jfind cascade", () => {
 
 	it("returns the hits verified before find's deadline, marked partial", async () => {
 		const dir = await tree({
-			"a.ts": "export function refreshToken() { return 1; }\n",
-			"b.ts": "export function renewToken() { return 2; }\n",
-			"c.ts": "export function rotateToken() { return 3; }\n",
+			"a.ts": `${"a".repeat(4095)}\n`.repeat(3),
+			"b.ts": `${"b".repeat(4095)}\n`.repeat(3),
+			"c.ts": `${"c".repeat(4095)}\n`.repeat(3),
 		});
 		const deadline = stubDeadline();
 		const answers = new FakeJudge(() => 0.9);
@@ -740,9 +765,9 @@ describe("jfind cascade", () => {
 		const result = await findTool(dir).execute("x", { query: "token refresh", grep_keywords: [] });
 		expect(result.details?.hits.map(hit => hit.rel)).toEqual(["a.ts"]);
 		expect(result.details?.coverage).toBe("partial");
-		expect(result.details?.timeout).toEqual({ verified: 1, passages: 3 });
+		expect(result.details?.timeout).toEqual({ verified: 3, passages: 9 });
 		const text = firstText(result);
-		expect(text).toContain("1 of 3 passages verified");
+		expect(text).toContain("3 of 9 passages verified");
 		expect(text).toContain("Narrow `path`");
 		const stats = structuredClone(result.details?.stats);
 		late.resolve();
@@ -857,8 +882,8 @@ describe("jfind cascade", () => {
 	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {
 		const dir = await fillerTree(180);
 		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 180));
-		const judge = new FakeJudge(request =>
-			waveOf(request) === "file" && stateOf(request).file !== fillerName(179) ? 0.1 : 0.9,
+		const judge = new FakeJudge((request, key) =>
+			waveOf(request) === "file" && sourceFile(request, key) !== fillerName(179) ? 0.1 : 0.9,
 		);
 		const result = await cascade(dir, { judge, spotlight });
 
@@ -933,14 +958,15 @@ describe("jfind cascade", () => {
 		const result = await cascade(dir, { judge, spotlight });
 
 		const batches = judge.requests.filter(request => waveOf(request) === "tree");
-		expect(batches.map(batch => Object.keys(batch.questions).length)).toEqual([64, 64]);
+		// CUELO's hierarchy pass ranks the remaining root files after the baseline 128.
+		expect(batches.map(batch => Object.keys(batch.questions).length)).toEqual([64, 64, 52]);
 		expect(result.ranking.read).toEqual([
 			fillerName(0),
 			fillerName(1),
 			...Array.from({ length: 18 }, (_, i) => fillerName(127 - i)),
 		]);
 		expect(result.ranking).toMatchObject({ ranker: "judge", candidates: 128, judgeRequestsSaved: 0 });
-		expect(result.stats.judged).toBe(128);
+		expect(result.stats.judged).toBe(180);
 		expect(result.ranking.spotlight?.error).toBe("spotlight HTTP 503: unavailable");
 		expect(result.stats.failures).toEqual(["filenames: spotlight HTTP 503: unavailable"]);
 		// The judge took over, so the search itself is complete.

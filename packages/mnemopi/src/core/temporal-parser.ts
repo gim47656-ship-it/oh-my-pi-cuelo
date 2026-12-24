@@ -10,6 +10,18 @@ export interface TemporalInfo {
 	primary_signal: string | null;
 }
 
+// HANSE: Korean relative phrases share English date and intent semantics.
+export function normalizeKoreanRelativeTime(text: string): string {
+	const named: Record<string, string> = { "오늘": "today", "어제": "yesterday", "그제": "2 days ago", "그저께": "2 days ago", "지난주": "last week", "이번주": "this week", "지난달": "last month" };
+	return text.replace(/(?<![\p{L}\p{N}_])(오늘|어제|그저께|그제|지난\s*주|이번\s*주|지난\s*달|\d+\s*(?:일|주|달)\s*전)(?=$|[^\p{L}\p{N}_]|에는|에서|에|의|은|는|을|를|도|부터|까지|이|가|와|과|로)/gu, phrase => {
+		const compact = phrase.replace(/\s/g, "");
+		if (named[compact]) return " " + named[compact] + " ";
+		const match = /^(\d+)(일|주|달)전$/.exec(compact)!;
+		const unit = match[2] === "일" ? "days" : match[2] === "주" ? "weeks" : "months";
+		return " " + match[1] + " " + unit + " ago ";
+	});
+}
+
 const MS_PER_DAY = 86_400_000;
 
 // Day name -> weekday number (Monday=0, Sunday=6), matching Python datetime.weekday().
@@ -161,7 +173,7 @@ function deltaDate(reference: Date, num: number, unit: string, direction: 1 | -1
 
 export function parseNlDate(text: string, reference?: QueryTime): ParsedNaturalDate | null {
 	const ref = parseReference(reference);
-	const textLower = text.toLowerCase().trim();
+	const textLower = normalizeKoreanRelativeTime(text).toLowerCase().trim();
 
 	let m = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(text);
 	if (m !== null) {
@@ -199,6 +211,12 @@ export function parseNlDate(text: string, reference?: QueryTime): ParsedNaturalD
 		return [d, "day", [isoDate(d), dayName(d)]];
 	}
 
+	// HANSE: compound relative day precedes yesterday
+	if (/\bday before yesterday\b/.test(textLower) || /\bday\s+before\s+yesterday\b/.test(textLower)) {
+		const d = addDays(ref, -2);
+		return [d, "day", [isoDate(d)]];
+	}
+
 	if (/\byesterday\b/.test(textLower)) {
 		const d = addDays(ref, -1);
 		return [d, "day", [isoDate(d), dayName(d), "yesterday"]];
@@ -207,11 +225,6 @@ export function parseNlDate(text: string, reference?: QueryTime): ParsedNaturalD
 	if (/\btomorrow\b/.test(textLower)) {
 		const d = addDays(ref, 1);
 		return [d, "day", [isoDate(d), dayName(d), "tomorrow"]];
-	}
-
-	if (/\bday before yesterday\b/.test(textLower) || /\bday\s+before\s+yesterday\b/.test(textLower)) {
-		const d = addDays(ref, -2);
-		return [d, "day", [isoDate(d)]];
 	}
 
 	m =

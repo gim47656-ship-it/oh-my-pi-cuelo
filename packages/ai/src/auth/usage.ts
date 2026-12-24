@@ -166,6 +166,8 @@ export class UsageService implements UsageApi {
 	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageReport | null> }> = new Map();
 	#usageHeaderIngestAt: Map<string, number> = new Map();
 	#usageReportsInFlight: Map<string, Promise<UsageReport[] | null>> = new Map();
+	/** Stored row behind each collected usage request, for report attribution. */
+	#requestCredentialIds = new WeakMap<UsageRequestDescriptor, number>();
 	/** Background Copilot billing-mode probes, one per token hash for the life of the process. */
 	#billingModeProbes: Map<string, Promise<void>> = new Map();
 	/** Resolved failure-cache key for each stored row in the latest poll, including cache hits. */
@@ -948,6 +950,8 @@ export class UsageService implements UsageApi {
 					if (entry.credential.type !== "oauth") continue;
 					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
 					if (!this.supports(providerImpl, request)) continue;
+					// Stored OAuth row behind this env-policy probe.
+					this.#requestCredentialIds.set(request, entry.id);
 					// Same stored-row attribution contract as the generic loop
 					// below (e.g. xai-oauth probes take this path).
 					request.credentialId = entry.id;
@@ -978,6 +982,8 @@ export class UsageService implements UsageApi {
 					request = oauthUsageRequest(provider, credential, baseUrl);
 				}
 				if (!this.supports(providerImpl, request)) continue;
+				// Stored row behind this probe (key references already resolved above).
+				this.#requestCredentialIds.set(request, entry.id);
 				request.credentialId = entry.id;
 				requests.push(request);
 			}
@@ -1341,6 +1347,16 @@ export class UsageService implements UsageApi {
 			}
 
 			const results = await this.#fetchUsageRequests(requests, forcedRefresh.providers, options?.background);
+			// Attribute cached and fresh quota reports to their stored row before
+			// identity deduplication. Env/runtime-key probes have no row and stay unset.
+			for (let index = 0; index < results.length; index++) {
+				const report = results[index];
+				if (!report) continue;
+				const metadata = report.metadata ?? (report.metadata = {});
+				delete metadata.localCredentialId;
+				const localId = this.#requestCredentialIds.get(requests[index]!);
+				if (localId !== undefined) metadata.localCredentialId = localId;
+			}
 			const reports = results.filter((report): report is UsageReport => report !== null);
 			const deduped = dedupeUsageReports(reports, this.logger);
 			// no outer cache write — see comment above.

@@ -90,6 +90,9 @@ const DENY_DIRS: Record<string, true> = {
 };
 
 const DENY_FILES: Record<string, true> = {
+	"secrets.json": true,
+	"secrets.yaml": true,
+	"secrets.yml": true,
 	"Cargo.lock": true,
 	"package-lock.json": true,
 	"yarn.lock": true,
@@ -186,7 +189,7 @@ export function eligibleFile(rel: string, size: number, includeHidden: boolean):
 	}
 	if (!includeHidden && name.startsWith(".")) return false;
 	return (
-		!Object.hasOwn(DENY_FILES, name) && !natives.isCredentialFileName(name) && !hasExt(name.toLowerCase(), BINARY_EXT)
+		!Object.hasOwn(DENY_FILES, name) && !/^secrets\.(?:json|ya?ml)$/i.test(name) && !natives.isCredentialFileName(name.toLowerCase()) && !hasExt(name.toLowerCase(), BINARY_EXT)
 	);
 }
 

@@ -2,12 +2,14 @@
 // timeout/abort teardown is inherently wall-clock bound. Fake timers cannot
 // advance a child process's execution or resolve its `exited` promise, so the
 // real-timer exception in ts-no-test-timers applies here.
-import { describe, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { Settings } from "../../src/config/settings";
 import { probeCandidates, runBoundedProbe } from "../../src/eval/probe";
+import type { ToolSession } from "../../src/tools";
 
 // A cross-platform "hangs forever" command: re-invoke the running Bun to sleep.
 const bun = process.execPath;
@@ -130,4 +132,51 @@ describe("probeCandidates", () => {
 		);
 		expect(result).toEqual({ ok: true, index: 1 });
 	});
+
+	test.skipIf(process.platform !== "linux")(
+		"reports a timeout when scoped launch preparation outlives the discovery deadline",
+		async () => {
+			const agentDir = await mkdtemp(join(tmpdir(), "probe-scope-"));
+			try {
+				await mkdir(join(agentDir, "sandbox"));
+				await writeFile(
+					join(agentDir, "sandbox", "scope-runtime.mjs"),
+					"export async function resumeScope() {\n" +
+						"\treturn { get: async () => ({ launch: async (_cmd, _cwd, env) => {\n" +
+						"\t\tawait Bun.sleep(200);\n" +
+						"\t\treturn { cmd: ['/bin/true'], env };\n" +
+						"\t} }) };\n" +
+						"}\n",
+				);
+				const settings = Settings.isolated({ "scopeWorker.enabled": true });
+				spyOn(settings, "grantAuthority").mockReturnValue(settings);
+				spyOn(settings, "getAgentDir").mockReturnValue(agentDir);
+				const scopeSession = {
+					cwd: process.cwd(),
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					settings,
+					scopeMaker: true,
+					getSessionId: () => "probe-scope-session",
+				} as unknown as ToolSession;
+				const start = Date.now();
+				const result = await probeCandidates([candidate(["/bin/true"], "scoped")], {
+					cwd: process.cwd(),
+					timeoutMs: 100,
+					scopeSession,
+				});
+				// The 200ms preparation is abandoned at the 100ms deadline, not awaited.
+				expect(Date.now() - start).toBeLessThan(200);
+				expect(result).toEqual({
+					ok: false,
+					aborted: false,
+					timedOut: true,
+					failures: ["scoped (probe budget exhausted)"],
+				});
+			} finally {
+				await rm(agentDir, { recursive: true, force: true });
+			}
+		},
+	);
 });

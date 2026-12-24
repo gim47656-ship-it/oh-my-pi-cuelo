@@ -86,7 +86,7 @@ describe("reconcileEmbeddingModel on store open", () => {
 	it("keeps a completed resume batch when the next batch times out and retries only missing memories", async () => {
 		using db = new Database(":memory:");
 		initBeam(db);
-		for (let i = 0; i < 129; i++) seedWorking(db, `memory ${i}`, `memory ${i}`);
+		for (let i = 0; i < 17; i++) seedWorking(db, `memory ${i}`, `memory ${i}`);
 
 		const releaseFirst = Promise.withResolvers<void>();
 		let submitted = 0;
@@ -112,7 +112,7 @@ describe("reconcileEmbeddingModel on store open", () => {
 			releaseFirst.resolve();
 			await drained;
 		}
-		expect(storedEmbeddings(db)).toHaveLength(128);
+		expect(storedEmbeddings(db)).toHaveLength(16);
 		expect(timedOut).toHaveLength(1);
 
 		const retried: string[] = [];
@@ -122,7 +122,7 @@ describe("reconcileEmbeddingModel on store open", () => {
 		});
 		await reopened.flushExtractions();
 		expect(retried).toEqual(timedOut);
-		expect(storedEmbeddings(db)).toHaveLength(129);
+		expect(storedEmbeddings(db)).toHaveLength(17);
 	});
 
 	it("preserves updated embeddings and skips deleted memories when a rebuild commits", async () => {

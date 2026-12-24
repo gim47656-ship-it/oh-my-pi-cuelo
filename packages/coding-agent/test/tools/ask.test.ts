@@ -115,6 +115,20 @@ afterEach(() => {
 });
 
 describe("AskTool form dialog", () => {
+	it("honors a recommended option on a recovered legacy form", async () => {
+		const settings = Settings.isolated({ "ask.notify": "off", "ask.timeout": 10 });
+		const params = {
+			questions: [{ id: "db", question: "Database?", options: [{ label: "pg" }, { label: "sqlite" }], recommended: 1 }],
+			autoSelectRecommended: true,
+		};
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { db: "sqlite" } }));
+		const result = await new AskTool(createSession({ settings })).execute(
+			"legacy", params as never, undefined, undefined, createContext({ formDialog }),
+		);
+		expect(formDialog).toHaveBeenCalledWith(recoverAskHtml(params), expect.objectContaining({ timeout: 10_000 }));
+		expect(result.details?.answers).toEqual([{ name: "db", question: "Database?", answer: "sqlite" }]);
+	});
+
 	it("returns JSON and field labels, keeping normalized option notes separate", async () => {
 		const data = { store: "redis", ttl: 7 };
 		const note = {
@@ -167,7 +181,7 @@ describe("AskTool form dialog", () => {
 		});
 	});
 
-	it("passes the configured timeout, except in plan mode", async () => {
+	it("passes the configured timeout only for explicitly recommended forms outside plan mode", async () => {
 		const timeouts: (number | undefined)[] = [];
 		const formDialog: FormDialog = async (_html, options) => {
 			timeouts.push(options?.timeout);
@@ -176,15 +190,19 @@ describe("AskTool form dialog", () => {
 		const settings = Settings.isolated({ "ask.timeout": 30, "ask.notify": "off" });
 		await ask({ formDialog });
 		await ask({ formDialog }, DB_FORM, { settings });
-		await ask({ formDialog }, DB_FORM, {
-			settings,
-			getPlanModeState: () => ({ enabled: true, planFilePath: "/tmp/plan.md" }),
-		});
+		const params = { html: DB_FORM, autoSelectRecommended: true };
+		for (const enabled of [false, true]) {
+			const session = createSession({
+				settings,
+				getPlanModeState: () => ({ enabled, planFilePath: "/tmp/plan.md" }),
+			});
+			await new AskTool(session).execute("ask", params, undefined, undefined, createContext({ formDialog }));
+		}
 
-		expect(timeouts).toEqual([undefined, 30_000, undefined]);
+		expect(timeouts).toEqual([undefined, undefined, 30_000, undefined]);
 	});
 
-	it("reports a timed-out submission as the form's current values", async () => {
+	it("distinguishes timeout defaults from user approval and keeps the notes", async () => {
 		const notes = [
 			{ name: "store", question: "Session store", option: "SQLite", value: "sqlite", text: "no service needed" },
 		];
@@ -192,8 +210,9 @@ describe("AskTool form dialog", () => {
 			formDialog: async () => ({ data: { store: "sqlite", ttl: 30 }, notes, timedOut: true }),
 		});
 
-		expect(text(result)).toBe(
-			`No answer before the timeout; submitted the form's current values:\n${JSON.stringify({ store: "sqlite", ttl: 30 }, null, 2)}\nOption notes:\n- Session store: SQLite [store="sqlite"] — no service needed`,
+		expect(text(result)).toContain("not user approval");
+		expect(text(result)).toContain(
+			`${JSON.stringify({ store: "sqlite", ttl: 30 }, null, 2)}\nOption notes:\n- Session store: SQLite [store="sqlite"] — no service needed`,
 		);
 		expect(result.details?.timedOut).toBe(true);
 		expect(result.details?.notes).toEqual(notes);

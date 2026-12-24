@@ -207,6 +207,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.get": (storage, provider) => storage.credentials.get(provider),
 		"credentials.all": storage => storage.credentials.all(),
 		"credentials.list": (storage, provider) => storage.credentials.list(provider),
+		"credentials.oauthSeatIds": (storage, provider) => storage.credentials.oauthSeatIds(provider),
 		"credentials.has": (storage, provider) => storage.credentials.has(provider),
 		"credentials.hasOAuth": (storage, provider) => storage.credentials.hasOAuth(provider),
 		"credentials.hasSubscription": (storage, provider) => storage.credentials.hasSubscription(provider),
@@ -251,6 +252,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 
 		"sessions.pin": (storage, provider, sessionId, credentialId, options) =>
 			storage.sessions.pin(provider, sessionId, credentialId, options),
+		"sessions.exactLabel": (storage, provider, sessionId) => storage.sessions.exactLabel(provider, sessionId),
 		"sessions.inherit": (storage, source, target, table) =>
 			storage.sessions.inherit(
 				source,
@@ -273,6 +275,9 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		},
 		"sessions.permits": (storage, provider, sessionId, credentialId) =>
 			storage.sessions.permits(provider, sessionId, credentialId),
+		"sessions.isRestricted": (storage, provider, sessionId) => storage.sessions.isRestricted(provider, sessionId),
+		"sessions.isExplicit": (storage, provider, sessionId) => storage.sessions.isExplicit(provider, sessionId),
+		"sessions.releaseAutomatic": (storage, provider, sessionId) => storage.sessions.releaseAutomatic?.(provider, sessionId) ?? false,
 		"sessions.release": (storage, provider, sessionId) => storage.sessions.release(provider, sessionId),
 
 		"usage.reports": (storage, options) =>

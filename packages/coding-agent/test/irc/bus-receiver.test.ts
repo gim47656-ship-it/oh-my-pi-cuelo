@@ -5,9 +5,21 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 describe("IrcBus receivers", () => {
 	function busWithRemoteAgent(): IrcBus {
 		const registry = new AgentRegistry();
-		registry.register({ id: "Remote", displayName: "Remote", kind: "sub", session: null, status: "running" });
+		registry.register({ id: "Remote", displayName: "Remote", kind: "sub", parentId: "Main", session: null, status: "running" });
 		return new IrcBus(registry);
 	}
+
+	it("delivers mesh messages to Main's child without treating local senders as peers", async () => {
+		const bus = busWithRemoteAgent();
+		const taken: string[] = [];
+		bus.attachReceiver("Remote", message => {
+			taken.push(message.body);
+		});
+		const message = { from: "12345/Worker", to: "Remote", body: "ping" };
+		expect((await bus.send(message)).outcome).toBe("failed");
+		expect((await bus.send({ ...message, localOnly: true })).outcome).toBe("injected");
+		expect(taken).toEqual(["ping"]);
+	});
 
 	it("allows one receiver per agent, and a stale detach leaves its successor attached", async () => {
 		const bus = busWithRemoteAgent();

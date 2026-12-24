@@ -907,6 +907,7 @@ function isCodexSparkRequest(context?: CredentialRankingContext): boolean {
 
 /** Map Codex quota reports to credential ranking and request-scoped backoff. */
 export const codexRankingStrategy: CredentialRankingStrategy = {
+	stickyWarmMs: 60 * 60_000,
 	planGate(context) {
 		const requirement = resolveOpenAICodexPlanRequirement(context.modelId);
 		return requirement === "none" ? undefined : codexPlanGate(requirement);
