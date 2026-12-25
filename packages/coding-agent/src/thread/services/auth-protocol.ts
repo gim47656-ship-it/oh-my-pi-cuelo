@@ -168,6 +168,7 @@ export type AuthStorageProtocol = {
 	"credentials.get": RpcMethod<[provider: string], AuthCredential | undefined>;
 	"credentials.all": RpcMethod<[], AuthStorageData>;
 	"credentials.list": RpcMethod<[provider?: string], StoredAuthCredential[]>;
+	"credentials.oauthSeatIds": RpcMethod<[provider: string], number[]>;
 	"credentials.has": RpcMethod<[provider: string], boolean>;
 	"credentials.hasOAuth": RpcMethod<[provider: string], boolean>;
 	"credentials.hasSubscription": RpcMethod<[provider: string], boolean>;
@@ -235,9 +236,10 @@ export type AuthStorageProtocol = {
 	>;
 
 	"sessions.pin": RpcMethod<
-		[provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }],
+		[provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number; exactLabel?: string }],
 		boolean
 	>;
+	"sessions.exactLabel": RpcMethod<[provider: string, sessionId: string | undefined], string | undefined>;
 	"sessions.inherit": RpcMethod<
 		[sourceSessionId: string, targetSessionId: string, include: InheritTable | undefined],
 		number
@@ -246,6 +248,9 @@ export type AuthStorageProtocol = {
 	"sessions.restrict": RpcMethod<[provider: string, sessionId: string, identityKeys: readonly string[]], number>;
 	"sessions.unrestrict": RpcMethod<[provider: string, sessionId: string, lease: number], void>;
 	"sessions.permits": RpcMethod<[provider: string, sessionId: string, credentialId: number], boolean>;
+	"sessions.isRestricted": RpcMethod<[provider: string, sessionId: string | undefined], boolean>;
+	"sessions.isExplicit": RpcMethod<[provider: string, sessionId: string | undefined], boolean>;
+	"sessions.releaseAutomatic": RpcMethod<[provider: string, sessionId: string], boolean>;
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;

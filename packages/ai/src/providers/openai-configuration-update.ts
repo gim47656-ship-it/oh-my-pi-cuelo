@@ -206,13 +206,25 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 	input: Array<TItem | ConfigurationUpdateItem>,
 	requested: TEffort,
 	minimized?: TEffort,
+	journal?: { read(): unknown; write(state: OpenAIEffortControlState<TEffort>): void },
 ): TEffort {
+	if (state.baseEffort === undefined && journal) {
+		const saved = journal.read() as OpenAIEffortControlState<TEffort> | undefined;
+		if (saved && typeof saved.baseEffort === "string" && typeof saved.currentEffort === "string" &&
+			Array.isArray(saved.transitions) && saved.transitions.every(item => item && Number.isSafeInteger(item.index) &&
+				item.index >= 0 && typeof item.anchor === "string" && typeof item.effort === "string")) {
+			state.baseEffort = saved.baseEffort;
+			state.currentEffort = saved.currentEffort;
+			state.transitions = saved.transitions.map(item => ({ ...item }));
+		}
+	}
 	syncOpenAIEffortControlState(state, input);
 	const effectiveRequested = state.fallbackEfforts?.[requested] ?? requested;
 	const effectiveMinimized = minimized !== undefined ? (state.fallbackEfforts?.[minimized] ?? minimized) : undefined;
 	if (state.baseEffort === undefined) {
 		state.baseEffort = effectiveRequested;
 		state.currentEffort = effectiveRequested;
+		journal?.write(state);
 		return effectiveRequested;
 	}
 	const effort = effectiveMinimized ?? effectiveRequested;
@@ -239,6 +251,7 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 			state.transitions = state.transitions.filter(transition => transition.index !== index);
 		}
 		state.currentEffort = effort;
+		journal?.write(state);
 	}
 	// Splice in ascending order so each insertion offsets only the ones after it.
 	state.transitions.sort((a, b) => a.index - b.index);

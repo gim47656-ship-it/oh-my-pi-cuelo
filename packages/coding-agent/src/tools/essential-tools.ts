@@ -9,13 +9,10 @@ export const ESSENTIAL_BUILTIN_TOOL_NAMES: Record<string, true> = {
 	write: true,
 	bash: true,
 	edit: true,
-	glob: true,
 	find: true,
 	eval: true,
 	task: true,
 	wait: true,
-	learn: true,
-	manage_skill: true,
 	context_notes: true,
 	new_context: true,
 };

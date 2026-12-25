@@ -1,7 +1,7 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { sha256Hex16 } from "../../util/ids";
-import { currentEmbeddingModel, embed } from "../embeddings";
+import { currentEmbeddingModel, e5Prefixed, embed } from "../embeddings";
 import { getMnemopiRuntimeOptions, mnemopiDebugEnabled, withMnemopiRuntimeOptions } from "../runtime-options";
 import type { BeamMemoryState } from "./types";
 
@@ -141,7 +141,7 @@ export function recordRefusedEmbeddings(db: Database, items: readonly EmbedItem[
 }
 
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
-	const matrix = await embed(items.map(item => item.content));
+	const matrix = await embed(e5Prefixed("passage", items.map(item => item.content)));
 	if (matrix === null) return;
 	// Persisting the vectors runs synchronously on the caller's event loop; label it so a
 	// stall is attributable. The embedding itself is awaited above, outside the label.

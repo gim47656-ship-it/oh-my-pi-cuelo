@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -34,6 +35,7 @@ import {
 	truncateApproxTokens,
 } from "./config";
 import { embeddingFailureNotifier } from "./embedding-notice";
+import type { MnemopiBank } from "./bank";
 import { loadMnemopi, loadMnemopiCore, requireMnemopiCore } from "./module";
 import {
 	getMnemopiScopedBanks,
@@ -140,7 +142,8 @@ export const mnemopiBackend: MemoryBackend = {
 					config: parent.config,
 					session,
 					aliasOf: parent,
-					hasRecalledForFirstTurn: true,
+					// HANSE: child recalls its own task
+					hasRecalledForFirstTurn: false,
 				}),
 			);
 			await previous?.dispose();
@@ -168,8 +171,9 @@ export const mnemopiBackend: MemoryBackend = {
 			const state = getMnemopiSessionState(session);
 			const primary = state?.aliasOf ?? state;
 			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
-			const parts = [renderMnemopiInstructions(settings, subagent)];
-			if (primary?.lastRecallSnippet) parts.push(primary.lastRecallSnippet);
+			const parts = [renderMnemopiInstructions(settings, subagent, primary?.config.autoRetain)];
+			const recallSnippet = state?.aliasOf ? state.lastRecallSnippet : primary?.lastRecallSnippet;
+		if (recallSnippet) parts.push(recallSnippet);
 			const rendered = parts.join("\n\n").trim();
 			if (!rendered) return undefined;
 			return truncateApproxTokens(rendered, cfgMnemopiInjectionTokenLimit.get(settings));
@@ -185,6 +189,11 @@ export const mnemopiBackend: MemoryBackend = {
 			notice: preparation.notice,
 			commit: () => getMnemopiSessionState(session) === state && preparation.commit(),
 		};
+	},
+
+	// HANSE: revived subagent restores its delivered recall
+	restoreDeliveredRecall(session): string | undefined {
+		return getMnemopiSessionState(session)?.restoreDeliveredRecall();
 	},
 
 	async clear(agentDir, _cwd, session): Promise<void> {
@@ -269,15 +278,7 @@ export const mnemopiBackend: MemoryBackend = {
 		}
 
 		const banks = await collectBankStats(agentDir, session);
-		if (banks.length === 0) {
-			return {
-				backend: "mnemopi",
-				active: false,
-				writable: false,
-				searchable: false,
-				message: "Mnemopi backend is configured but not initialised for this session.",
-			};
-		}
+		// HANSE: an initialized lazy bank is writable even before its first row
 		return summarizeMnemopiStatus(banks, session);
 	},
 
@@ -362,11 +363,15 @@ async function collectBankStats(agentDir: string, session: AgentSession | undefi
 	if (state) return state.getScopedStats();
 	if (!session) return [];
 	const config = loadMnemopiConfig(session.settings, agentDir);
-	const owned = getMnemopiScopedBanks(config).map(bank => ({
-		bank,
-		memory: openBank(config, bank, { reconcile: false }),
-	}));
+	const banks = getMnemopiScopedBanks(config);
+	const dbPaths = getMnemopiScopedDbPaths(config);
+	const owned: Array<{ bank: string; memory: MnemopiBank }> = [];
 	try {
+		for (const [index, bank] of banks.entries()) {
+			const dbPath = dbPaths[index];
+			if (dbPath === undefined || !existsSync(dbPath)) continue;
+			owned.push({ bank, memory: openBank(config, bank, { reconcile: false }) });
+		}
 		return await Promise.all(owned.map(async ({ bank, memory }) => ({ bank, stats: await memory.getStats() })));
 	} finally {
 		await Promise.allSettled(owned.map(({ memory }) => memory.close()));

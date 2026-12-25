@@ -526,7 +526,7 @@ describe("live session offline mode", () => {
 
 	test("runs auto on Stencil Cloud for a stencil session, without probing credentials", async () => {
 		const { controller, providers, usageEntries } = controllerFor(
-			Settings.isolated({ "models.offline": true }),
+			Settings.isolated({ "models.offline": true, "live.provider": "auto" }),
 			"stencil",
 		);
 		await controller.start();
@@ -537,7 +537,7 @@ describe("live session offline mode", () => {
 
 	test("refuses a forced provider other than the session's", async () => {
 		const { controller, endpoints } = controllerFor(
-			Settings.isolated({ "models.offline": true, "live.provider": "codex" }),
+			Settings.isolated({ "models.offline": true }),
 			"stencil",
 		);
 		await expect(controller.start()).rejects.toThrow("stencil for Stencil Cloud");

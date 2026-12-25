@@ -13,6 +13,7 @@
  *   - Progress tracking via JSON events
  *   - Session artifacts for debugging
  */
+import { cfgScopeWorkerEnabled } from "../exec/settings";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { isTaskToolDetails } from "./task-details";
 import * as path from "node:path";
@@ -27,6 +28,7 @@ import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -40,7 +42,7 @@ import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
-import { formatTaskResultSummary } from "./result-summary";
+import { formatTaskDeliverySummary, formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
@@ -359,6 +361,7 @@ function validateSpawnParams(
 	params: TaskParams,
 	batchEnabled: boolean,
 	stepsEnabled: boolean,
+	defaultAgent: string,
 	settings: Settings,
 ): string | undefined {
 	const tasks = params.tasks;
@@ -379,7 +382,7 @@ function validateSpawnParams(
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
-			const modelError = validateModel(item, label, settings);
+			const modelError = validateModel(item, label, defaultAgent, settings);
 			if (modelError) return modelError;
 			const wakeError = validateWake(item.wake, label);
 			if (wakeError) return wakeError;
@@ -406,18 +409,52 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", settings)
+		validateModel(params, "The call", defaultAgent, settings)
 	);
 }
 
-function validateModel(item: TaskItem | TaskParams, label: string, settings: Settings): string | undefined {
+function validateModel(
+	item: TaskItem | TaskParams,
+	label: string,
+	defaultAgent: string,
+	settings: Settings,
+): string | undefined {
+	const agent = item.agent?.trim() || defaultAgent;
+	// CUELO: the Maker carries its routed candidate as one `model` selector ('<selector>:auto'); the command-guard
+	// maker-routing hook picks it from the operator's `modelRoles` and spawnModelFields passes it as the host
+	// `model`, outside the `task.perCallModel` switch, as before 18.14.2. The switch is skipped, not the grant:
+	// a selector whose model is no operator role value is refused. Every other agent keeps the per-call gate.
+	if (agent === "maker" && item.model !== undefined) {
+		if (typeof item.model !== "string" || item.model.trim().length === 0) {
+			return "`model` for the `maker` agent must be one non-empty selector string.";
+		}
+		if (isOperatorRoleModel(item.model, settings)) return undefined;
+		return `${label}: \`model\` ${JSON.stringify(item.model)} for the \`maker\` agent is not an operator \`modelRoles\` model.`;
+	}
 	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
 }
 
-function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
+/** Whether `selector`, without its `:level`, is a model the operator's `modelRoles` name; project layers never grant. */
+function isOperatorRoleModel(selector: string, settings: Settings): boolean {
+	const base = (value: string) => splitThinkingSuffix(value.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+	const wanted = base(selector);
+	return Object.values(settings.grantAuthority().getModelRoles()).some(
+		value => typeof value === "string" && value.split(",").some(entry => base(entry) === wanted),
+	);
+}
+
+function spawnModelFields(
+	params: TaskParams,
+	defaultAgent: string,
+): Pick<StructuredSubagentRequest, "model" | "perCallModel"> {
+	if (params.model === undefined) return {};
+	// CUELO: the Maker's validated selector stays the host model (see validateModel).
+	if ((params.agent?.trim() || defaultAgent) === "maker" && typeof params.model === "string") return { model: params.model };
 	// `validateModel` rejected anything but one string before dispatch.
 	return typeof params.model === "string" ? { perCallModel: params.model } : {};
 }
+
+const MAKER_EFFORT = Symbol.for("cuelo.makerEffort");
 
 /**
  * Normalize a validated call into its spawn list: the `tasks[]` batch when
@@ -438,6 +475,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
 	if ("model" in params) item.model = params.model;
+	if (Reflect.has(params, MAKER_EFFORT)) Reflect.set(item, MAKER_EFFORT, Reflect.get(params, MAKER_EFFORT));
 	return [item];
 }
 
@@ -452,6 +490,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
  */
 function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string): TaskParams {
 	const spawn: TaskParams = { agent: item.agent?.trim() || defaultAgent };
+	if (spawn.agent === "maker" && Reflect.has(item, MAKER_EFFORT)) Reflect.set(spawn, MAKER_EFFORT, Reflect.get(item, MAKER_EFFORT));
 	if (item.name !== undefined) spawn.name = item.name;
 	if (item.task !== undefined) spawn.task = item.task;
 	if (item.steps !== undefined) spawn.steps = item.steps;
@@ -487,20 +526,21 @@ function isEmptyModelPlaceholder(model: unknown): boolean {
  * route like an omitted model. Copy-on-write: the submitted arguments are
  * never mutated, and the same reference is returned when nothing changed.
  */
-function normalizeTaskModelPlaceholders(params: TaskParams): TaskParams {
+function normalizeTaskModelPlaceholders(params: TaskParams, defaultAgent: string): TaskParams {
 	const originalTasks = params.tasks;
 	let normalizedTasks: TaskItem[] | undefined;
 	if (Array.isArray(originalTasks)) {
 		for (let i = 0; i < originalTasks.length; i++) {
 			const item = originalTasks[i];
-			if (!isRecord(item) || !isEmptyModelPlaceholder(item.model)) continue;
+			if (!isRecord(item) || ((typeof item.agent === "string" ? item.agent.trim() : "") || defaultAgent) === "maker" || !isEmptyModelPlaceholder(item.model)) continue;
 			normalizedTasks ??= originalTasks.slice();
 			const copy = { ...item };
 			delete copy.model;
 			normalizedTasks[i] = copy;
 		}
 	}
-	const emptyRootModel = isEmptyModelPlaceholder(params.model);
+	// CUELO: Maker placeholders stay present so validateModel rejects invalid selectors.
+	const emptyRootModel = ((typeof params.agent === "string" ? params.agent.trim() : "") || defaultAgent) !== "maker" && isEmptyModelPlaceholder(params.model);
 	if (!emptyRootModel && !normalizedTasks) return params;
 	const copy = { ...params };
 	if (emptyRootModel) delete copy.model;
@@ -520,9 +560,9 @@ function planSpawns(
 	defaultAgent: string,
 	settings: Settings,
 ): SpawnPlan | string {
-	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
+	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams), defaultAgent);
 	const error =
-		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
+		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, defaultAgent, settings);
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
@@ -1009,7 +1049,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		params: TaskParams,
 	): Pick<StructuredSubagentRequest, "isolation" | "blockedAgent" | "enableLsp" | "enableIrc" | "maxRuntimeMs"> {
 		return {
-			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+			...("isolated" in params ? { isolation: params.isolated === "capture" ? { requested: true, apply: false } : { requested: params.isolated } } : {}),
 			blockedAgent: this.#blockedAgent,
 			enableLsp: this.session.enableLsp ?? true,
 			enableIrc: isSessionIrcEnabled(this.session),
@@ -1105,7 +1145,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			const preflight = await this.#resolveSpawnPreflight(spawn);
+			if (process.platform === "linux" && preflight.effectiveAgent.name === "maker" && cfgScopeWorkerEnabled.get(this.session.settings.grantAuthority())) return undefined;
+			blocking = preflight.effectiveAgent.blocking === true;
 		} catch {
 			return undefined;
 		}
@@ -1142,7 +1184,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			assignment: spawnAssignment(params),
 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
-			...spawnModelFields(params),
+			...spawnModelFields(params, this.#defaultAgent()),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
 			...this.#sessionRunParams(params),
@@ -1648,7 +1690,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			// caller at a follow-up path that no longer exists. The template says
 			// nothing about the worktree itself: the runner keeps it when captured
 			// changes could not be written, and names that path in the result.
-			const isolated = spawnParams.isolated === true;
+			const isolated = spawnParams.isolated === true || spawnParams.isolated === "capture";
 			// A failed or killed run may never have written the transcript a revival
 			// reads, so a resumable-looking ref alone does not make it messageable.
 			const caller = {
@@ -1765,6 +1807,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const result = await activeRun.result;
 					const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
 					const singleResult = result.details?.results[0];
+					const completionJob = manager.getJob(jobId);
+					if (completionJob && singleResult) {
+						completionJob.completion = Object.freeze({
+							agentId: singleResult.id, startTime: completionJob.startTime, output: singleResult.output,
+						});
+					}
 					// A missing result means the sync path failed at the tool level
 					// (results: []) — treat it as a failure, not success. A runner
 					// error on a zero exit (changes captured but not landed, or a
@@ -2028,9 +2076,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				context,
 				steps: params.steps,
 				agent: params.agent,
-				...spawnModelFields(params),
+				...spawnModelFields(params, this.#defaultAgent()),
 				...this.#resultParams(params),
 				...this.#effortParams(params),
+				makerEffort: Reflect.get(params, MAKER_EFFORT),
 				solutionSpace: params.solutionSpace,
 				...(params.tools?.length
 					? {
@@ -2077,6 +2126,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				execution.policy.discovery.projectAgentsDir,
 				Date.now() - startTime,
 				execution.mergeSummary,
+				detached,
 			);
 		} catch (error) {
 			const message = error instanceof StructuredSubagentError ? error.message : String(error);
@@ -2112,8 +2162,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		projectAgentsDir: string | null,
 		totalDurationMs: number,
 		mergeSummary: string,
+		summaryFirst = false,
 	): AgentToolResult<TaskToolDetails> {
-		const summary = formatTaskResultSummary(result, { totalDurationMs, mergeSummary });
+		const summary = (summaryFirst ? formatTaskDeliverySummary : formatTaskResultSummary)(result, { totalDurationMs, mergeSummary });
 		return {
 			content: [{ type: "text", text: summary }],
 			details: {

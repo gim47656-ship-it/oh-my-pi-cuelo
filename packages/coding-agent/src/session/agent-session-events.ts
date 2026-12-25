@@ -105,6 +105,18 @@ export type AgentSessionEvent =
 	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
+	| {
+			/**
+			 * The tracker's canonical phase list after a mutation: the `todo` tool,
+			 * `/todo`, an RPC `set_todos`, or a branch rehydrate. The payload is the
+			 * complete list, so a subscriber replaces its copy instead of merging a
+			 * patch into it, and an empty list is authoritative — the list was cleared.
+			 * A mutation made outside the `todo` tool leaves no tool result in the
+			 * transcript, which is why the tracker publishes this itself.
+			 */
+			type: "todo_changed";
+			phases: TodoPhase[];
+	  }
 	| { type: "todo_auto_clear" }
 	// The list was committed outside the native `todo` tool result path (eval cell, Cursor todo sync, `/todo`, RPC `set_todos`); live only, never persisted.
 	| { type: "todo_updated"; phases: TodoPhase[] }

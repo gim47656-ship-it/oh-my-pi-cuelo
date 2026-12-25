@@ -11,12 +11,14 @@ import { replaceTabs } from "../../utils/text-width";
 export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned";
 
 /** Operation names accepted by the todo tool and echoed in successful result details. */
-export type TodoOperation = "init" | "start" | "done" | "rm" | "drop" | "append" | "view";
+export type TodoOperation = "init" | "start" | "done" | "rm" | "drop" | "append" | "view" | "depend";
 
 /** A task displayed within a todo phase. */
 export interface TodoItem {
 	content: string;
 	status: TodoStatus;
+	/** CUELO: contents of prerequisite tasks; this task waits until every one is `completed`. */
+	dependsOn?: string[];
 	details?: string;
 	notes?: string[];
 }

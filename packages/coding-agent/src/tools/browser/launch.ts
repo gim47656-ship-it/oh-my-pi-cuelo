@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Process } from "@oh-my-pi/pi-natives";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
 	$which,
@@ -513,10 +512,6 @@ const CHROME_FOR_TESTING_RELEASES_URL =
 const CHROME_RELEASE_CHECK_INTERVAL_MS = 12 * 60 * 60_000;
 const CHROME_RELEASE_CHECK_TIMEOUT_MS = 5_000;
 const CHROME_BUILD_ID = /^\d+\.\d+\.\d+\.\d+$/;
-// Download staging `install()` leaves behind when its process dies; a live download finishes well within this.
-const STALE_BROWSER_STAGING_MS = 60 * 60_000;
-// A partial download no session resumed within this long belongs to a release that has since moved on.
-const STALE_PARTIAL_DOWNLOAD_MS = 7 * 24 * 60 * 60_000;
 
 /**
  * Current Chrome for Testing Stable version, fetched at most every
@@ -609,80 +604,11 @@ function managedExecutable({ browsers, cacheDir, platform }: ManagedChromium, bu
 	return browsers.computeExecutablePath({ buildId, cacheDir, platform });
 }
 
-/**
- * Delete installed builds older than `current` that no process runs, and download staging a dead install left
- * behind. A build still running (another omp session's browser) stays until a later launch finds it idle.
- */
-async function pruneChromeBuilds(managed: ManagedChromium, current: string): Promise<void> {
-	for (const buildId of managed.installed) {
-		if (compareVersions(buildId, current) >= 0) continue;
-		// The OS reports a running executable by its resolved path; a symlink in the cache path would hide it.
-		let executable: string;
-		try {
-			executable = await fs.promises.realpath(managedExecutable(managed, buildId));
-		} catch {
-			continue;
-		}
-		if (Process.fromPath(executable).length > 0) continue;
-		const dir = path.join(managed.cacheDir, "chrome", `${managed.platform}-${buildId}`);
-		// Moving the build out first deletes it whole or not at all: Windows refuses to move a directory whose
-		// executable runs, where a recursive delete would strip the files a running browser loads later.
-		const doomed = path.join(managed.cacheDir, `.browser-outdated-${process.pid}-${crypto.randomUUID()}`);
-		try {
-			await fs.promises.rename(dir, doomed);
-		} catch (err) {
-			logger.debug("Outdated Chrome for Testing build still in use", { dir, error: toError(err).message });
-			continue;
-		}
-		try {
-			await fs.promises.rm(doomed, { recursive: true, force: true });
-		} catch (err) {
-			logger.debug("Could not remove an outdated Chrome for Testing build", { doomed, error: toError(err).message });
-		}
-	}
-	let entries: fs.Dirent[];
-	try {
-		entries = await fs.promises.readdir(managed.cacheDir, { withFileTypes: true });
-	} catch {
-		return;
-	}
-	for (const entry of entries) {
-		if (!entry.name.startsWith(".browser-")) continue;
-		const staging = path.join(managed.cacheDir, entry.name);
-		// A partial download waits for the next install to resume it, unless it has been abandoned.
-		const staleAfter = entry.name.startsWith(managed.browsers.PARTIAL_BROWSER_DOWNLOAD_PREFIX)
-			? STALE_PARTIAL_DOWNLOAD_MS
-			: STALE_BROWSER_STAGING_MS;
-		try {
-			const { mtimeMs } = await fs.promises.stat(staging);
-			if (Date.now() - mtimeMs < staleAfter) continue;
-			await fs.promises.rm(staging, { recursive: true, force: true });
-		} catch (err) {
-			logger.debug("Could not remove stale browser download staging", { staging, error: toError(err).message });
-		}
-	}
-}
-
-/**
- * Download the current Stable build in the background when it is newer than `current`. The running session keeps
- * `current`; the new build is launched once a later session resolves Chromium, or this one finds `current` deleted.
- */
-async function updateManagedChromium(managed: ManagedChromium, current: string): Promise<void> {
-	const [buildId] = await targetBuilds(managed);
-	if (compareVersions(buildId, current) <= 0) return;
-	logger.debug("Downloading a Chromium update in the background", { current, buildId });
-	await managed.browsers.install({ buildId, cacheDir: managed.cacheDir, platform: managed.platform });
-	logger.debug("Chromium update ready for the next browser launch", { buildId });
-}
-
 let managedChromiumPromise: Promise<string | undefined> | undefined;
 /**
  * Chrome for Testing under ~/.omp/puppeteer; undefined when platform detection fails.
  *
- * A session launches the newest installed build and keeps it: a pinned build ages with the omp release and runs
- * pages with publicly known renderer bugs, so newer Stable releases are downloaded in the background and taken up
- * by the next session. Only the first install downloads before launch. Older builds are deleted once no process
- * runs them.
+ * Use the newest installed build without background updates or cache deletion.
  */
 async function ensureManagedChromium(): Promise<string | undefined> {
 	const cached = managedChromiumPromise;
@@ -706,18 +632,7 @@ async function resolveManagedChromium(): Promise<string | undefined> {
 		return undefined;
 	}
 	const current = managed.installed[0];
-	if (current) {
-		// `bun test` shares the developer's real cache: never delete or download builds behind its back.
-		if (isBunTestRuntime()) return managedExecutable(managed, current);
-		await pruneChromeBuilds(managed, current);
-		updateManagedChromium(managed, current).catch(err => {
-			logger.warn("Chromium update failed; the installed build stays in use", {
-				current,
-				error: toError(err).message,
-			});
-		});
-		return managedExecutable(managed, current);
-	}
+	if (current) return managedExecutable(managed, current);
 
 	const { browsers, platform, cacheDir } = managed;
 	// Tests install the build the bundled puppeteer-core pins, without reading the release feed.

@@ -42,6 +42,8 @@ import {
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
+	isRequestRestartSteer,
+	STEER_DISCARDED_PARTIAL,
 	steeringQueueState,
 	unpairedToolCallTail,
 } from "./agent-loop";
@@ -460,6 +462,7 @@ export class Agent {
 	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
 	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
 	#steeringWaiters = new Set<() => void>();
+	#userSteeringListeners = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
 	#steeringMode: "all" | "one-at-a-time";
@@ -1491,6 +1494,12 @@ export class Agent {
 	setOnBeforeYield(fn: (() => Promise<void> | void) | undefined): void {
 		this.#onBeforeYield = fn;
 	}
+	#beforeReasoning?: (messages: readonly AgentMessage[], model: Model, signal?: AbortSignal) => void | (() => void) | Promise<() => void>;
+
+	setBeforeReasoning(fn: (messages: readonly AgentMessage[], model: Model, signal?: AbortSignal) => void | (() => void) | Promise<() => void>): void {
+		this.#beforeReasoning = fn;
+	}
+
 	setOnTurnEnd(
 		fn:
 			| ((messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void)
@@ -1747,6 +1756,9 @@ export class Agent {
 	 */
 	steer(m: AgentMessage) {
 		this.#steeringQueue.push(m);
+		if (isRequestRestartSteer(m)) {
+			for (const listener of this.#userSteeringListeners) listener();
+		}
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -2452,15 +2464,20 @@ export class Agent {
 				requestModel = this.#state.model ?? model;
 				return requestModel;
 			},
-			getReasoning: () => {
+			getReasoning: (messages, model, signal) => {
 				const override = firstRequestEffort;
 				firstRequestEffort = undefined;
-				return override &&
+				if (override &&
 					override.model === requestModel &&
 					!this.#state.disableReasoning &&
-					lastContextMessage(this.#state.messages) === retryTail
-					? override.effort
-					: this.#state.thinkingLevel;
+					lastContextMessage(this.#state.messages) === retryTail) return override.effort;
+				const pending = this.#beforeReasoning?.(messages, model, signal);
+				if (!pending) return this.#state.thinkingLevel;
+				const reader = (commit: () => void) => () => {
+					commit();
+					return this.#state.thinkingLevel;
+				};
+				return pending instanceof Promise ? pending.then(reader) : reader(pending);
 			},
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
@@ -2472,6 +2489,11 @@ export class Agent {
 				return this.#dequeueAfterHooks("steering", signal ?? loopSignal);
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
+			peekSteeringMessages: () => this.peekSteeringQueue(),
+			onUserSteeringQueued: listener => {
+				this.#userSteeringListeners.add(listener);
+				return () => this.#userSteeringListeners.delete(listener);
+			},
 			hasSteeringMessages: () =>
 				steeringQueueState(
 					this.#steeringQueue,
@@ -2574,6 +2596,8 @@ export class Agent {
 			}
 
 			// Handle any remaining partial message
+			// CUELO P55: a partial discarded for a steering restart never becomes a message.
+			if (partial && Reflect.get(partial, STEER_DISCARDED_PARTIAL) === true) partial = null;
 			if (partial && partial.role === "assistant" && Array.isArray(partial.content) && partial.content.length > 0) {
 				const onlyEmpty = !partial.content.some(
 					c =>
@@ -2615,7 +2639,9 @@ export class Agent {
 				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: err });
 			}
 			const shouldEmitVisibleError = !stoppedForAbort;
-			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
+			// CUELO P55: a partial discarded for a steering restart is not this error's content.
+			const assistantPartial =
+				partial?.role === "assistant" && Reflect.get(partial, STEER_DISCARDED_PARTIAL) !== true ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
 			// Same contract as the normal drain in `#emitCursorSplitAssistantMessage`:
 			// a transformer still in flight must be awaited before the payload is
