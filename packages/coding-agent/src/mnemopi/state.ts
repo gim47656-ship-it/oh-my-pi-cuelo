@@ -39,6 +39,8 @@ import { MnemopiBank } from "./bank";
 import { type MnemopiBackendConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
 import { requireMnemopi, requireMnemopiCore } from "./module";
 import { filterRelevantMemories } from "./relevance";
+import { fusePools, guessMemories, pickMemories, POOL_SIZE, type SelectionRequest } from "./select";
+import { requestSelection } from "./select-request";
 import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRelevance } from "./settings";
 import type { MnemopiRetentionCursorRow, MnemopiStoredMemoryRow } from "./store-protocol";
 
@@ -58,6 +60,8 @@ type RecallCandidate = RecallResult & { cut?: boolean };
  * its relevance check.
  */
 const AUTOMATIC_RECALL_TIMEOUT_MS = 10_000;
+/** Bound on the whole listwise selection, after which recall ranks as usual. */
+const SELECTION_TIMEOUT_MS = 8_000;
 
 const kMnemopiSessionState = Symbol("mnemopi.sessionState");
 
@@ -242,6 +246,10 @@ export interface MnemopiSessionStateOptions {
 	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
 	/** Override how long automatic recall waits for each of its query embedding and relevance check. */
 	automaticRecallTimeoutMs?: number;
+	/** Override the judge-role completion that `mnemopi.recallRelevance: select` asks. */
+	selectionRequest?: SelectionRequest;
+	/** Override how long that whole selection may take before recall ranks as usual. */
+	selectionTimeoutMs?: number;
 }
 
 /**
@@ -401,6 +409,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	#recallGeneration = 0;
 	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
 	readonly #automaticRecallTimeoutMs: number;
+	readonly #selectionRequest: SelectionRequest;
+	readonly #selectionTimeoutMs: number;
 
 	constructor(options: MnemopiSessionStateOptions) {
 		this.sessionId = options.sessionId;
@@ -409,6 +419,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.aliasOf = options.aliasOf;
 		this.#automaticRecallJudge = options.automaticRecallJudge;
 		this.#automaticRecallTimeoutMs = options.automaticRecallTimeoutMs ?? AUTOMATIC_RECALL_TIMEOUT_MS;
+		this.#selectionRequest = options.selectionRequest ?? ((request, signal) => requestSelection(this.session, request, signal));
+		this.#selectionTimeoutMs = options.selectionTimeoutMs ?? SELECTION_TIMEOUT_MS;
 		this.lastRetainedTurn = options.lastRetainedTurn ?? 0;
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		const parent = options.aliasOf;
@@ -629,8 +641,59 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		});
 	}
 
-	collectScopedRecallResults(query: string): Promise<RecallResult[]> {
-		return this.#collectRecall(query);
+	async collectScopedRecallResults(query: string): Promise<RecallResult[]> {
+		const selected = await this.#selectRecall(query);
+		// A search the caller asked for answers with its nearest memories even when none was picked.
+		return selected?.length ? selected : this.#collectRecall(query);
+	}
+
+	// HANSE: listwise memory selection
+	/**
+	 * The memories the judge role picks for `query` out of every recall bank; empty when it finds none relevant.
+	 * Undefined when selection is off, runs on the parent's thread, or failed: the caller then ranks as usual.
+	 */
+	async #selectRecall(query: string, signal?: AbortSignal): Promise<RecallResult[] | undefined> {
+		if (this.#remoteParent() || cfgMnemopiRecallRelevance.get(this.session.settings) !== "select") return undefined;
+		const scoped = this.#local();
+		const targets = scoped.recall.filter(target => target.exists?.() !== false);
+		const embedder = targets[0]?.memory;
+		if (!embedder) return undefined;
+		const deadline = AbortSignal.timeout(this.#selectionTimeoutMs);
+		const bound = signal ? AbortSignal.any([signal, deadline]) : deadline;
+		const select = async (): Promise<RecallResult[] | undefined> => {
+			const [request, guesses] = await Promise.all([
+				embedQueryUntil(embedder, query, bound),
+				guessMemories(query, this.#selectionRequest, bound),
+			]);
+			if (!request) return undefined;
+			const guessed = await Promise.all(guesses.map(guess => embedQueryUntil(embedder, guess, bound)));
+			const views = [request, ...guessed.filter(view => view !== null)];
+			const pools = await Promise.all(
+				targets.map(async target => {
+					const recallScope = scoped.global ? (target.bank === scoped.global.bank ? "global" : "project") : undefined;
+					const pool = await target.memory.recallPool(query, views, POOL_SIZE, { channelId: target.bank });
+					return pool.map((result): RecallResult => ({ ...result, recallScope, recallBank: target.bank }));
+				}),
+			);
+			return await pickMemories(query, fusePools(pools.flat()), this.#selectionRequest, bound);
+		};
+		try {
+			// The bound holds even for a request that ignores its signal.
+			const picked = await untilAborted(bound, select());
+			bound.throwIfAborted();
+			if (!picked) return undefined;
+			for (const target of targets) {
+				const own = picked.filter(result => result.recallBank === target.bank);
+				if (own.length === 0) continue;
+				attachBankOrigins(target.memory, own);
+				await untilAborted(bound, target.memory.countRecalled(own, { channelId: target.bank }));
+			}
+			markGoneCitations(picked);
+			return picked;
+		} catch (error) {
+			if (!signal?.aborted) logger.warn("Mnemopi: memory selection failed; ranking as usual", { error: toError(error).message });
+			return undefined;
+		}
 	}
 
 	/**
@@ -662,25 +725,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 						includeFacts: true,
 						channelId: target.bank,
 						queryEmbedding,
+						// Best first: trading relevance for word variety drops the wanted memory from a list of eight.
+						mmrLambda: 1,
 					});
 					targetSucceeded = true;
-					// HANSE: 19.4.8 keeps the bank's connection on the store worker; origins come from a read-only connection here
-					const originPath = target.memory.dbPath;
-					const { Database: OriginDatabase } = await import("bun:sqlite");
-					let originDb: InstanceType<typeof OriginDatabase> | undefined;
-					try {
-						attachRecallOrigins({
-							conn: {
-								query: (sql: string) => {
-									if (!originPath) throw new Error("Mnemopi bank has no database file.");
-									originDb ??= new OriginDatabase(originPath, { readonly: true });
-									return originDb.query(sql);
-								},
-							},
-						}, results);
-					} finally {
-						originDb?.close();
-					}
+					attachBankOrigins(target.memory, results);
 					withLoopPhase("mnemopi.recall", () => {
 						for (const result of results) {
 							// HANSE: recall result carries its bank scope
@@ -817,6 +866,15 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		budget?: (block: string) => string,
 		autoInjection = false,
 	): Promise<RecallBlock | undefined> {
+		// HANSE: listwise memory selection
+		const selected = await this.#selectRecall(query, signal);
+		if (signal?.aborted) return undefined;
+		if (selected?.length === 0) {
+			if (autoInjection) this.session.sessionManager.appendCustomEntry?.("mnemopi-recall-gated", { reason: "selection", candidates: POOL_SIZE });
+			return { text: "", memories: [] };
+		}
+		if (selected) return this.#renderRecall(selected);
+
 		const deadline = AbortSignal.timeout(this.#automaticRecallTimeoutMs);
 		const recalled = await this.#collectRecall(query, signal ? AbortSignal.any([signal, deadline]) : deadline);
 		if (signal?.aborted) return undefined;
@@ -828,7 +886,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (!results) return undefined;
 		if (results.length === 0) return { text: "", memories: [] };
 		// HANSE: per-result dense band
-		const shown = autoInjection ? this.#recallBanded(results) : results;
+		return this.#renderRecall(autoInjection ? this.#recallBanded(results) : results);
+	}
+
+	async #renderRecall(shown: readonly RecallCandidate[]): Promise<RecallBlock> {
 		const { text, offsets } = formatRecallBlock(shown);
 		const stored = await Promise.all(shown.map(result => (result.id ? this.getScopedMemory(result.id) : null)));
 		const memories = shown.flatMap((result, index) =>
@@ -1920,6 +1981,25 @@ function recallKindPrefix(result: RecallWithOrigin): string {
 function recallFactSource(result: RecallWithOrigin): string | undefined {
 	const id = result.source_memory_id;
 	return result.tier === "fact" && typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id) ? id : undefined;
+}
+
+/** {@link attachRecallOrigins} over a read-only connection: the bank's own lives on the store worker. */
+function attachBankOrigins(memory: MnemopiBank, results: RecallWithOrigin[]): void {
+	const path = memory.dbPath;
+	let db: Database | undefined;
+	try {
+		attachRecallOrigins({
+			conn: {
+				query: sql => {
+					if (!path) throw new Error("Mnemopi bank has no database file.");
+					db ??= new Database(path, { readonly: true });
+					return db.query(sql);
+				},
+			},
+		}, results);
+	} finally {
+		db?.close();
+	}
 }
 
 /** Enrich only the in-flight results, in their own bank, before any formatter sees them. */

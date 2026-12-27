@@ -20,7 +20,7 @@ import {
 	sleep,
 	sleepAllSessions,
 } from "./consolidate";
-import { factRecall, formatContext, recall, recallEnhanced } from "./recall";
+import { countRecalled, factRecall, formatContext, recall, recallEnhanced, recallPool } from "./recall";
 import { initBeam } from "./schema";
 import {
 	exportToDict,
@@ -293,6 +293,19 @@ export class BeamMemory implements BeamMemoryState {
 
 	recallEnhanced(query: string, topK = 40, options: RecallEnhancedOptions = {}): Promise<RecallResult[]> {
 		return recallEnhanced(this, query, topK, options);
+	}
+
+	recallPool(
+		query: string,
+		views: readonly (readonly number[])[],
+		perView: number,
+		options: RecallOptions = {},
+	): RecallResult[] {
+		return recallPool(this, query, views, perView, options);
+	}
+
+	countRecalled(results: readonly RecallResult[], options: RecallOptions = {}): void {
+		countRecalled(this, results, options);
 	}
 
 	formatContext(results: readonly RecallResult[], format = "bullet"): string {
