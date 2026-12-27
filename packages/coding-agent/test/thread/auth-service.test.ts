@@ -87,9 +87,9 @@ describe("auth thread service", () => {
 		await fs.rm(tempDir, { recursive: true, force: true });
 	});
 
-	async function storeAccounts(): Promise<{ a: number; b: number }> {
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b")]);
-		const [a, b] = storage.oauth.accounts(PROVIDER);
+	async function storeAccounts(provider = PROVIDER): Promise<{ a: number; b: number }> {
+		await storage.credentials.set(provider, [oauthCredential("a"), oauthCredential("b")]);
+		const [a, b] = storage.oauth.accounts(provider);
 		if (!a || !b) throw new Error("expected two stored accounts");
 		return { a: a.credentialId, b: b.credentialId };
 	}
@@ -101,6 +101,17 @@ describe("auth thread service", () => {
 
 		expect(await probe.key(PROVIDER, "pinned")).toBe("access-b");
 		expect(await probe.accountId(PROVIDER, "pinned")).toBe("acc-b");
+	});
+
+	it("reads exact pins and OAuth seats from main without falling back to a sibling", async () => {
+		const provider = "openai-codex";
+		const { a, b } = await storeAccounts(provider);
+		expect(await probe.pinInfo(provider, "exact")).toEqual({ label: undefined, seats: [a, b] });
+		expect(storage.sessions.pin(provider, "exact", b, { exactLabel: "second" })).toBe(true);
+		expect(await probe.pinInfo(provider, "exact")).toEqual({ label: "second", seats: [a, b] });
+		expect(await probe.key(provider, "exact")).toBe("access-b");
+		expect(await storage.credentials.removeById(provider, b)).toBe(true);
+		expect((await probe.keyError(provider, "exact")).message).toContain("second");
 	});
 
 	it("restricts main lookups with a worker lease until the worker unrestricts", async () => {

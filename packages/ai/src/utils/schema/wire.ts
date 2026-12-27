@@ -442,6 +442,7 @@ export function normalizeEmptySchemas(node: unknown): void {
 	if (!node || typeof node !== "object") return;
 	const obj = node as Record<string, unknown>;
 
+	// CUELO: recurse only into schema positions, never map containers or instance data.
 	for (const key of SCHEMA_VALUE_KEYS) {
 		if (!Object.hasOwn(obj, key)) continue;
 		if (isEmptyObject(obj[key])) obj[key] = true;

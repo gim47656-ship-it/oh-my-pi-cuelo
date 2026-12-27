@@ -107,7 +107,7 @@ export const cfgMnemopiAutoRecall = register({
 export const cfgMnemopiRecallRelevance = register({
 	id: "mnemopi.recallRelevance",
 	type: "enum",
-	values: ["auto", "on", "off"] as const,
+	values: ["auto", "on", "off", "select"] as const,
 	default: "off",
 	ui: {
 		tab: "memory",
@@ -126,6 +126,13 @@ export const cfgMnemopiRecallRelevance = register({
 				label: "On",
 				description:
 					"Filter with whichever model the judge role resolves to; an on-device judge may answer only some memories in time",
+			},
+			// HANSE: listwise memory selection
+			{
+				value: "select",
+				label: "Select",
+				description:
+					"Let the judge role pick the relevant memories from a wide search of every stored one, for automatic and explicit recall; falls back to the usual ranking when it cannot answer",
 			},
 			{ value: "off", label: "Off", description: "Never filter; inject every recalled memory" },
 		],
@@ -350,7 +357,13 @@ export const cfgMnemopiRetainEveryNTurns = register({ id: "mnemopi.retainEveryNT
 
 export const cfgMnemopiRecallLimit = register({ id: "mnemopi.recallLimit", type: "number", default: 8 });
 
+// HANSE: per-result dense band setting (0 disables)
+export const cfgMnemopiRecallDenseBand = register({ id: "mnemopi.recallDenseBand", type: "number", default: 0.035 });
+
 export const cfgMnemopiRecallContextTurns = register({ id: "mnemopi.recallContextTurns", type: "number", default: 3 });
+
+// HANSE: turn-level dense gate setting (0 disables)
+export const cfgMnemopiRecallDenseGate = register({ id: "mnemopi.recallDenseGate", type: "number", default: 0.8 });
 
 export const cfgMnemopiRecallMaxQueryChars = register({
 	id: "mnemopi.recallMaxQueryChars",

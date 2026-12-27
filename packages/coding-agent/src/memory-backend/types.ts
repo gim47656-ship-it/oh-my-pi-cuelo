@@ -180,6 +180,12 @@ export interface MemoryBackend {
 	): Promise<MemoryPromptPreparation | undefined>;
 
 	/**
+	 * HANSE: revived subagent restores its delivered recall. The first-turn recall block the transcript
+	 * recorded, exactly as delivered, for a session rebuilt without it; undefined when there is none.
+	 */
+	restoreDeliveredRecall?(session: AgentSession): string | undefined;
+
+	/**
 	 * Optional hook to splice extra context into a compaction summarization.
 	 *
 	 * Called from the compaction call site before the LLM summary is requested.

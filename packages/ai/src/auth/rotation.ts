@@ -154,6 +154,7 @@ export class RateLimits implements LimitsApi {
 		failed: { type: AuthCredential["type"]; index: number; explicit: boolean },
 	): void {
 		const sticky = this.#deps.affinity.get(provider, sessionId);
+		if ((provider === "anthropic" || provider === "openai-codex") && sticky?.explicit) return;
 		if (!failed.explicit || (sticky?.type === failed.type && sticky.index === failed.index)) {
 			this.#deps.affinity.clear(provider, sessionId);
 		}
@@ -390,6 +391,9 @@ export class RateLimits implements LimitsApi {
 		options?: MarkUsageLimitOptions,
 	): Promise<UsageLimitMarkResult> {
 		await this.#deps.pool.adoptExternalChanges();
+		// Preserve an exact summon identity while recording the target account's usage block.
+		const exactAccountLabel = this.#deps.affinity.exactLabel(provider, sessionId) ||
+			((provider === "anthropic" || provider === "openai-codex") && this.#deps.affinity.isExplicit(provider, sessionId));
 		const sessionCredential = await this.#resolveCredentialTarget(provider, sessionId, {
 			credentialId: options?.credentialId,
 			apiKey: options?.apiKey,
@@ -467,6 +471,8 @@ export class RateLimits implements LimitsApi {
 		);
 		return {
 			...rotation,
+			switched: exactAccountLabel ? false : rotation.switched,
+			retryAtMs: exactAccountLabel ? undefined : rotation.retryAtMs,
 			requestedBlockedUntilMs,
 			...(reportResetAtMs === undefined ? {} : { reportResetAtMs }),
 		};
@@ -546,7 +552,7 @@ export class RateLimits implements LimitsApi {
 			return false;
 		}
 
-		this.#deps.affinity.clear(provider, sessionId);
+		if (!(provider === "anthropic" || provider === "openai-codex") || !this.#deps.affinity.isExplicit(provider, sessionId)) this.#deps.affinity.clear(provider, sessionId);
 		this.#deps.blocks.mark(
 			provider,
 			providerTypeKey(provider, matched.type),
@@ -594,6 +600,9 @@ export class RateLimits implements LimitsApi {
 		options?: RotateCredentialOptions,
 	): Promise<CredentialRotation> {
 		await this.#deps.pool.adoptExternalChanges();
+		// Explicit character affinity never rotates for authentication or transport failures.
+		const exactAccountLabel = this.#deps.affinity.exactLabel(provider, sessionId) ||
+			((provider === "anthropic" || provider === "openai-codex") && this.#deps.affinity.isExplicit(provider, sessionId));
 		const error = options?.error;
 		const status = AIError.status(error);
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
@@ -619,6 +628,7 @@ export class RateLimits implements LimitsApi {
 			return awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
 		}
 
+		if (exactAccountLabel) return { switched: false };
 		const sessionCredential = await this.#resolveCredentialTarget(provider, sessionId, {
 			credentialId: options?.credentialId,
 			apiKey: options?.apiKey,

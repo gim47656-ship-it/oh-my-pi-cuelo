@@ -13,15 +13,14 @@ import {
 	unknownWeight,
 } from "../../config";
 import { hasCjk, matchesWordForm } from "../../util/regex";
-import { currentEmbeddingModel, effectiveDenseMinCosine, embedQuery } from "../embeddings";
+import { currentEmbeddingModel, effectiveDenseMinCosine, embedQuery, usesE5Prefix } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { type OrchestratedRecallResult, orchestrateRecall } from "../orchestrator";
 import { POLYPHONIC_MAX_COMBINED_SCORE } from "../polyphonic-recall";
 import { isQueryCacheEnabled, QueryCache } from "../query-cache";
 import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
-import { extractTemporal } from "../temporal-parser";
-import { cosineSimilarity } from "../vector-math";
+import { type DateWindow, namedDateWindow } from "../temporal-parser";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
 type DbValue = string | number | null | Uint8Array;
@@ -46,6 +45,10 @@ type RecallOptionsInternal = RecallOptions & {
 	ignoreSessionScope?: boolean;
 	currentSensitive?: boolean;
 	updateRecallCounts?: boolean;
+	// HANSE: cross-script recall (recall() 이 정해 scoreCandidate 에 넘긴다)
+	__queryHangulMajority?: boolean;
+	/** Period the query names; memories stored in it are searched on their own too. */
+	__dateWindow?: DateWindow | null;
 };
 
 type CandidateSignals = {
@@ -96,7 +99,8 @@ function resolveTrustWeights(): TrustWeights {
 			unknown: Math.max(0, unknownWeight()),
 			inferred: Math.max(0, inferredWeight()),
 			imported: Math.max(0, importedWeight()),
-			tool: Math.max(0, toolWeight()),
+			// HANSE: deliberate learn/retain weight (default 1.0; MNEMOPI_TOOL_WEIGHT still overrides)
+			tool: Math.max(0, toolWeight({ MNEMOPI_TOOL_WEIGHT: "1.0", ...process.env })),
 			false: 0,
 		},
 		tiers: [Math.max(0, tier1Weight()), Math.max(0, tier2Weight()), Math.max(0, tier3Weight())],
@@ -295,6 +299,23 @@ const FACT_QUERY_FILLER_WORDS = new Set([
 const FACT_CLITIC_FRAGMENTS = new Set(["d", "ll", "m", "re", "s", "t", "ve"]);
 const FLAT_FACT_SEARCH_NOISE: Record<string, true> = { entity: true, fact: true };
 
+// HANSE: korean particle stem
+const HANGUL_WORD = /^[\uac00-\ud7af]+$/;
+/** 긴 것부터 맞춘다. 떼고 남는 어간이 두 음절보다 짧으면 떼지 않는다. */
+const KOREAN_SUFFIXES = [
+	"에서는", "에서도", "으로는", "으로도", "에게서", "이라는", "이라고", "했는데", "됐는데", "하나요", "되나요", "인가요", "하려면", "입니다", "합니다",
+	"에서", "으로", "에게", "한테", "까지", "부터", "처럼", "보다", "마다", "라는", "라고", "에는", "로는", "이나", "이며", "이고", "하고", "해줘",
+	"해야", "하는", "했다", "하면", "해서", "하게", "하지", "되는", "된다", "인데", "이다", "인지",
+	"와", "과", "을", "를", "이", "가", "은", "는", "에", "의", "도", "만", "로", "나", "랑", "한", "할", "해", "된",
+];
+function koreanStem(token: string): string {
+	if (!HANGUL_WORD.test(token)) return token;
+	for (const suffix of KOREAN_SUFFIXES) {
+		if (token.endsWith(suffix) && token.length - suffix.length >= 2) return token.slice(0, -suffix.length);
+	}
+	return token;
+}
+
 function nowIso(): string {
 	return new Date().toISOString();
 }
@@ -368,6 +389,8 @@ function expandedTokenGroups(query: string, useSynonyms = true): string[][] {
 		for (const variant of recallSynonyms(token, useSynonyms)) {
 			for (const part of tokenize(variant)) seen.add(part);
 		}
+		const stem = koreanStem(token);
+		if (stem !== token) seen.add(stem);
 		if (seen.size > 0) groups.push([...seen]);
 	}
 	return groups;
@@ -443,8 +466,14 @@ function lexicalGroupRelevance(queryGroups: readonly (readonly string[])[], cont
 	return clamp01(0.7 + Math.min(Math.max(count - 1, 0), 3) * 0.1);
 }
 
+/** Longest query read for "current"/"latest" wording; in a pasted brief those words describe something else. */
+const CURRENT_QUERY_CHARS = 120;
+
 function queryAsksCurrent(query: string): boolean {
-	return /\b(?:now|current|currently|latest|recent|today|active|present)\b/i.test(query);
+	return (
+		query.length <= CURRENT_QUERY_CHARS &&
+		/\b(?:current|currently|latest|recent|active|present)\b/i.test(query)
+	);
 }
 
 function currentContentAdjustment(content: string, currentSensitive: boolean): number {
@@ -499,16 +528,6 @@ export function temporalBoost(timestamp: unknown, queryTime: Date, halfLifeHours
 	return Math.exp(-distanceHours / Math.max(halfLifeHours, 0.001));
 }
 
-function inferTemporalOptions(query: string, options: RecallOptionsInternal): RecallOptionsInternal {
-	const copy: RecallOptionsInternal = { ...options };
-	const info = extractTemporal(query, options.queryTime ?? undefined);
-	if (info.event_date !== null) {
-		copy.queryTime ??= info.event_date;
-		copy.temporalWeight ??= 0.35;
-	}
-	return copy;
-}
-
 function ftsPhrase(token: string): string {
 	return `"${token.replaceAll('"', '""')}"`;
 }
@@ -516,7 +535,7 @@ function ftsPhrase(token: string): string {
 function ftsQuery(query: string, useSynonyms = true): string {
 	const tokens = expandedTokens(query, useSynonyms).slice(0, 12);
 	if (tokens.length === 0) return ftsPhrase(query.trim());
-	return tokens.map(ftsPhrase).join(" OR ");
+	return tokens.map(token => (koreanStem(token) === token ? ftsPhrase(token) : `${ftsPhrase(koreanStem(token))}*`)).join(" OR ");
 }
 
 function placeholders(count: number): string {
@@ -681,53 +700,95 @@ function normalizeRanks(rows: readonly Row[], key: string): Map<string | number,
 	return out;
 }
 
-function parseEmbedding(raw: unknown): number[] | null {
+// HANSE: every stored vector is searched, not the newest 500
+interface StoredVector {
+	/** Hash of the stored JSON: a rewrite can keep the row and its time, never the text. */
+	hash: number | bigint;
+	vector: Float32Array | null;
+}
+
+/** One bank's vectors under the active model, unit length, reused between recalls. */
+interface BankVectors {
+	model: string;
+	rows: Map<string, StoredVector>;
+}
+
+/** Banks whose vectors stay in memory; beyond it the least recently searched bank is dropped. */
+const MAX_CACHED_BANKS = 8;
+const bankVectors = new Map<string, BankVectors>();
+
+function parseUnitVector(raw: unknown): Float32Array | null {
 	if (typeof raw !== "string") return null;
+	let parsed: unknown;
 	try {
-		const parsed = JSON.parse(raw) as unknown;
-		if (!Array.isArray(parsed)) return null;
-		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-		const vector = new Array<number>(parsed.length);
-		for (let i = 0; i < parsed.length; i += 1) {
-			const value = Number(parsed[i]);
-			if (!Number.isFinite(value)) return null;
-			vector[i] = value;
-		}
-		return vector;
+		parsed = JSON.parse(raw);
 	} catch {
 		return null;
 	}
+	return Array.isArray(parsed) ? unitVector(parsed) : null;
 }
 
-function vectorSimilarities(
-	beam: BeamMemoryState,
-	memoryIds: readonly string[],
-	queryEmbedding: readonly number[] | null | undefined,
-): Map<string, number> {
-	const out = new Map<string, number>();
-	if (
-		queryEmbedding == null ||
-		queryEmbedding.length === 0 ||
-		memoryIds.length === 0 ||
-		!tableExists(beam, "memory_embeddings")
-	) {
-		return out;
+function unitVector(values: readonly unknown[]): Float32Array | null {
+	const vector = new Float32Array(values.length);
+	let norm = 0;
+	for (let i = 0; i < values.length; i += 1) {
+		const value = Number(values[i]);
+		if (!Number.isFinite(value)) return null;
+		vector[i] = value;
+		norm += value * value;
 	}
+	if (norm === 0) return null;
+	const scale = 1 / Math.sqrt(norm);
+	for (let i = 0; i < vector.length; i += 1) vector[i]! *= scale;
+	return vector;
+}
+
+/**
+ * The bank's vectors under the active model. Every row is read and hashed, but only new or rewritten ones are
+ * parsed: parsing thousands of JSON vectors on every recall would cost more than the search itself.
+ */
+function loadBankVectors(beam: BeamMemoryState): BankVectors["rows"] {
+	if (!tableExists(beam, "memory_embeddings")) return new Map();
 	// Only vectors stamped with the active embedding model are comparable to the
 	// query embedding; stale-model rows stay on disk for the rebuild but must not score.
 	const model = currentEmbeddingModel();
-	for (let offset = 0; offset < memoryIds.length; offset += 500) {
-		const chunk = memoryIds.slice(offset, offset + 500);
-		const rows = queryAll(
-			beam,
-			`SELECT memory_id, embedding_json FROM memory_embeddings WHERE model IS ? AND memory_id IN (${placeholders(chunk.length)})`,
-			[model, ...chunk],
-		);
-		for (const row of rows) {
-			const vector = parseEmbedding(row.embedding_json);
-			const id = asString(row.memory_id);
-			if (vector !== null && id.length > 0) out.set(id, Math.max(0, cosineSimilarity(queryEmbedding, vector)));
+	const path = beam.dbPath && beam.dbPath !== ":memory:" ? beam.dbPath : null;
+	const cached = path === null ? undefined : bankVectors.get(path);
+	const known = cached?.model === model ? cached.rows : new Map<string, StoredVector>();
+	const rows: BankVectors["rows"] = new Map();
+	for (const row of queryAll(beam, "SELECT memory_id, embedding_json FROM memory_embeddings WHERE model IS ?", [model])) {
+		const id = asString(row.memory_id);
+		if (id.length === 0) continue;
+		const hash = Bun.hash(asString(row.embedding_json));
+		const hit = known.get(id);
+		rows.set(id, hit?.hash === hash ? hit : { hash, vector: parseUnitVector(row.embedding_json) });
+	}
+	if (path !== null) {
+		bankVectors.delete(path);
+		bankVectors.set(path, { model, rows });
+		for (const oldest of bankVectors.keys()) {
+			if (bankVectors.size <= MAX_CACHED_BANKS) break;
+			bankVectors.delete(oldest);
 		}
+	}
+	return rows;
+}
+
+function vectorSimilarities(
+	vectors: BankVectors["rows"],
+	memoryIds: readonly string[],
+	queryEmbedding: readonly number[],
+): Map<string, number> {
+	const out = new Map<string, number>();
+	const query = unitVector(queryEmbedding);
+	if (query === null) return out;
+	for (const id of memoryIds) {
+		const vector = vectors.get(id)?.vector;
+		if (!vector) continue;
+		let dot = 0;
+		const length = Math.min(query.length, vector.length);
+		for (let i = 0; i < length; i += 1) dot += query[i]! * vector[i]!;
+		out.set(id, clamp01(dot));
 	}
 	return out;
 }
@@ -738,10 +799,7 @@ function allVisibleIds(
 	options: RecallOptionsInternal,
 ): string[] {
 	const { where, params } = buildWhere(beam, "", options);
-	const rows = queryAll(beam, `SELECT id FROM ${table} WHERE ${where} ORDER BY timestamp DESC LIMIT ?`, [
-		...params,
-		DEFAULT_LIMIT,
-	]);
+	const rows = queryAll(beam, `SELECT id FROM ${table} WHERE ${where} ORDER BY timestamp DESC`, params);
 	return rows.map(row => asString(row.id)).filter(Boolean);
 }
 
@@ -807,6 +865,17 @@ function fallbackCandidates(
 	}));
 }
 
+// HANSE: cross-script recall
+const CROSS_SCRIPT_LEXICAL_FLOOR = 0.3;
+const E5_DENSE_FLOOR = 0.82;
+
+/** 한글과 라틴 글자 중 한글이 절반 이상이면 true. 둘 다 없으면 false. */
+function hangulMajority(text: string): boolean {
+	const hangul = text.match(/[\uac00-\ud7af]/g)?.length ?? 0;
+	const latin = text.match(/[A-Za-z]/g)?.length ?? 0;
+	return hangul + latin > 0 && hangul / (hangul + latin) >= 0.5;
+}
+
 function scoreCandidate(
 	candidate: MemoryCandidate,
 	queryTokens: readonly string[],
@@ -818,7 +887,15 @@ function scoreCandidate(
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
 	const searchableContent = asString(candidate.row.embed_text) || content;
-	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
+	// HANSE: cross-script lexical floor and e5 dense floor
+	let lexical = lexicalGroupRelevance(queryGroups, searchableContent);
+	if (
+		candidate.tierLabel === "working" &&
+		candidate.signals.dense >= denseFloor &&
+		options.__queryHangulMajority !== undefined &&
+		options.__queryHangulMajority !== hangulMajority(searchableContent)
+	)
+		lexical = Math.max(lexical, CROSS_SCRIPT_LEXICAL_FLOOR);
 	const minRel = minimumRelevance(queryTokens);
 	if (lexical < minRel && candidate.signals.dense < denseFloor) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
@@ -837,9 +914,13 @@ function scoreCandidate(
 	} else {
 		const kwShare = (1 - importanceWeight) * 0.6;
 		baseScore = keyword * kwShare + importance * importanceWeight + keyword * keyword * 0.08;
-		if (candidate.signals.dense > 0) baseScore = baseScore * 0.8 + candidate.signals.dense * 0.2;
+		// HANSE: working dense weight. e5 similarities of related and unrelated texts differ by a few hundredths,
+		// so a larger lexical share would decide the order by itself.
+		if (candidate.signals.dense > 0)
+			baseScore = baseScore * WORKING_LEXICAL_SHARE + candidate.signals.dense * (1 - WORKING_LEXICAL_SHARE);
 	}
-	let score = baseScore * (0.7 + 0.3 * decay);
+	// HANSE: no recency multiplier for plain recall
+	let score = options.queryTime == null ? baseScore : baseScore * (0.7 + 0.3 * decay);
 	const temporalWeight = options.temporalWeight ?? 0;
 	let temporalScore = 0;
 	if (temporalWeight > 0) {
@@ -864,6 +945,17 @@ function scoreCandidate(
 		score *= degradationTier === 1 ? tier1 : degradationTier === 2 ? tier2 : tier3;
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
+	const window = options.__dateWindow;
+	if (window) {
+		const inWindow = [candidate.row.timestamp, candidate.row.event_date].some(value => {
+			const day = asString(value).slice(0, 10);
+			return day >= window.from && day <= window.to;
+		});
+		if (inWindow) {
+			score *= NAMED_PERIOD_BOOST;
+			temporalScore = 1;
+		}
+	}
 	const preview = clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
 	const result: RecallResult = {
 		...candidate.row,
@@ -1008,11 +1100,19 @@ function collectMemoryCandidates(
 	const queryEmbedding = options.queryEmbedding ?? null;
 	let wmVec = new Map<string, number>();
 	let emVec = new Map<string, number>();
-	if (queryEmbedding !== null && queryEmbedding !== undefined) {
+	if (queryEmbedding !== null && queryEmbedding.length > 0) {
 		const allWmIds = options.includeWorking === false ? [] : allVisibleIds(beam, "working_memory", options);
 		const allEmIds = allVisibleIds(beam, "episodic_memory", options);
-		wmVec = vectorSimilarities(beam, allWmIds, queryEmbedding);
-		emVec = vectorSimilarities(beam, allEmIds, queryEmbedding);
+		const vectors = loadBankVectors(beam);
+		wmVec = vectorSimilarities(vectors, allWmIds, queryEmbedding);
+		emVec = vectorSimilarities(vectors, allEmIds, queryEmbedding);
+		// HANSE: a named period adds its own nearest memories
+		const window = options.__dateWindow;
+		if (window && options.includeWorking !== false) {
+			const inWindow = allVisibleIds(beam, "working_memory", { ...options, fromDate: window.from, toDate: window.to });
+			inWindow.sort((a, b) => (wmVec.get(b) ?? 0) - (wmVec.get(a) ?? 0));
+			wmIds = wmIds.concat(inWindow.slice(0, limit));
+		}
 		wmIds = [
 			...new Set([
 				...wmIds,
@@ -1043,7 +1143,102 @@ function collectMemoryCandidates(
 	else candidates.push(...fallbackCandidates(beam, "episodic", options));
 	if (candidates.length === 0) return candidates;
 	void useSynonyms;
-	return candidates;
+	return dropCoveredSleepEpisodes(beam, candidates);
+}
+
+// HANSE: skip sleep episodes whose sources are live
+function dropCoveredSleepEpisodes(beam: BeamMemoryState, candidates: readonly MemoryCandidate[]): MemoryCandidate[] {
+	return candidates.filter(candidate => {
+		if (candidate.tierLabel !== "episodic" || asString(candidate.row.source) !== "sleep_consolidation") return true;
+		const ids = asString(candidate.row.summary_of)
+			.split(",")
+			.map(id => id.trim())
+			.filter(id => id.length > 0);
+		if (ids.length === 0) return true;
+		const live = queryGet(
+			beam,
+			`SELECT COUNT(*) AS n FROM working_memory WHERE id IN (${placeholders(ids.length)}) AND superseded_by IS NULL`,
+			ids,
+		);
+		return asNumber(live?.n) !== ids.length;
+	});
+}
+
+// HANSE: recall pool for a listwise selection
+/** Characters of a memory's own opening a selection reads. */
+const POOL_HEADLINE_CHARS = 140;
+/** Weight of a memory stored in the period the query names; e5 similarities of related texts differ by a few hundredths. */
+const NAMED_PERIOD_BOOST = 1.03;
+/** Share of the lexical and importance score in a working memory that also has a similarity. */
+const WORKING_LEXICAL_SHARE = 0.1;
+
+/**
+ * The memories nearest to any of `views` (embeddings of the query and of guesses at what a useful memory would
+ * say), at most `perView` from each, plus as many from the period the query names. They are not ranked: the
+ * caller merges banks and reads them. Each result carries `view_scores` (its similarity to every view),
+ * `in_window` (stored in the named period) and `headline` (its opening on one line).
+ */
+export function recallPool(
+	beam: BeamMemoryState,
+	query: string,
+	views: readonly (readonly number[])[],
+	perView: number,
+	options: RecallOptions = {},
+): RecallResult[] {
+	const usable = views.filter(view => view.length > 0);
+	if (usable.length === 0 || perView <= 0) return [];
+	return withLoopPhase("mnemopi.recall", () => {
+		const vectors = loadBankVectors(beam);
+		const window = namedDateWindow(query);
+		const groups = expandedTokenGroups(query);
+		const tokens = expandedTokens(query);
+		const trust = resolveTrustWeights();
+		const weights = normalizedRecallWeights(beam.config.vecWeight, beam.config.ftsWeight, beam.config.importanceWeight);
+		const results: RecallResult[] = [];
+		for (const [tierLabel, table] of [
+			["working", "working_memory"],
+			["episodic", "episodic_memory"],
+		] as const) {
+			if (tierLabel === "working" && options.includeWorking === false) continue;
+			const ids = allVisibleIds(beam, table, options);
+			const scores = usable.map(view => vectorSimilarities(vectors, ids, view));
+			const inWindow = new Set(
+				window ? allVisibleIds(beam, table, { ...options, fromDate: window.from, toDate: window.to }) : [],
+			);
+			const nearest = new Set<string>();
+			for (const byId of scores) {
+				const ranked = [...byId].sort((a, b) => b[1] - a[1]);
+				for (const [id] of ranked.slice(0, perView)) nearest.add(id);
+				if (inWindow.size === 0) continue;
+				for (const [id] of ranked.filter(([id]) => inWindow.has(id)).slice(0, perView)) nearest.add(id);
+			}
+			if (nearest.size === 0) continue;
+			const keys =
+				tierLabel === "working"
+					? [...nearest]
+					: queryAll(
+							beam,
+							`SELECT rowid FROM episodic_memory WHERE id IN (${placeholders(nearest.size)})`,
+							[...nearest],
+						).map(row => asNumber(row.rowid));
+			const candidates = fetchCandidates(beam, tierLabel, keys, new Map(), scores[0] ?? new Map(), options);
+			for (const candidate of dropCoveredSleepEpisodes(beam, candidates)) {
+				// Floor 0 keeps every candidate: nearness to a view already chose it.
+				const result = scoreCandidate(candidate, tokens, groups, weights, trust, options, 0);
+				if (result === null) continue;
+				result.view_scores = scores.map(byId => round4(byId.get(result.id) ?? 0));
+				result.in_window = inWindow.has(result.id);
+				result.headline = asString(candidate.row.content).slice(0, POOL_HEADLINE_CHARS).replace(/\s+/g, " ").trim();
+				results.push(result);
+			}
+		}
+		return results;
+	});
+}
+
+/** Counts `results` as recalled, for a caller that chose them from {@link recallPool}. */
+export function countRecalled(beam: BeamMemoryState, results: readonly RecallResult[], options: RecallOptions = {}): void {
+	updateRecallCounts(beam, results, options);
 }
 
 export async function recall(
@@ -1053,7 +1248,9 @@ export async function recall(
 	options: RecallOptionsInternal = {},
 ): Promise<RecallResult[]> {
 	if (topK <= 0) return [];
-	const temporalOptions = inferTemporalOptions(query, options);
+	// HANSE: a named period is a bounded boost. Recency decay around it outweighed every similarity, and a greeting
+	// ("오늘도 잘 부탁해요") or a date quoted in the request was enough to set it off.
+	const temporalOptions: RecallOptionsInternal = { ...options, __dateWindow: namedDateWindow(query) };
 	if (queryAsksCurrent(query)) {
 		temporalOptions.queryTime ??= options.queryTime ?? new Date();
 		temporalOptions.temporalWeight ??= 0.45;
@@ -1080,17 +1277,24 @@ export async function recall(
 		const useSynonyms = options.useSynonyms !== false;
 		const tokens = expandedTokens(query, useSynonyms);
 		const tokenGroups = expandedTokenGroups(query, useSynonyms);
+		temporalOptions.__queryHangulMajority = hangulMajority(query);
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
-		const denseFloor = effectiveDenseMinCosine(currentEmbeddingModel());
+		const denseFloor = usesE5Prefix() ? E5_DENSE_FLOOR : effectiveDenseMinCosine(currentEmbeddingModel());
 		for (const candidate of candidates) {
 			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions, denseFloor);
 			if (result !== null) scored.push(result);
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
 		let finalResults = dedupCrossTierSummaryLinks(beam, dedupeResults(scored));
-		if (query.length > 0 && tokens.length >= 4 && finalResults.length > topK)
+		// Covering the query's words serves keyword ranking; over similarities it promotes stray matches.
+		if (
+			temporalOptions.queryEmbedding === null &&
+			query.length > 0 &&
+			tokens.length >= 4 &&
+			finalResults.length > topK
+		)
 			finalResults = diversifyByCoverage(finalResults, tokens, topK);
 		if (options.useMmr === true && finalResults.length > 1) {
 			finalResults = rerankRecallResults(finalResults, options.mmrLambda ?? 0.7, topK);
@@ -1244,7 +1448,15 @@ async function linearRecallEnhanced(
 			results.push(...facts);
 		}
 		results.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
-		const finalResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+		// HANSE: drop facts whose origin memory is recalled
+	const rerankedResults = rerankRecallResults(results, options.mmrLambda ?? 0.7, topK);
+	const recalledOrigins = new Set(rerankedResults.filter(result => result.tier !== "fact").map(result => result.id));
+	const finalResults = rerankedResults.filter(
+		result =>
+			result.tier !== "fact" ||
+			typeof result.source_memory_id !== "string" ||
+			!recalledOrigins.has(result.source_memory_id),
+	);
 		if (enhancedOptions.updateRecallCounts !== false) updateRecallCounts(beam, finalResults, enhancedOptions);
 		return finalResults;
 	});
@@ -1411,7 +1623,7 @@ function factLine(result: RecallResult): string {
 	const ts = typeof result.timestamp === "string" && result.timestamp.length > 0 ? result.timestamp.slice(0, 10) : "?";
 	const source = result.source ?? "unknown";
 	const score = result.score ?? result.importance ?? 0;
-	return `${content} (${ts}, ${source}, c:${score.toFixed(1)})`;
+	return `${typeof result.cueloRecallKindPrefix === "string" ? result.cueloRecallKindPrefix : ""}${content} (${ts}, ${source}, c:${score.toFixed(1)})`;
 }
 
 export function formatContext(beam: BeamMemoryState, results: readonly RecallResult[], format = "bullet"): string {
@@ -1491,7 +1703,8 @@ export function factRecall(beam: BeamMemoryState, query: string, topK = 30): Fac
 	const ranks = normalizeRanks(matched, "rowid");
 	const rows = queryAll(
 		beam,
-		`SELECT rowid, fact_id, subject, predicate, object, timestamp, confidence
+		// HANSE: fact origin id
+		`SELECT rowid, fact_id, subject, predicate, object, timestamp, confidence, source_msg_id
 		 FROM facts
 		 WHERE rowid IN (${placeholders(rowids.length)}) AND ${visibility.where}
 		 ORDER BY confidence DESC
@@ -1514,6 +1727,7 @@ export function factRecall(beam: BeamMemoryState, query: string, topK = 30): Fac
 				content,
 				score: round4(lexical * (0.7 + confidence * 0.2 + rank * 0.1)),
 				fact_id: asString(row.fact_id),
+				source_memory_id: asNullableString(row.source_msg_id),
 				subject,
 				predicate,
 				timestamp: asNullableString(row.timestamp),

@@ -1,3 +1,11 @@
+Core helpers (persistent kernel):
+Python kwargs; JS camelCase positional or ONE trailing options object. Async calls use await.
+print(value, ...), log(message), phase(title), env(key?, value?).
+read(path, offset?, limit?), write(path, content), output(*ids, format?, query?, offset?, limit?): sync Python, async JS.
+wait(handles, timeout?=None, raise_errors?=True): ordered agent/completion barrier; JS await wait(handles, {timeout?, raiseErrors?}); false retains failures.
+await tool.<name>(args): session tool with its parameter object.
+Python: sh(command, timeout?, *, cwd?). JS: await sh(command, cwd?, timeout?), await sh(command, {cwd?, timeout?}) or await sh`cmd ${arg}`; interpolations shell-quoted. Embedded bash, stdout+stderr, nonzero raises ShellError (.exit_code/.exitCode, .output); session cwd unless overridden. Never backgrounded.
+
 <setup>
 Reusable setup: write a script, run `%load <path>` in a standalone `code` cell.
 - Quoted paths (e.g. `%load "scripts/my setup.py"`) and `local://` work; source is not echoed.
@@ -13,6 +21,12 @@ Automatic provisioning disabled: use an existing environment or `%environment pr
 {% endif %}
 Percent commands are standalone cells. Install preserves kernel state; retry only the failed step.
 </setup>
+{% if toolNames %}
+Session tools: {% for name in toolNames sep ", " %}{{ name }}{% endfor %}.
+{% endif %}
+{% for prelude in preludeSummaries %}
+{{ prelude.name }}: {{ prelude.summary }}
+{% endfor %}
 ```
 budget →
 {% if py %}

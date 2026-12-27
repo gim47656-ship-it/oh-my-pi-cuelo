@@ -316,6 +316,14 @@ export function windowResetAt(window: UsageLimit["window"]): number | undefined 
 	return undefined;
 }
 
+export function windowPaceSlack(limit: UsageLimit, nowMs: number, fallbackDurationMs: number): number {
+	const reset = windowResetAt(limit.window);
+	const duration = limit.window?.durationMs;
+	const span = duration && duration > 0 && Number.isFinite(duration) ? duration : fallbackDurationMs;
+	const elapsed = reset === undefined ? 0 : Math.min(1, Math.max(0, 1 - (reset - nowMs) / span));
+	return elapsed - Math.min(1, Math.max(0, resolveUsedFraction(limit) ?? 0));
+}
+
 /** Normalize a window’s used fraction for ranking. */
 export function normalizeUsageFraction(limit: UsageLimit | undefined): number {
 	const usedFraction = limit?.amount.usedFraction;

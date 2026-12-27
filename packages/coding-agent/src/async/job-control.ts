@@ -141,9 +141,15 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 	// instead of a generic stale-registration hint (#11079).
 	const staleAccepted = new Set(registry.staleAcceptedRuns().map(ref => ref.id));
 	const out: AgentActivitySnapshot[] = [];
+	// Scope to the caller's own tree. This list is model-facing (`read proc://`,
+	// empty `wait`), so an out-of-tree row invites a cross-session message that
+	// delivery must refuse. Several top-level sessions can share one process and
+	// one registry.
+	const selfRoot = selfId ? registry.rootOf(selfId) : undefined;
 	for (const ref of registry.list()) {
 		if (ref.kind !== "sub" || ref.status !== "running") continue;
 		if (ref.id === selfId || covered.has(ref.id)) continue;
+		if (selfRoot && registry.rootOf(ref.id) !== selfRoot) continue;
 		const acceptedAt = staleAccepted.has(ref.id) ? ref.lifecycle?.acceptedAt : undefined;
 		out.push({
 			id: ref.id,
@@ -193,6 +199,7 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 }
 
 interface TrackedJobLike {
+	completion?: AsyncJob["completion"];
 	id: string;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
@@ -229,7 +236,7 @@ function readJobs(
 	const now = Date.now();
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
-		const latest = current ?? j;
+		const latest = current?.startTime === j.startTime ? current : j;
 		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
 		let resolvedModel: string | undefined;
 		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
@@ -291,6 +298,7 @@ function readJobs(
 			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
 			...(live && running ? { startedAtMs: latest.startTime } : {}),
 			...(latest.endTime !== undefined ? { settledAtMs: latest.endTime } : {}),
+			...(latest.latestDetails?.toolResultDetails !== undefined ? { toolResultDetails: latest.latestDetails.toolResultDetails } : {}),
 			...(exitCode !== undefined ? { exitCode } : {}),
 			...(resolvedModel ? { resolvedModel } : {}),
 			...(resolvedModelIdentity ? { resolvedModelIdentity } : {}),
@@ -308,7 +316,8 @@ function readJobs(
 			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
 			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
 			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
-			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
+			...(latest.type === "task" ? { agentUrlId: j.completion?.agentId ?? current?.agentId ?? latest.id } : {}),
+			...(j.completion ? { completion: j.completion } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
 		return { snapshot, images: (!resultConsumed && latest.latestDetails?.images) || [] };
@@ -744,6 +753,7 @@ export async function executeCancel(
 				: undefined;
 			// Killing the agent can settle its job before this cancel reaches it; the kill still ended it.
 			const cancelled = manager.cancel(id, { ownerId }) || agentKill?.status === "cancelled";
+			if (!cancelled && existing.status === "running" && typeof existing.latestDetails?.cancelRefusal === "string") throw new Error(existing.latestDetails.cancelRefusal);
 			if (cancelled) killedJobs.add(id);
 			cancelOutcomes.push(
 				cancelled

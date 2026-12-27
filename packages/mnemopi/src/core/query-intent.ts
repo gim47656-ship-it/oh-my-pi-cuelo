@@ -1,3 +1,5 @@
+import { normalizeKoreanRelativeTime } from "./temporal-parser";
+
 export type QueryIntentCategory = "temporal" | "factual" | "entity" | "preference" | "procedural" | "general";
 
 export interface QueryIntent {
@@ -76,7 +78,7 @@ export const INTENT_WEIGHTS: Record<QueryIntentCategory, IntentWeights> = {
 };
 
 export function classifyIntent(query: string): QueryIntent {
-	const queryLower = query.toLowerCase();
+	const queryLower = normalizeKoreanRelativeTime(query).toLowerCase();
 	let bestIntent: QueryIntentCategory = "general";
 	let bestScore = 0.0;
 	const signals: QueryIntentCategory[] = [];

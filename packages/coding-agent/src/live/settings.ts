@@ -17,7 +17,7 @@ export const cfgLiveProvider = register({
 	id: "live.provider",
 	type: "enum",
 	values: LIVE_PROVIDER_CHOICES,
-	default: "auto",
+	default: "codex",
 	ui: {
 		tab: "providers",
 		group: "Services",

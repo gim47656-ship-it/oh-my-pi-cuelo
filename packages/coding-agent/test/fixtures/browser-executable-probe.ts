@@ -2,7 +2,7 @@ import { spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getPuppeteerDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
 import * as browsers from "@oh-my-pi/pi-utils/browsers";
 import {
 	ensureChromiumExecutable,
@@ -27,7 +27,6 @@ if (platform === "darwin" || platform === "win32") {
 // The parent seeds every executable the probe may select. Resolving anything else would start a
 // Chrome for Testing download, which stalls the probe on the network; fail it instead, or with
 // OMP_BROWSER_PROBE_INSTALLS set, install a stand-in executable.
-const installed = Promise.withResolvers<void>();
 spyOn(browsers, "install").mockImplementation(async options => {
 	if (!process.env.OMP_BROWSER_PROBE_INSTALLS) {
 		throw new Error(`browser-executable-probe must not download a browser (cacheDir ${options.cacheDir})`);
@@ -35,7 +34,6 @@ spyOn(browsers, "install").mockImplementation(async options => {
 	const executablePath = browsers.computeExecutablePath(options);
 	await Bun.write(executablePath, "#!/bin/sh\necho 'Chrome for Testing'\n");
 	fs.chmodSync(executablePath, 0o755);
-	installed.resolve();
 	const platform = options.platform ?? browsers.detectBrowserPlatform()!;
 	return { buildId: options.buildId, platform, path: path.dirname(executablePath), executablePath };
 });
@@ -62,7 +60,3 @@ if (replacement && executable) {
 	executable = await resolve();
 }
 process.stdout.write(executable ?? "");
-// A background update must land before the next probe; wait for it rather than for this process to drain.
-if (process.env.OMP_BROWSER_PROBE_AWAIT_INSTALL) {
-	await withTimeout(installed.promise, 10_000, "browser-executable-probe: no background install started");
-}

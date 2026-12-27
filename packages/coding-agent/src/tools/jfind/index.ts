@@ -106,6 +106,10 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 
 	constructor(private readonly session: ToolSession) {}
 
+	earlierCallMatcher() {
+		return OBSERVED_BY.read;
+	}
+
 	async execute(
 		toolCallId: string,
 		params: FindToolInput,

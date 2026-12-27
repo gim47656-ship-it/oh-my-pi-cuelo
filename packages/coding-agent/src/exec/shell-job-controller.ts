@@ -121,13 +121,19 @@ export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: 
 		.trim();
 }
 
+/** The job-owning shell, whether native here or represented by a scoped runner. */
+export type ShellJobTransport = Pick<
+	Shell,
+	"onJobEvent" | "jobExit" | "jobStreams" | "heldProcesses" | "cancelJob" | "releaseJob" | "watchJobOutput"
+>;
+
 interface Transport {
 	readonly listeners: Map<number, (event: ShellJobEvent) => void>;
 	/** A published unit can finish before the run's promise transports its descriptors to JS. */
 	readonly pending: Map<number, ShellJobEvent>;
 }
 const kTransport = Symbol("shell.jobTransport");
-type ObservedShell = Shell & { [kTransport]?: Transport };
+type ObservedShell = ShellJobTransport & { [kTransport]?: Transport };
 /** A session shell may serve both observed tool calls and unobserved user commands. */
 export function hasShellJobTransport(shell: ObservedShell): boolean {
 	return shell[kTransport] !== undefined;
@@ -187,12 +193,12 @@ function exitText(exit: ShellJobExit): string {
 }
 
 export class ShellJobController {
-	readonly #published = new Map<Shell, Map<number, PublishedShellJob>>();
-	readonly #launches = new Map<Shell, ShellJobLaunch>();
+	readonly #published = new Map<ShellJobTransport, Map<number, PublishedShellJob>>();
+	readonly #launches = new Map<ShellJobTransport, ShellJobLaunch>();
 
 	constructor(readonly manager: AsyncJobManagerApi) {}
 
-	admit(shell?: Shell, launch?: ShellJobLaunch): ShellJobAdmission {
+	admit(shell?: ShellJobTransport, launch?: ShellJobLaunch): ShellJobAdmission {
 		// Simultaneous roots each get the currently free slots. Reserving them all here would
 		// starve every fork of a busy shell until its foreground command finished.
 		if (shell && launch) {
@@ -208,7 +214,7 @@ export class ShellJobController {
 	}
 
 	publish(
-		shell: Shell,
+		shell: ShellJobTransport,
 		jobs: readonly ShellJobInfo[],
 		launch: ShellJobLaunch,
 		admission: ShellJobAdmission,
@@ -221,7 +227,7 @@ export class ShellJobController {
 	}
 
 	#publish(
-		shell: Shell,
+		shell: ShellJobTransport,
 		jobs: readonly ShellJobInfo[],
 		launch: ShellJobLaunch,
 		deadlineAt: number | undefined,
@@ -487,7 +493,7 @@ export class ShellJobController {
 		return published;
 	}
 
-	discard(shell: Shell, jobs: readonly ShellJobInfo[]): void {
+	discard(shell: ShellJobTransport, jobs: readonly ShellJobInfo[]): void {
 		this.#release(shell, jobs, true);
 	}
 

@@ -23,6 +23,7 @@ import {
 	type Skill,
 	type SkillRediscoveryHost,
 } from "../extensibility/skills";
+import { getActiveRules } from "../capability/rule";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
@@ -90,7 +91,11 @@ function findUrlSkill(url: InternalUrl, skills: readonly Skill[]): UrlSkill {
 	if (!skill) {
 		const available = skills.map(s => s.name);
 		const availableStr = available.length > 0 ? available.join(", ") : "none";
-		throw new UnknownSkillError(`Unknown skill: ${skillName}\nAvailable: ${availableStr}`);
+		// 18.9.1 rule lookup keeps UnknownSkillError and reads the active-rule snapshot.
+		const ruleHint = getActiveRules().some(r => r.name === skillName)
+			? `\n${skillName} is a rule, not a skill: read rule://${skillName}`
+			: "";
+		throw new UnknownSkillError(`Unknown skill: ${skillName}${ruleHint}\nAvailable: ${availableStr}`);
 	}
 	return { skill, urlPath };
 }

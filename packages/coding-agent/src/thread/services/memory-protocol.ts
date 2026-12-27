@@ -49,6 +49,8 @@ import type {
 	MnemopiRememberOptions,
 	MnemopiScopedMemoryHit,
 	MnemopiSessionStateApi,
+	MnemopiTopicUpsertInput,
+	MnemopiTopicUpsertResult,
 } from "../../mnemopi/state";
 import type { RpcMethod } from "../rpc";
 
@@ -130,6 +132,7 @@ export type MnemopiSessionStateProtocol = {
 		[memory: MnemopiRememberInput, options?: MnemopiRememberOptions, target?: MnemopiBankTarget],
 		string
 	>;
+	upsertTopic: RpcMethod<[input: MnemopiTopicUpsertInput], MnemopiTopicUpsertResult>;
 	getScopedStats: RpcMethod<[], MnemopiBankStats[]>;
 	consolidate: RpcMethod<[options?: MnemopiConsolidateOptions], void>;
 };

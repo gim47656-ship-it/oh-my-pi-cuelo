@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, formatToolRefusal, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	type BranchSummaryEntry,
 	type CacheLookbackConfig,
@@ -187,6 +187,19 @@ describe("pruneSupersededToolResults — tail case", () => {
 		// Boundary between call1 and result1: call1 is only reachable via the prefix lookup.
 		expect(stalePass(entries, { keepBoundaryId: results[0]!.id, now: T0 + 1_000 }).prunedCount).toBe(1);
 		expect(texts(results)).toEqual([S, F]);
+	});
+
+	test("a refused repeat read does not supersede the last successful read of the same key", () => {
+		const refusal = formatToolRefusal("before-tool-call", "denied");
+		const [call1, body] = readPair("src/foo.ts", T0);
+		const [call2, refused] = readPair("src/foo.ts", T0 + 1_000, refusal.content[0].text, {
+			isError: refusal.isError,
+			details: refusal.details,
+		});
+		const result = stalePass([call1, body, call2, refused], { now: T0 + 1_000 });
+		expect(resultText(body)).toBe(F);
+		expect(resultMessage(body).prunedAt).toBeUndefined();
+		expect(result.prunedCount).toBe(0);
 	});
 });
 
@@ -382,6 +395,39 @@ describe("pruneToolOutputs — supersede priority fold", () => {
 		expect(resultText(bigResult)).toMatch(TRUNCATED);
 		expect(resultMessage(bigResult).prunedAt).toBeDefined();
 	});
+});
+
+test("confirmed cold flush respects the sent boundary, protected tools and reference bodies", () => {
+	const pairs = [
+		uselessPair(F, T0),
+		readPair("a", T0),
+		uselessPair(F, T0),
+		callPair("skill", {}, F, T0, { useless: true }),
+		readPair("b", T0),
+		readPair("b", T0, "reference", { details: { readReference: "prior" } }),
+		readPair("a", T0),
+	];
+	const entries = pairs.flat();
+	for (const cacheCold of [false, true]) {
+		stalePass(entries, {
+			cacheCold,
+			now: T0,
+			suffixTokenLimit: 0,
+			cacheLookbackPositions: 1,
+			keepBoundaryId: pairs[1][0].id,
+			protectedTools: ["skill"],
+			pruneUseless: true,
+		});
+		expect(texts(pairs.map(pair => pair[1]))).toEqual([
+			F,
+			cacheCold ? S : F,
+			cacheCold ? USELESS_NOTICE : F,
+			F,
+			F,
+			"reference",
+			F,
+		]);
+	}
 });
 
 describe("useless results", () => {

@@ -40,6 +40,7 @@ import type {
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { expandTilde } from "@oh-my-pi/pi-utils/path";
 import { truncate } from "@oh-my-pi/pi-utils/format";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -150,7 +151,10 @@ export interface NativeDesktopSession
 	typeText(target: string, text: string, opts?: PointerOptions | null): TypeCall;
 	keyChord(target: string, keys: string[], opts?: PointerOptions | null): InputCall;
 	raiseWindow(windowId: string): Promise<void>;
-	axSnapshot(target: string, opts?: AxSnapshotOptions | null): Promise<{ text: string; covered?: boolean }>;
+	axSnapshot(
+		target: string,
+		opts?: AxSnapshotOptions | null,
+	): Promise<{ text: string; covered?: boolean; truncated?: boolean }>;
 	axFind(target: string, query: AxQuery): Promise<AxFindResult>;
 	axElementAt(target: string, x: number, y: number): Promise<AxNode | null | undefined>;
 	axFocused(): Promise<AxNode | null | undefined>;
@@ -366,6 +370,8 @@ interface ActiveRun {
 interface ComputerRunContext {
 	signal: AbortSignal;
 	readOnly: boolean;
+	/** Set while a `wait(predicate)` probe runs; `signal` then also ends at the wait's deadline and when it settles. */
+	goalProbe?: boolean;
 	snapshot: ComputerSessionSnapshot;
 	output: RunOutput;
 	/** Whether this run's output holds the background-move note, spent for the session only if the run succeeds. */
@@ -375,6 +381,16 @@ interface ComputerRunContext {
 	canvasBases: Map<string, CanvasBinding>;
 	resources: ScopedResources;
 	screenshots: ComputerScreenshot[];
+}
+
+/** Pauses between goal probes when `interval` is not given: Playwright's `pollAgainstDeadline` default; the last one repeats. */
+const GOAL_POLL_INTERVALS = [100, 250, 500, 1000] as const;
+
+/** A goal probe only reads: desktop input, clipboard writes, and tool-bridge calls would repeat on every probe. */
+function goalProbeRefusal(method: string): ToolError {
+	return new ToolError(
+		`wait(predicate) probe cannot run '${method}': probes only read desktop state (windows, ax, find, value); act once before wait()`,
+	);
 }
 
 type RunContextAccessor = () => ComputerRunContext;
@@ -421,6 +437,24 @@ function nativeError(error: unknown): ToolError {
 		return new ToolError(`${message}; ${USER_INTERVENED_NEXT}`);
 	return new ToolError(message);
 }
+
+/** A filter is a plain `{ id?, app?, title? }`; string app/title and a string or integer id. Anything else used to match every window. */
+function assertWindowFilter(filter: unknown): asserts filter is WindowFilter | undefined {
+	if (filter === undefined) return;
+	if (filter === null || typeof filter !== "object" || Array.isArray(filter)) {
+		throw new ToolError(`window filter must be an object like { app?, title?, id? }; got ${filter === null ? "null" : typeof filter}`);
+	}
+	for (const key of ["id", "app", "title"] as const) {
+		const value = (filter as Record<string, unknown>)[key];
+		if (key === "id" && typeof value === "number" && Number.isSafeInteger(value)) continue;
+		if (key === "title" && types.isRegExp(value)) continue;
+		if (value !== undefined && typeof value !== "string") {
+			const got = value instanceof RegExp ? `RegExp ${value}` : typeof value;
+			throw new ToolError(`window filter ${key} must be a string (${key === "id" ? "exact window id, or an integer" : "case-insensitive substring"}); got ${got}`);
+		}
+	}
+}
+
 
 async function nativeCall<T>(signal: AbortSignal, call: () => T | Promise<T>): Promise<T> {
 	throwIfAborted(signal);
@@ -635,6 +669,7 @@ function windowWait(wait: unknown): number {
 }
 
 function guardRun(context: ComputerRunContext, method: string): void {
+	if (context.goalProbe) throw goalProbeRefusal(method);
 	if (context.readOnly) throw new ToolError(`read-only run: '${method}' requires read_only: false`);
 	throwIfAborted(context.signal);
 }
@@ -1063,7 +1098,7 @@ async function emitScreenshot(
 		sourceHeight: frame.sourceHeight,
 		target: frame.target,
 	});
-	if (!options?.silent) {
+	if (!options?.silent && !context.goalProbe) {
 		const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 		const dimensions = `${frame.width}×${frame.height}${scaled ? ` (scaled from ${frame.sourceWidth}×${frame.sourceHeight})` : ""}`;
 		const coordinates = `coordinateWidth=${frame.coordinateWidth} coordinateHeight=${frame.coordinateHeight}`;
@@ -1085,71 +1120,623 @@ async function emitScreenshot(
 	return result;
 }
 
-/** Operations address the ref directly; native checks it before input. Only menu policy needs a role read. */
+type ElementCheck = (getContext: RunContextAccessor, args: unknown[]) => void;
+
+/** Validate element calls before touching the native layer. */
+const ELEMENT_CHECKS = {
+	setValue: (getContext, [value]) => {
+		guardRun(getContext(), "setValue");
+		valueText(value);
+	},
+	selectText: (getContext, [text, options]) => {
+		strictOptions(options, axSelectTextKeys, "selectText");
+		guardRun(getContext(), "selectText");
+		validateString(text, "selectText(text)");
+	},
+	perform: (getContext, [action, options]) => {
+		strictOptions(options, menuKeys, "perform");
+		guardRun(getContext(), "perform");
+		validateString(action, "perform(action)", { nonEmpty: true });
+	},
+	press: (getContext, [chord, options]) => {
+		// Validate the overload being executed, not the union of its option types.
+		const menuForm = chord === undefined || isMenuOptions(chord);
+		strictOptions(options, menuForm ? [] : inputKeys, "press");
+		if (isMenuOptions(chord)) strictOptions(chord, menuKeys, "press");
+		guardRun(getContext(), "press");
+		return menuForm ? undefined : chordKeys(chord);
+	},
+	type: (getContext, [text, options]) => {
+		strictOptions(options, inputKeys, "type");
+		guardRun(getContext(), "type");
+		validateString(text, "type(text)");
+	},
+	click: (_, [options]) => strictOptions(options, clickKeys, "click"),
+	doubleClick: (_, [options]) => strictOptions(options, doubleClickKeys, "doubleClick"),
+} satisfies Record<string, ElementCheck>;
+
+type AxBounds = { x: number; y: number; width: number; height: number };
+
+/** Outcome of one computer action. Delivery is not proof of effect: only an AX readback makes it `verified`. */
+interface ComputerActionResult {
+	action: string;
+	/** verified: a readback shows the change. unverified: delivered, effect not observed. suspected_noop: the readback contradicts the intended change. */
+	status: "verified" | "unverified" | "suspected_noop";
+	suggestedNext: "continue" | "reobserve" | "escalate";
+	escalation?: { target: "pixel" | "takeover"; reason: string };
+	evidence?: string;
+	ref?: string;
+	reacquired?: ComputerReacquired;
+}
+
+interface ComputerReacquired {
+	from: string;
+	to: string;
+	matchedBy: string;
+}
+
+type ReacquireRefusal = "no-fingerprint" | "no-window" | "no-candidate" | "parent-mismatch" | "ambiguous";
+
+interface ComputerRefCandidate {
+	ref: string;
+	role: string;
+	title?: string;
+	bounds?: AxBounds;
+}
+
+/** Facts attached to a failed action as `error.computerAction`; the error type and first message line stay unchanged. */
+interface ComputerActionRefusal {
+	action: string;
+	status: "refused";
+	suggestedNext: "reobserve" | "escalate";
+	escalation?: { target: "takeover"; reason: string };
+	ref?: string;
+	reacquire?: { outcome: ReacquireRefusal; candidates: ComputerRefCandidate[] };
+}
+
+/** Identity kept for an issued ref so a stale ref can be found again with a fresh AX query. */
+interface AxFingerprint {
+	windowId?: string;
+	role: string;
+	/** Undefined when the source (an ax() text line) does not carry the field. */
+	nativeRole?: string;
+	title: string;
+	description?: string;
+	bounds?: AxBounds;
+	automationId?: string;
+	runtimeId?: string;
+	/** Named ancestors inside the window, nearest first, ending with "window" when the window is reached. */
+	parentPath?: string[];
+	/** Set by ax() snapshots: another line had this role, title and named parent path, so a lone survivor does not prove identity. */
+	shared?: boolean;
+	/** The read that issued it did not cover the whole window, so an identical twin may exist; reacquiring also needs the position. */
+	partial?: boolean;
+}
+
+type IdentityAttributes = Pick<AxFingerprint, "automationId" | "runtimeId">;
+type Judged = Pick<ComputerActionResult, "status" | "suggestedNext" | "escalation" | "evidence">;
+type ReacquireOutcome =
+	| { node: AxNode; matchedBy: string; print: AxFingerprint }
+	| { node?: undefined; outcome: ReacquireRefusal; candidates: ComputerRefCandidate[] };
+
+const REF_BOOK_LIMIT = 4000;
+const PARENT_WALK_LIMIT = 12;
+const PARENT_NAMED_LIMIT = 3;
+/** Walking parents costs a native call per level, so bulk issues (large find results) skip it. */
+const PARENT_WALK_BATCH = 8;
+const REACQUIRE_QUERY_LIMIT = 500;
+const CANDIDATE_REPORT_LIMIT = 5;
+/** Element fields whose change after press/click/perform counts as readback evidence; focus alone does not. */
+const ELEMENT_STATE_KEYS = ["value", "title", "enabled", "childCount", "x", "y", "width", "height"] as const;
+/** One ax() text line: indentation, role, optional quoted title, ref. */
+const SNAPSHOT_LINE = /^( *)- ([^ ]+)(?: "(.*?)")? [[]ref=(e[0-9]+)/;
+
+const refBooks = new WeakMap<NativeDesktopSession, RefBook>();
+
+function refBook(session: NativeDesktopSession): RefBook {
+	let book = refBooks.get(session);
+	if (!book) {
+		book = new RefBook();
+		refBooks.set(session, book);
+	}
+	return book;
+}
+
+function trimOldest(map: Map<string, unknown>): void {
+	if (map.size > REF_BOOK_LIMIT) map.delete(map.keys().next().value as string);
+}
+
+function boundsOf(node: AxNode): AxBounds | undefined {
+	if (node.x === undefined || node.y === undefined || node.width === undefined || node.height === undefined)
+		return undefined;
+	return { x: node.x, y: node.y, width: node.width, height: node.height };
+}
+
+function nodePrint(node: AxNode): AxFingerprint {
+	return {
+		role: node.role,
+		nativeRole: node.nativeRole,
+		title: node.title ?? "",
+		description: node.description ?? "",
+		bounds: boundsOf(node),
+	};
+}
+
+function decodeTitle(raw: string | undefined): string {
+	if (raw === undefined) return "";
+	try {
+		const decoded: unknown = JSON.parse('"' + raw + '"');
+		return typeof decoded === "string" ? decoded : raw;
+	} catch {
+		return raw;
+	}
+}
+
+/** Nearest named ancestors, stopping at the enclosing window; unnamed containers are skipped because ax() text may hide them. */
+function namedPath(ancestors: Iterable<{ role: string; title?: string }>): string[] {
+	const path: string[] = [];
+	for (const ancestor of ancestors) {
+		if (ancestor.role === "window") {
+			path.push("window");
+			break;
+		}
+		if (ancestor.title) path.push(ancestor.role + ":" + ancestor.title);
+		if (path.length === PARENT_NAMED_LIMIT) break;
+	}
+	return path;
+}
+
+function samePath(left: string[], right: string[]): boolean {
+	return left.length === right.length && left.every((entry, index) => entry === right[index]);
+}
+
+function attributeText(raw: string | undefined): string | undefined {
+	if (raw === undefined) return undefined;
+	const value = /^[A-Z0-9_]+[(](.*)[)]$/s.exec(raw)?.[1] ?? raw;
+	return value === "" ? undefined : value;
+}
+
+function isStaleRef(error: unknown): error is ToolError {
+	return error instanceof ToolError && error.message.startsWith("StaleRef:");
+}
+
+function candidateOf(node: AxNode): ComputerRefCandidate {
+	return { ref: node.ref, role: node.role, title: node.title, bounds: boundsOf(node) };
+}
+
+function nearBounds(node: AxNode, bounds: AxBounds): boolean {
+	const now = boundsOf(node);
+	if (!now) return false;
+	const dx = Math.abs(now.x + now.width / 2 - (bounds.x + bounds.width / 2));
+	const dy = Math.abs(now.y + now.height / 2 - (bounds.y + bounds.height / 2));
+	return dx <= Math.max(8, bounds.width / 2) && dy <= Math.max(8, bounds.height / 2);
+}
+
+/** Session-scoped fingerprints of issued refs and where reacquired stale refs now point. Bounded; oldest entries drop first. */
+class RefBook {
+	readonly #prints = new Map<string, AxFingerprint>();
+	readonly #moved = new Map<string, ComputerReacquired>();
+
+	get(ref: string): AxFingerprint | undefined {
+		return this.#prints.get(ref);
+	}
+
+	remember(ref: string, print: AxFingerprint): void {
+		const merged: Record<string, unknown> = { ...this.#prints.get(ref) };
+		for (const [key, value] of Object.entries(print)) {
+			if (value !== undefined) merged[key] = value;
+		}
+		this.#prints.delete(ref);
+		this.#prints.set(ref, merged as unknown as AxFingerprint);
+		trimOldest(this.#prints);
+	}
+
+	movedTo(ref: string): ComputerReacquired | undefined {
+		return this.#moved.get(ref);
+	}
+
+	move(reacquired: ComputerReacquired): void {
+		this.#moved.delete(reacquired.from);
+		this.#moved.set(reacquired.from, reacquired);
+		trimOldest(this.#moved);
+	}
+
+	/** Every ax() line carries role, title, and ancestry; refs picked from the text keep a fingerprint without extra native calls. */
+	noteSnapshot(windowId: string, text: string, partial: boolean): void {
+		const ancestors: Array<{ depth: number; role: string; title: string }> = [];
+		const lines: Array<{ ref: string; print: AxFingerprint; signature: string }> = [];
+		const counts = new Map<string, number>();
+		for (const line of text.split("\n")) {
+			const match = SNAPSHOT_LINE.exec(line);
+			if (!match) continue;
+			const depth = match[1]!.length;
+			while (ancestors.length > 0 && ancestors[ancestors.length - 1]!.depth >= depth) ancestors.pop();
+			const role = match[2]!;
+			const title = decodeTitle(match[3]);
+			const parentPath = namedPath([...ancestors].reverse());
+			const signature = JSON.stringify([role, title, parentPath]);
+			counts.set(signature, (counts.get(signature) ?? 0) + 1);
+			lines.push({ ref: match[4]!, print: { windowId, role, title, parentPath }, signature });
+			ancestors.push({ depth, role, title });
+		}
+		for (const { ref, print, signature } of lines) {
+			this.remember(ref, { ...print, shared: counts.get(signature)! > 1, partial });
+		}
+	}
+}
+
+async function identityAttributes(
+	session: NativeDesktopSession,
+	signal: AbortSignal,
+	ref: string,
+): Promise<IdentityAttributes> {
+	try {
+		const attributes = new Map(await nativeCall(signal, () => session.axAttributes(ref)));
+		return {
+			automationId: attributeText(attributes.get("AutomationId") ?? attributes.get("AXIdentifier")),
+			runtimeId: attributeText(attributes.get("RuntimeId")),
+		};
+	} catch (error) {
+		if (error instanceof ToolAbortError) throw error;
+		return {};
+	}
+}
+
+async function walkParentPath(
+	session: NativeDesktopSession,
+	signal: AbortSignal,
+	ref: string,
+): Promise<string[] | undefined> {
+	const ancestors: AxNode[] = [];
+	let current = ref;
+	for (let level = 0; level < PARENT_WALK_LIMIT; level++) {
+		let parent: AxNode | null | undefined;
+		try {
+			parent = await nativeCall(signal, () => session.axParent(current));
+		} catch (error) {
+			if (error instanceof ToolAbortError) throw error;
+			return undefined;
+		}
+		if (!parent) return namedPath(ancestors);
+		ancestors.push(parent);
+		const path = namedPath(ancestors);
+		if (parent.role === "window" || path.length === PARENT_NAMED_LIMIT) return path;
+		current = parent.ref;
+	}
+	return undefined;
+}
+
+/**
+ * Finds the element a stale fingerprint names, narrowing like browser-use's re-identification:
+ * exact instance (RuntimeId), then role+name, AutomationId, named parent path, and position only to
+ * break ties. Anything short of exactly one candidate is refused, never guessed.
+ */
+async function reacquire(
+	session: NativeDesktopSession,
+	signal: AbortSignal,
+	print: AxFingerprint | undefined,
+): Promise<ReacquireOutcome> {
+	if (!print) return { outcome: "no-fingerprint", candidates: [] };
+	const windowId = print.windowId;
+	if (!windowId) return { outcome: "no-window", candidates: [] };
+	const report = (nodes: AxNode[]): ComputerRefCandidate[] => nodes.slice(0, CANDIDATE_REPORT_LIMIT).map(candidateOf);
+	const search = await nativeCall(signal, () => session.axFind(windowId, { role: print.role, limit: REACQUIRE_QUERY_LIMIT }));
+	if (!search.complete) return { outcome: "ambiguous", candidates: report(search.nodes) };
+	const sameRole = search.nodes.filter(node => node.role === print.role && (print.nativeRole === undefined || node.nativeRole === print.nativeRole));
+	let pool = sameRole.filter(
+		node =>
+			(node.title ?? "") === print.title &&
+			(print.description === undefined || (node.description ?? "") === print.description),
+	);
+	if (pool.length === 0) return { outcome: "no-candidate", candidates: report(sameRole) };
+	const attributes = new Map<string, IdentityAttributes>();
+	for (const node of pool) attributes.set(node.ref, await identityAttributes(session, signal, node.ref));
+	const matched = (node: AxNode, matchedBy: string[]): ReacquireOutcome => ({
+		node,
+		matchedBy: matchedBy.join("+"),
+		print: { ...print, ...nodePrint(node), ...attributes.get(node.ref), parentPath: print.parentPath },
+	});
+	if (print.runtimeId) {
+		const exact = pool.filter(node => attributes.get(node.ref)?.runtimeId === print.runtimeId);
+		if (exact.length === 1) return matched(exact[0]!, ["runtimeId"]);
+	}
+	if (print.shared) return { outcome: "ambiguous", candidates: report(pool) };
+	const matchedBy = ["role", "name"];
+	if (print.automationId) {
+		const named = pool;
+		pool = pool.filter(node => attributes.get(node.ref)?.automationId === print.automationId);
+		if (pool.length === 0) return { outcome: "no-candidate", candidates: report(named) };
+		matchedBy.push("automationId");
+	}
+	if (print.parentPath && pool.length <= PARENT_WALK_BATCH) {
+		const expected = print.parentPath;
+		const kept: AxNode[] = [];
+		for (const node of pool) {
+			const path = await walkParentPath(session, signal, node.ref);
+			if (path && samePath(path, expected)) kept.push(node);
+		}
+		if (kept.length === 0) return { outcome: "parent-mismatch", candidates: report(pool) };
+		pool = kept;
+		matchedBy.push("parent");
+	}
+	const weak = !print.title && !print.description && !print.automationId && !matchedBy.includes("parent");
+	if (pool.length === 1 && !weak && !print.partial) return matched(pool[0]!, matchedBy);
+	if (print.bounds) {
+		const bounds = print.bounds;
+		const near = pool.filter(node => nearBounds(node, bounds));
+		if (near.length === 1) {
+			const node = near[0]!;
+			if (print.parentPath && !matchedBy.includes("parent")) {
+				const parent = await walkParentPath(session, signal, node.ref);
+				if (!parent || !samePath(parent, print.parentPath)) {
+					return { outcome: "parent-mismatch", candidates: report(near) };
+				}
+				matchedBy.push("parent");
+			}
+			return matched(node, [...matchedBy, "position"]);
+		}
+	}
+	return { outcome: "ambiguous", candidates: report(pool) };
+}
+
+function attachRefusal(error: ToolError, refusal: ComputerActionRefusal): ToolError {
+	(error as ToolError & { computerAction?: ComputerActionRefusal }).computerAction = refusal;
+	return error;
+}
+
+function refuseStale(
+	error: ToolError,
+	ref: string,
+	refusal: { outcome: ReacquireRefusal; candidates: ComputerRefCandidate[] },
+): ToolError {
+	const detail = refusal.candidates
+		.map(candidate => candidate.ref + " " + candidate.role + (candidate.title ? " " + JSON.stringify(candidate.title) : ""))
+		.join(", ");
+	const refused = new ToolError(error.message + "\nreacquire refused (" + refusal.outcome + ")" + (detail ? ": " + detail : ""));
+	return attachRefusal(refused, {
+		action: "ref",
+		status: "refused",
+		suggestedNext: "reobserve",
+		ref,
+		reacquire: { outcome: refusal.outcome, candidates: refusal.candidates },
+	});
+}
+
+/** Keeps the thrown error and adds structured facts; aborts and non-tool errors pass through untouched. */
+function refuseAction(error: unknown, action: string, ref?: string, takeover?: boolean): unknown {
+	if (!(error instanceof ToolError)) return error;
+	const previous = (error as ToolError & { computerAction?: ComputerActionRefusal }).computerAction;
+	const routeUnavailable = !takeover && error.message.startsWith("BackgroundUnavailable:");
+	return attachRefusal(error, {
+		...previous,
+		action,
+		status: "refused",
+		suggestedNext: routeUnavailable ? "escalate" : "reobserve",
+		...(routeUnavailable ? { escalation: { target: "takeover" as const, reason: "route_unavailable" } } : {}),
+		...(ref ? { ref } : {}),
+	});
+}
+
+/** Resolves a ref, following an earlier reacquisition or reacquiring a stale ref from its fingerprint. */
+async function resolveNode(
+	session: NativeDesktopSession,
+	signal: AbortSignal,
+	ref: string,
+	windowHint?: string,
+): Promise<{ node: AxNode; reacquired?: ComputerReacquired }> {
+	const book = refBook(session);
+	const moved = book.movedTo(ref);
+	const live = moved?.to ?? ref;
+	try {
+		const node = await nativeCall(signal, () => session.axNode(live));
+		return moved ? { node, reacquired: moved } : { node };
+	} catch (error) {
+		if (!isStaleRef(error)) throw error;
+		const known = book.get(live) ?? book.get(ref);
+		const print = known && !known.windowId && windowHint ? { ...known, windowId: windowHint } : known;
+		const outcome = await reacquire(session, signal, print);
+		if (outcome.node === undefined) throw refuseStale(error, live, outcome);
+		const reacquired = { from: ref, to: outcome.node.ref, matchedBy: outcome.matchedBy };
+		book.move(reacquired);
+		book.remember(outcome.node.ref, outcome.print);
+		return { node: outcome.node, reacquired };
+	}
+}
+
+/** Wraps nodes as elements and records their fingerprints; attributes are cheap, parent walks only for small batches. */
+async function issueElements(
+	session: NativeDesktopSession,
+	getContext: RunContextAccessor,
+	nodes: AxNode[],
+	windowId?: string,
+	reacquired?: ComputerReacquired,
+	partial?: boolean,
+): Promise<El[]> {
+	const { signal } = getContext();
+	const book = refBook(session);
+	const prints: Array<{ ref: string; print: AxFingerprint; signature: string }> = [];
+	const counts = new Map<string, number>();
+	for (const node of nodes) {
+		const known = book.get(node.ref);
+		const parentPath =
+			known?.parentPath === undefined && nodes.length <= PARENT_WALK_BATCH
+				? await walkParentPath(session, signal, node.ref)
+				: undefined;
+		const print: AxFingerprint = {
+			...nodePrint(node),
+			windowId: known?.windowId ?? windowId,
+			...(await identityAttributes(session, signal, node.ref)),
+			parentPath,
+		};
+		// Same fields reacquire() narrows by; an unknown parent path counts as equal, so it errs toward refusing.
+		const signature = JSON.stringify([print.windowId, print.role, print.nativeRole, print.title, print.description, print.automationId, parentPath ?? known?.parentPath]);
+		counts.set(signature, (counts.get(signature) ?? 0) + 1);
+		prints.push({ ref: node.ref, print, signature });
+	}
+	// Like noteSnapshot(): an identical sibling in the same result means a lone survivor later does not prove identity.
+	for (const { ref, print, signature } of prints) {
+		book.remember(ref, { ...print, ...(counts.get(signature)! > 1 ? { shared: true } : {}), ...(partial === undefined ? {} : { partial }) });
+	}
+	return nodes.map(node => new El(session, getContext, node, reacquired));
+}
+
+async function resolveElement(
+	session: NativeDesktopSession,
+	getContext: RunContextAccessor,
+	ref: string,
+	windowHint?: string,
+): Promise<El> {
+	const { signal } = getContext();
+	const { node, reacquired } = await resolveNode(session, signal, ref, windowHint);
+	const [element] = await issueElements(session, getContext, [node], windowHint, reacquired);
+	return element!;
+}
+
+function verified(evidence: string): Judged {
+	return { status: "verified", suggestedNext: "continue", evidence };
+}
+
+function unverified(evidence: string): Judged {
+	return { status: "unverified", suggestedNext: "reobserve", evidence };
+}
+
+function suspectedNoop(evidence: string, reason: string): Judged {
+	return { status: "suspected_noop", suggestedNext: "escalate", escalation: { target: "pixel", reason }, evidence };
+}
+
+function judgeStateChange(before: AxNode | undefined, after: AxNode | undefined): Judged {
+	if (!before || !after) return unverified("element could not be read back around the action");
+	const changed = ELEMENT_STATE_KEYS.filter(key => before[key] !== after[key]);
+	return changed.length > 0
+		? verified("element " + changed.join(", ") + " changed")
+		: unverified("element state unchanged; the effect may be elsewhere");
+}
+
+/** `tookOver`: the tool itself reran a refused background call in takeover (`computer.backgroundFallback`). */
+function windowInputResult(action: string, target: string, takeover?: boolean, tookOver?: boolean): ComputerActionResult {
+	const route = target === "desktop" ? "desktop" : takeover || tookOver ? "takeover" : "background";
+	return { action, ...unverified("input accepted via the " + route + " route; application effect not observed") };
+}
+
 class ElementAccess {
-	readonly ref: string;
+	ref: string;
+	declare reacquiredFrom?: string;
+	#reacquired?: ComputerReacquired;
+	readonly nativeRole?: string;
 	readonly #session: NativeDesktopSession;
 	readonly #getContext: RunContextAccessor;
-	readonly #knownRole?: string;
 
-	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, ref: string, knownRole?: string) {
+	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, ref: string, nativeRole?: string, reacquired?: ComputerReacquired) {
 		this.#session = session;
 		this.#getContext = getContext;
 		this.ref = ref;
-		this.#knownRole = knownRole;
+		this.nativeRole = nativeRole;
+		if (reacquired) this.#noteReacquired(reacquired);
 	}
 
 	#node(): Promise<AxNode> {
 		return nativeRead(this.#getContext, () => this.#session.axNode(this.ref));
 	}
 
-	/** AX menu controls need a role check only when the user's setting refuses their menus. */
-	#menuRole(context: ComputerRunContext): string | Promise<string> | undefined {
-		if (context.snapshot.takeover !== "refuse" || this.#session.capabilities.backend !== "quartz") return undefined;
-		return this.#knownRole ?? this.#node().then(node => node.nativeRole);
+	#noteReacquired(reacquired: ComputerReacquired): void {
+		this.#reacquired = this.#reacquired ? { ...reacquired, from: this.#reacquired.from } : reacquired;
+		this.reacquiredFrom = this.#reacquired.from;
 	}
 
-	#wrap(node: AxNode): El {
-		return new El(this.#session, this.#getContext, node);
+	/**
+	 * One readback before and one after the delivery, no polling. The before read doubles as the stale
+	 * check that may reacquire; once input reaches the native layer nothing is retried. A failed
+	 * readback never turns a delivered action into an error; it leaves the result unverified.
+	 */
+	async #act(
+		action: string,
+		deliver: (ref: string) => Promise<void>,
+		judge: (before: AxNode | undefined, after: AxNode | undefined) => Judged,
+		takeover?: boolean,
+		check?: (live: AxNode | undefined) => void,
+	): Promise<ComputerActionResult> {
+		const context = this.#getContext();
+		guardRun(context, action);
+		let before: AxNode | undefined;
+		try {
+			const live = await resolveNode(this.#session, context.signal, this.ref);
+			before = live.node;
+			if (live.reacquired) {
+				this.ref = live.node.ref;
+				this.#noteReacquired(live.reacquired);
+			}
+		} catch (error) {
+			if (isStaleRef(error)) throw refuseAction(error, action, this.ref, takeover);
+			if (error instanceof ToolAbortError) throw error;
+		}
+		// The ref may now name a re-acquired element, or the lookup failed (`before` undefined): the check sees either,
+		// outside the lookup's error handling, so a refusal is never swallowed and an unread role is not taken as safe.
+		check?.(before);
+		try {
+			await nativeCall(context.signal, () => deliver(this.ref));
+		} catch (error) {
+			throw refuseAction(error, action, this.ref, takeover);
+		}
+		let after: AxNode | undefined;
+		try {
+			after = await nativeCall(context.signal, () => this.#session.axNode(this.ref));
+		} catch (error) {
+			if (error instanceof ToolAbortError) throw error;
+		}
+		return {
+			action,
+			...judge(before, after),
+			ref: this.ref,
+			...(this.#reacquired ? { reacquired: this.#reacquired } : {}),
+		};
+	}
+
+	/** In refuse mode, input that may open a menu is refused when the element's live role could not be read (no node, or an empty role). */
+	#refuseUnreadRole(call: string): void {
+		refuseMenu(this.#session, this.#getContext(), `${call} on an element whose live role could not be read`, "a menu if it is a popup or menu button", MENU_CONTROL_ROUTE, `element ${this.ref}`);
 	}
 
 	/** Sends one element input call, refusing first a press whose menu would take the user's keyboard. */
 	async #input(
 		method: string,
 		options: ClickOptions | InputOptions | undefined,
-		call: (options: PointerOptions) => InputCall,
+		call: (ref: string, options: PointerOptions) => InputCall,
 		count?: number,
-	): Promise<void> {
+	): Promise<ComputerActionResult> {
 		const context = this.#getContext();
 		guardRun(context, method);
 		const native = pointerOptions(options);
 		if (count !== undefined) native.count = count;
 		if (method !== "press")
-			refusePointer(this.#session, context, method, native, `element ${this.ref}`, await this.#menuRole(context));
-		await sendInput(this.#session, context, method, native, call, "element");
+			refusePointer(this.#session, context, method, native, `element ${this.ref}`, this.nativeRole);
+		return this.#act(method, ref => sendInput(this.#session, context, method, native, opts => call(ref, opts), "element"), judgeStateChange, native.takeover,
+			method === "press" ? undefined : live => live?.nativeRole ? refusePointer(this.#session, context, method, native, `element ${live.ref}`, live.nativeRole) : this.#refuseUnreadRole(method));
 	}
 
 	async value(): Promise<string | undefined> {
 		return (await this.#node()).value;
 	}
 
-	async setValue(value: string | number): Promise<void> {
+	async setValue(value: string | number): Promise<ComputerActionResult> {
+		ELEMENT_CHECKS.setValue(this.#getContext, [value]);
 		const context = this.#getContext();
-		guardRun(context, "setValue");
-		const text = valueText(value);
 		// Native chooses a popup's option by opening its menu and pressing the item.
-		const role = await this.#menuRole(context);
-		if (role === "AXPopUpButton")
-			refuseControlMenu(this.#session, context, "setValue()", role, `element ${this.ref}`);
-		await nativeCall(context.signal, () => this.#session.axSetValue(this.ref, text));
+		if (this.nativeRole === "AXPopUpButton")
+			refuseControlMenu(this.#session, context, "setValue()", this.nativeRole, `element ${this.ref}`);
+		const text = valueText(value);
+		return this.#act("setValue", ref => this.#session.axSetValue(ref, text), (_before, after) => {
+			if (after?.value === undefined) return unverified("value could not be read back");
+			return after.value === text ? verified("value read back as requested") : suspectedNoop("value read back as " + JSON.stringify(after.value), "value_mismatch");
+		}, undefined, live => {
+			if (!live?.nativeRole) this.#refuseUnreadRole("setValue()");
+			else if (live.nativeRole === "AXPopUpButton")
+				refuseControlMenu(this.#session, context, "setValue()", live.nativeRole, `element ${live.ref}`);
+		});
 	}
 
 	async selectText(text: string, options?: AxSelectTextOptions): Promise<AxTextSelection> {
-		strictOptions(options, axSelectTextKeys, "selectText");
-		const context = this.#getContext();
-		guardRun(context, "selectText");
-		validateString(text, "selectText(text)");
-		return await nativeCall(context.signal, () => this.#session.axSelectText(this.ref, text, options));
+		ELEMENT_CHECKS.selectText(this.#getContext, [text, options]);
+		return await nativeRead(this.#getContext, () => this.#session.axSelectText(this.ref, text, options));
 	}
 
 	async bounds(): Promise<Bounds | null> {
@@ -1166,11 +1753,9 @@ class ElementAccess {
 		return (await this.#node()).actions ?? [];
 	}
 
-	async perform(action: string, options?: MenuOptions): Promise<void> {
-		strictOptions(options, menuKeys, "perform");
+	async perform(action: string, options?: MenuOptions): Promise<ComputerActionResult> {
+		ELEMENT_CHECKS.perform(this.#getContext, [action, options]);
 		const context = this.#getContext();
-		guardRun(context, "perform");
-		validateString(action, "perform(action)", { nonEmpty: true });
 		const session = this.#session;
 		const call = `perform(${JSON.stringify(action)})`;
 		const target = `element ${this.ref}`;
@@ -1193,56 +1778,49 @@ class ElementAccess {
 		// `AXShowMenu` opens the element's context menu.
 		if (native === "axshowmenu") refuseMenu(session, context, call, "a context menu", MENU_ROUTE, target);
 		if (menu !== undefined) refuseMenu(session, context, "perform with menu", "a menu", MENU_ROUTE, target);
-		if (native === "axpress") refuseControlMenu(session, context, call, await this.#menuRole(context), target);
+		if (native === "axpress") refuseControlMenu(session, context, call, this.nativeRole, target);
 		// macOS runs the key the refusals checked; UIA and AT-SPI match their own action names as given.
 		const sent = session.capabilities.backend === "quartz" ? native : action;
-		await nativeCall(context.signal, () => session.axPerform(this.ref, sent, menu));
+		const pressCheck = native === "axpress" ? (live: AxNode | undefined) => live?.nativeRole ? refuseControlMenu(session, context, call, live.nativeRole, `element ${live.ref}`) : this.#refuseUnreadRole(call) : undefined;
+		return this.#act("perform", ref => session.axPerform(ref, sent, menu), judgeStateChange, undefined, pressCheck);
 	}
 
 	/**
 	 * Without a chord, the element's native press action, choosing `menu`'s item in the menu it opens;
 	 * with one, that chord typed into the element.
 	 */
-	async press(chord?: string | string[] | MenuOptions, options?: InputOptions): Promise<void> {
-		// Validate the overload being executed, not the union of its option types.
-		const menuOptions = isMenuOptions(chord) ? chord : undefined;
-		const semantic = chord === undefined || menuOptions !== undefined;
-		strictOptions(options, semantic ? [] : inputKeys, "press");
-		if (menuOptions !== undefined) strictOptions(menuOptions, menuKeys, "press");
-		const context = this.#getContext();
-		guardRun(context, "press");
-		if (!semantic) {
-			const keys = chordKeys(chord);
-			await this.#input("press", options, opts => this.#session.axKeyChord(this.ref, keys, opts));
-			return;
+	async press(chord?: string | string[] | MenuOptions, options?: InputOptions): Promise<ComputerActionResult> {
+		const keys = ELEMENT_CHECKS.press(this.#getContext, [chord, options]);
+		if (keys) {
+			return this.#input("press", options, (ref, opts) => this.#session.axKeyChord(ref, keys, opts));
 		}
-		const menu = menuOption(menuOptions);
+		const context = this.#getContext();
+		const menu = isMenuOptions(chord) ? menuOption(chord) : undefined;
 		if (menu !== undefined)
 			refuseMenu(this.#session, context, "press with menu", "a menu", MENU_ROUTE, `element ${this.ref}`);
-		refuseControlMenu(this.#session, context, "press()", await this.#menuRole(context), `element ${this.ref}`);
-		await nativeCall(context.signal, () => this.#session.axPerform(this.ref, "press", menu));
+		refuseControlMenu(this.#session, context, "press()", this.nativeRole, `element ${this.ref}`);
+		return this.#act("press", ref => this.#session.axPerform(ref, "press", menu), judgeStateChange, undefined,
+			live => live?.nativeRole ? refuseControlMenu(this.#session, context, "press()", live.nativeRole, `element ${live.ref}`) : this.#refuseUnreadRole("press()"));
 	}
 
-	async type(text: string, options?: InputOptions): Promise<void> {
-		strictOptions(options, inputKeys, "type");
+	async type(text: string, options?: InputOptions): Promise<ComputerActionResult> {
+		ELEMENT_CHECKS.type(this.#getContext, [text, options]);
 		const context = this.#getContext();
-		guardRun(context, "type");
-		validateString(text, "type(text)");
-		const call = (opts: PointerOptions) => this.#session.axType(this.ref, text, opts);
-		await sendType(this.#session, context, pointerOptions(options), call, "element");
+		const native = pointerOptions(options);
+		return this.#act("type", ref => sendType(this.#session, context, native, opts => this.#session.axType(ref, text, opts), "element"), judgeStateChange, native.takeover);
 	}
 
-	async click(options?: ClickOptions): Promise<void> {
-		strictOptions(options, clickKeys, "click");
-		await this.#input("click", options, opts => this.#session.axClick(this.ref, opts));
+	async click(options?: ClickOptions): Promise<ComputerActionResult> {
+		ELEMENT_CHECKS.click(this.#getContext, [options]);
+		return this.#input("click", options, (ref, opts) => this.#session.axClick(ref, opts));
 	}
 
-	async doubleClick(options?: Omit<ClickOptions, "count">): Promise<void> {
-		strictOptions(options, doubleClickKeys, "doubleClick");
-		await this.#input("doubleClick", options, opts => this.#session.axClick(this.ref, opts), 2);
+	async doubleClick(options?: Omit<ClickOptions, "count">): Promise<ComputerActionResult> {
+		ELEMENT_CHECKS.doubleClick(this.#getContext, [options]);
+		return this.#input("doubleClick", options, (ref, opts) => this.#session.axClick(ref, opts), 2);
 	}
 
-	async focus(): Promise<void> {
+	async focus(): Promise<ComputerActionResult> {
 		const context = this.#getContext();
 		guardRun(context, "focus");
 		// macOS sets AXFocused inside the app without activating it; Windows
@@ -1256,35 +1834,35 @@ class ElementAccess {
 				`element ${this.ref}`,
 			);
 		}
-		await nativeCall(context.signal, () => this.#session.axFocus(this.ref));
+		return this.#act("focus", ref => this.#session.axFocus(ref), (_before, after) => {
+			if (!after) return unverified("focus could not be read back");
+			return after.focused ? verified("element reports focus") : suspectedNoop("element does not report focus", "focus_not_observed");
+		});
 	}
 
 	async parent(): Promise<El | null> {
 		const node = await nativeRead(this.#getContext, () => this.#session.axParent(this.ref));
-		return node ? this.#wrap(node) : null;
+		return node ? (await issueElements(this.#session, this.#getContext, [node], refBook(this.#session).get(this.ref)?.windowId))[0]! : null;
 	}
 
 	async children(): Promise<El[]> {
-		return (await nativeRead(this.#getContext, () => this.#session.axChildren(this.ref))).map(node =>
-			this.#wrap(node),
-		);
+		const nodes = await nativeRead(this.#getContext, () => this.#session.axChildren(this.ref));
+		return issueElements(this.#session, this.#getContext, nodes, refBook(this.#session).get(this.ref)?.windowId);
 	}
 }
 
-/** A resolved AX element includes its properties at the time it was read. */
 class El extends ElementAccess {
 	readonly role: string;
-	readonly nativeRole: string;
+	declare readonly nativeRole: string;
 	readonly title?: string;
 	readonly description?: string;
 	readonly enabled: boolean;
 	readonly focused: boolean;
 	readonly childCount: number;
 
-	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, node: AxNode) {
-		super(session, getContext, node.ref, node.nativeRole);
+	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, node: AxNode, reacquired?: ComputerReacquired) {
+		super(session, getContext, node.ref, node.nativeRole, reacquired);
 		this.role = node.role;
-		this.nativeRole = node.nativeRole;
 		this.title = node.title;
 		this.description = node.description;
 		this.enabled = node.enabled;
@@ -1293,7 +1871,7 @@ class El extends ElementAccess {
 	}
 }
 
-const ELEMENT_FIELDS = ["ref", "role", "nativeRole", "title", "description", "enabled", "focused", "childCount"];
+const ELEMENT_FIELDS = ["ref", "role", "nativeRole", "title", "description", "enabled", "focused", "childCount", "reacquiredFrom"];
 const ELEMENT_METHODS = Object.getOwnPropertyNames(ElementAccess.prototype).filter(method => method !== "constructor");
 
 /** `find()`'s array answers element field reads and calls with how to pick one, instead of `undefined` or "is not a function". */
@@ -1319,14 +1897,14 @@ function foundElements(elements: El[]): El[] {
 	return elements;
 }
 
-/** `await ref("e5")` reads the element's properties; chained operations normally need only its ref. */
+/** Chained operations use the ref directly; awaiting it requests a property snapshot. */
 class ElRef extends ElementAccess implements PromiseLike<El> {
 	readonly #lookup: () => Promise<El>;
 	#element?: Promise<El>;
 
 	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, ref: string) {
 		super(session, getContext, ref);
-		this.#lookup = async () => new El(session, getContext, await nativeRead(getContext, () => session.axNode(ref)));
+		this.#lookup = () => resolveElement(session, getContext, this.ref);
 	}
 
 	#resolve(): Promise<El> {
@@ -1420,7 +1998,10 @@ class WindowAccess {
 
 	async ax(options?: AxOptions): Promise<string> {
 		strictOptions(options, axKeys, "ax");
-		return treeText(await nativeRead(this.#getContext, () => this.#session.axSnapshot(this.id, options)));
+		const snapshot = await nativeRead(this.#getContext, () => this.#session.axSnapshot(this.id, options));
+		const tree = treeText(snapshot);
+		refBook(this.#session).noteSnapshot(this.id, tree, snapshot.truncated === true);
+		return tree;
 	}
 
 	async find(query: AxQuery): Promise<El[]> {
@@ -1429,7 +2010,7 @@ class WindowAccess {
 		const { nodes, complete, visited, unread } = await nativeCall(context.signal, () =>
 			this.#session.axFind(this.id, query),
 		);
-		const found = foundElements(nodes.map(node => new El(this.#session, this.#getContext, node)));
+		const found = foundElements(await issueElements(this.#session, this.#getContext, nodes, this.id, undefined, complete === false));
 		// An empty result proves absence only after a whole-window read; the array stays the return value, so the
 		// note goes to the run's output and `complete` rides along unenumerated for run code.
 		Object.defineProperty(found, "complete", { value: complete });
@@ -1978,14 +2559,23 @@ class Win extends WindowAccess {
 		return context;
 	}
 
-	#send<O extends InputOptions>(
+	async #send<O extends InputOptions>(
 		context: ComputerRunContext,
 		method: string,
 		native: O,
 		call: (options: O) => InputCall,
-	): Promise<void> {
+	): Promise<ComputerActionResult> {
 		const target: InputTarget = this.#screen ? "screen" : { window: this.id, pid: this.pid };
-		return sendInput(this.#session, context, method, native, call, target);
+		let tookOver = false;
+		try {
+			await sendInput(this.#session, context, method, native, opts => {
+				tookOver = opts.takeover === true;
+				return call(opts);
+			}, target);
+		} catch (error) {
+			throw refuseAction(error, method, undefined, native.takeover);
+		}
+		return windowInputResult(method, this.#screen ? "desktop" : this.id, native.takeover, tookOver);
 	}
 
 	/** `#send` for a press, refusing first one whose menu would take the user's keyboard. */
@@ -1994,31 +2584,37 @@ class Win extends WindowAccess {
 		method: string,
 		native: O,
 		call: (options: O) => InputCall,
-	): Promise<void> {
+	): Promise<ComputerActionResult> {
 		refusePointer(this.#session, context, method, native, `window ${this.id}`);
 		return this.#send(context, method, native, call);
 	}
 
-	async click(x: number, y: number, options?: ClickOptions): Promise<void> {
+	async click(x: number, y: number, options?: ClickOptions): Promise<ComputerActionResult> {
 		strictOptions(options, clickKeys, "click");
 		const context = this.#guardInput("click");
-		await this.#press(context, "click", pointerOptions(options), opts => this.#session.click(this.id, x, y, opts));
+		try {
+			return await this.#press(context, "click", pointerOptions(options), opts => this.#session.click(this.id, x, y, opts));
+		} catch (error) {
+			if (error instanceof ToolError && (typeof x !== "number" || typeof y !== "number") && error.message.startsWith("Failed to convert napi value"))
+				error.message += "\nclick takes numeric coordinates: win.click(x, y, options), e.g. win.click(120, 80); got (" + typeof x + ", " + typeof y + ").";
+			throw error;
+		}
 	}
 
-	async doubleClick(x: number, y: number, options?: Omit<ClickOptions, "count">): Promise<void> {
+	async doubleClick(x: number, y: number, options?: Omit<ClickOptions, "count">): Promise<ComputerActionResult> {
 		strictOptions(options, doubleClickKeys, "doubleClick");
 		const context = this.#guardInput("doubleClick");
 		const native = { ...pointerOptions(options), count: 2 };
-		await this.#press(context, "doubleClick", native, opts => this.#session.click(this.id, x, y, opts));
+		return this.#press(context, "doubleClick", native, opts => this.#session.click(this.id, x, y, opts));
 	}
 
-	async move(x: number, y: number, options?: InputOptions): Promise<void> {
+	async move(x: number, y: number, options?: InputOptions): Promise<ComputerActionResult> {
 		strictOptions(options, inputKeys, "move");
 		const context = this.#guardInput("move");
 		const native = pointerOptions(options);
 		// A desktop or display move drives the user's own pointer whatever the options, so it is never background.
 		let background = native.takeover !== true && !this.#screen;
-		await this.#send(context, "move", native, opts => {
+		const actionResult = await this.#send(context, "move", native, opts => {
 			if (opts.takeover) background = false;
 			return this.#session.moveMouse(this.id, x, y, opts);
 		});
@@ -2036,14 +2632,15 @@ class Win extends WindowAccess {
 			});
 			context.output.push({ type: "text", text: note.trim() });
 		}
+		return actionResult;
 	}
 
-	async drag(points: Array<[number, number]>, options?: DragOptions): Promise<AxTextSelection | undefined> {
+	async drag(points: Array<[number, number]>, options?: DragOptions): Promise<ComputerActionResult | AxTextSelection> {
 		strictOptions(options, dragKeys, "drag");
 		const context = this.#guardInput("drag");
 		let selection: AxTextSelection | undefined;
 		let note: string | undefined;
-		await this.#press(context, "drag", pointerOptions(options), async opts => {
+		const actionResult = await this.#press(context, "drag", pointerOptions(options), async opts => {
 			const result = await this.#session.drag(
 				this.id,
 				points.map(([x, y]) => ({ x, y })),
@@ -2055,7 +2652,7 @@ class Win extends WindowAccess {
 		});
 		// What the drag found about its outcome, such as the value a slider was left at.
 		if (note) context.output.push({ type: "text", text: note });
-		if (!selection) return undefined;
+		if (!selection) return actionResult;
 		const quoted = truncate(JSON.stringify(selection.text).slice(1, -1), DRAG_SELECTION_PREVIEW_CHARS);
 		context.output.push({
 			type: "text",
@@ -2064,51 +2661,54 @@ class Win extends WindowAccess {
 		return selection;
 	}
 
-	async scroll(x: number, y: number, options: ScrollOptions = {}): Promise<void> {
+	async scroll(x: number, y: number, options: ScrollOptions = {}): Promise<ComputerActionResult> {
 		strictOptions(options, scrollKeys, "scroll");
 		const context = this.#guardInput("scroll");
 		const dx = options.dx ?? 0;
 		const dy = options.dy ?? 0;
 		const call = (opts: PointerOptions) => this.#session.scroll(this.id, x, y, dx, dy, opts);
-		await this.#send(context, "scroll", pointerOptions(options), call);
+		return this.#send(context, "scroll", pointerOptions(options), call);
 	}
 
-	async type(text: string, options?: InputOptions): Promise<void> {
+	async type(text: string, options?: InputOptions): Promise<ComputerActionResult> {
 		strictOptions(options, inputKeys, "type");
 		const context = this.#guardInput("type");
 		validateString(text, "type(text)");
 		const target: InputTarget = this.#screen ? "screen" : { window: this.id, pid: this.pid };
-		const call = (opts: PointerOptions) => this.#session.typeText(this.id, text, opts);
-		await sendType(this.#session, context, pointerOptions(options), call, target);
+		let tookOver = false;
+		const call = (opts: PointerOptions) => { tookOver = opts.takeover === true; return this.#session.typeText(this.id, text, opts); };
+		const native = pointerOptions(options);
+		await sendType(this.#session, context, native, call, target);
+		return windowInputResult("type", this.#screen ? "desktop" : this.id, native.takeover, tookOver);
 	}
 
-	async press(chord: string | string[], options?: InputOptions): Promise<void> {
+	async press(chord: string | string[], options?: InputOptions): Promise<ComputerActionResult> {
 		strictOptions(options, inputKeys, "press");
 		const context = this.#guardInput("press");
 		const keys = chordKeys(chord);
-		await this.#send(context, "press", pointerOptions(options), opts => this.#session.keyChord(this.id, keys, opts));
+		return this.#send(context, "press", pointerOptions(options), opts => this.#session.keyChord(this.id, keys, opts));
 	}
 
-	async holdKeys(keys: string[], options: HoldOptions): Promise<void> {
+	async holdKeys(keys: string[], options: HoldOptions): Promise<ComputerActionResult> {
 		strictOptions(options, holdKeysKeys, "holdKeys");
 		const context = this.#guardInput("holdKeys");
 		// One read of each option, so the `refuse` check and the native call agree.
 		const { duration, takeover } = { ...options };
 		validateHold(duration);
 		validateKeys(keys, "keys");
-		await this.#send(context, "holdKeys", { duration, takeover }, opts =>
+		return this.#send(context, "holdKeys", { duration, takeover }, opts =>
 			this.#session.holdKeys(this.id, keys, opts),
 		);
 	}
 
-	async holdMouse(x: number, y: number, options: HoldMouseOptions): Promise<void> {
+	async holdMouse(x: number, y: number, options: HoldMouseOptions): Promise<ComputerActionResult> {
 		strictOptions(options, holdMouseKeys, "holdMouse");
 		const context = this.#guardInput("holdMouse");
 		const { duration, button, keys, takeover } = { ...options };
 		validateHold(duration);
 		if (keys !== undefined) validateKeys(keys, "keys");
 		const native: NativeHoldOptions = { duration, button, keys, takeover };
-		await this.#press(context, "holdMouse", native, opts => this.#session.holdMouse(this.id, x, y, opts));
+		return this.#press(context, "holdMouse", native, opts => this.#session.holdMouse(this.id, x, y, opts));
 	}
 
 	async observe(options?: ScreenshotOptions & AxOptions): Promise<ObservationResult> {
@@ -2124,7 +2724,8 @@ class Win extends WindowAccess {
 		);
 		const screenshot = await emitScreenshot(context, result.capture, options);
 		const ax = treeText(result.accessibility);
-		if (!options?.silent) context.output.push({ type: "text", text: ax });
+		refBook(this.#session).noteSnapshot(this.id, ax, result.accessibility.truncated);
+		if (!options?.silent && !context.goalProbe) context.output.push({ type: "text", text: ax });
 		const { nodeCount, truncated } = result.accessibility;
 		return { ...screenshot, ax, nodeCount, truncated };
 	}
@@ -2135,7 +2736,7 @@ class Win extends WindowAccess {
 		await nativeCall(context.signal, () => this.#session.bringToCurrentSpace(this.id));
 	}
 
-	async raise(): Promise<void> {
+	async raise(): Promise<ComputerActionResult> {
 		const context = this.#getContext();
 		guardRun(context, "raise");
 		refuseForeground(
@@ -2146,6 +2747,7 @@ class Win extends WindowAccess {
 			`window ${this.id}`,
 		);
 		await nativeCall(context.signal, () => this.#session.raiseWindow(this.id));
+		return windowInputResult("raise", this.id);
 	}
 
 	ref(ref: string): ElRef {
@@ -2361,11 +2963,13 @@ export class ComputerWorkerCore {
 			this.#runtime ??= new JsRuntime({ initialCwd: message.session.cwd, sessionId: message.session.sessionId });
 			const runtime = this.#runtime;
 			runtime.setCwd(message.session.cwd);
-			const desktop = bindRunFacade(this.#createDesktopScope(session), signal);
+			const desktop = bindRunFacade(this.#createDesktopScope(session), signal) as {
+				windows: (() => unknown) & { list?: () => unknown };
+			};
+			// The bound facade wraps functions; alias the guarded function, not the raw one.
+			desktop.windows.list = desktop.windows;
 			runtime.setRunScope({
 				desktop,
-				// Run code is often written against the eval global `computer`; inside a run that name is this
-				// run's `desktop`, with the same helpers and policy, rather than an unbound identifier.
 				computer: desktop,
 				assert: (condition: unknown, text?: string): void => {
 					if (!condition) throw new ToolError(text ?? "Assertion failed");
@@ -2375,14 +2979,16 @@ export class ComputerWorkerCore {
 					strictOptions(options, predicate ? waitPredicateKeys : [], "wait");
 					if (options?.label !== undefined && typeof options.label !== "string")
 						throw new ToolError("wait label must be a string naming the awaited condition");
-					const resolved = predicate
-						? {
-								timeout: resolvePredicateTimeout(message.timeoutMs, options?.timeout),
-								interval: options?.interval,
-								label: options?.label,
-							}
-						: undefined;
-					return markHandled(waitForRun(msOrPredicate, signal, resolved));
+					if (typeof msOrPredicate !== "function") return markHandled(waitForRun(msOrPredicate, signal));
+					return markHandled(
+						this.#waitForGoal(
+							this.#runContexts.getStore() ?? runContext,
+							msOrPredicate,
+							resolvePredicateTimeout(message.timeoutMs, options?.timeout),
+							options?.interval,
+							options?.label,
+						),
+					);
 				},
 			});
 			const { promise: cancelRejection, reject: rejectCancel } = Promise.withResolvers<never>();
@@ -2572,6 +3178,7 @@ export class ComputerWorkerCore {
 				// A bridged tool acts outside the desktop session, so the user's Escape is checked here too.
 				this.#checkEscape();
 				throwIfAborted(active.signal);
+				if (this.#runContexts.getStore()?.goalProbe) throw goalProbeRefusal(`tool:${name}`);
 				return this.#request(active, "computer-tc", id => ({
 					type: "tool-call",
 					id,
@@ -2635,6 +3242,53 @@ export class ComputerWorkerCore {
 		this.#checkEscape();
 		return context;
 	};
+
+	/**
+	 * `wait(predicate)` for the goal state after an action. The first probe runs at once, then after
+	 * Playwright's back-off (or the fixed `interval`), each pause capped at the time left; no probe starts
+	 * after the deadline. Every probe runs in a derived context whose signal also ends at the deadline and
+	 * when the wait settles, and whose input, clipboard writes, and tool calls refuse, so a native read that
+	 * returns late cannot continue into further reads or input. Predicate errors propagate on first
+	 * occurrence; an unmet deadline is the named timeout; run cancellation stays an abort.
+	 */
+	async #waitForGoal(base: ComputerRunContext, predicate: () => unknown, timeout: number, interval?: number, label?: string): Promise<unknown> {
+		throwIfAborted(base.signal);
+		const deadline = new AbortController();
+		const timer = setTimeout(
+			() => deadline.abort(postmortem.markExpectedCleanupError(new ToolAbortError("wait(predicate) deadline"))),
+			timeout,
+		);
+		const signal = AbortSignal.any([base.signal, deadline.signal]);
+		const probe: ComputerRunContext = { ...base, signal, goalProbe: true };
+		const started = performance.now();
+		let probes = 0;
+		let probing = false;
+		try {
+			for (let step = 0; performance.now() - started < timeout; step++) {
+				probes++;
+				probing = true;
+				const value = await untilAborted(signal, async () => await this.#runContexts.run(probe, predicate));
+				// A probe that ends past the deadline never counts, even when truthy (a synchronous predicate can outrun the timer).
+				if (performance.now() - started > timeout) break;
+				probing = false;
+				if (value) return value;
+				const pause = interval === undefined ? GOAL_POLL_INTERVALS[Math.min(step, GOAL_POLL_INTERVALS.length - 1)]! : Math.max(interval, 10);
+				const left = Math.max(0, timeout - (performance.now() - started));
+				await untilAborted(signal, async () => await Bun.sleep(Math.min(pause, left)));
+			}
+		} catch (error) {
+			// Only a rejection caused by this wait's own signal is remapped; predicate, native, and permission errors pass through as thrown.
+			const aborted = signal.aborted && error instanceof Error && (error === signal.reason || error.cause === signal.reason);
+			if (!aborted) throw error;
+			throwIfAborted(base.signal);
+		} finally {
+			clearTimeout(timer);
+			deadline.abort(postmortem.markExpectedCleanupError(new ToolAbortError("wait(predicate) ended")));
+		}
+		const target = label?.trim() ? ` waiting for ${JSON.stringify(label.trim())}` : "";
+		const reason = probing ? "the probe still running at the deadline was abandoned" : `the predicate stayed false through ${probes} polls over ${Math.round(performance.now() - started)}ms`;
+		throw new ToolError(`wait(predicate) timed out after ${timeout}ms${target}: ${reason}. That alone does not show earlier input failed or went undelivered; read the current state once before deciding what to do next.`);
+	}
 
 	#createDesktopScope(session: NativeDesktopSession): object {
 		const getContext = this.#currentRunContext;
@@ -2903,12 +3557,14 @@ export class ComputerWorkerCore {
 			},
 			windows: async (filter?: Omit<WindowFilter, "wait">): Promise<DesktopWindow[]> => {
 				strictOptions(filter, windowListFilterKeys, "windows");
+				assertWindowFilter(filter);
 				const { matches } = await listWindows(filter, getContext().signal);
 				return matches.slice(0, MAX_LISTED_WINDOWS);
 			},
 			window: async (selector: string | number | WindowFilter): Promise<Win> => {
 				if (typeof selector === "object") strictOptions(selector, windowFilterKeys, "window");
 				const { signal } = getContext();
+				if (typeof selector !== "string" && typeof selector !== "number") assertWindowFilter(selector);
 				const id = typeof selector === "string" || typeof selector === "number" ? String(selector) : undefined;
 				const wait = typeof selector === "object" && selector !== null ? windowWait(selector.wait) : 0;
 				// Monotonic, like the run deadline: a wall-clock step must not end or stretch the wait.

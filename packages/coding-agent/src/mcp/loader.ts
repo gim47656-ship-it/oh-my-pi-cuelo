@@ -25,8 +25,11 @@ export interface MCPToolsLoadResult {
 export interface MCPToolsLoadOptions extends MCPDiscoverOptions {
 	/** Linger of an unused shared server in milliseconds (`mcp.idleStopMinutes`); the manager default when absent. */
 	idleStopMs?: number;
+	selectionStorage?: Parameters<MCPManager["setSelectionStorage"]>[0];
 	/** Auth storage used to resolve OAuth credentials before initial MCP connect */
 	authStorage?: AuthStorage;
+	/** Record allowed servers as deferred candidates instead of connecting them (`mcp.selection: per-request`). */
+	deferConnect?: boolean;
 }
 
 /**
@@ -38,9 +41,11 @@ export interface MCPToolsLoadOptions extends MCPDiscoverOptions {
  */
 export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoadOptions): Promise<MCPToolsLoadResult> {
 	const manager = new MCPManager(cwd, undefined, options?.idleStopMs);
+	manager.setSelectionStorage(options?.selectionStorage ?? null);
 	if (options?.authStorage) {
 		manager.setAuthStorage(options.authStorage);
 	}
+	manager.setDeferConnect(options?.deferConnect ?? false);
 
 	let result: MCPLoadResult;
 	try {

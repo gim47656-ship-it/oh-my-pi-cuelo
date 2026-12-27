@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { TouchSession } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { getFileChangePrivacy } from "../exec/file-change-privacy";
+import { scopeFor } from "../exec/settings";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import type { FileChange } from "../tools/file-changes";
@@ -38,6 +39,13 @@ export async function runEvalWrite(
 	const { path: file, content } = args;
 	if (!path.isAbsolute(file)) throw new ToolError(`write() bridge expects an absolute path: ${file}`);
 	const { session, onFileChange, touchLog } = options;
+	const scope = await scopeFor(session);
+	if (scope?.policy.mode === "directories") {
+		// Snapshotting here would resolve a worker path in the host namespace.
+		const runtime = await import(session.settings.getAgentDir() + "/sandbox/scope-runtime.mjs");
+		await runtime.writeScopedText(scope, file, content);
+		return file;
+	}
 	const snapshot = touchLog
 		? await touchLog.beforeWrite(file)
 		: session.recordFileChange || onFileChange

@@ -8,6 +8,7 @@
  */
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "./effort";
 import type { Api, Model, ModelSpec, ThinkingConfig } from "./types";
+import { isOfficialCodexApiUrl } from "./wire/codex";
 
 /** Default positive Google thinking budgets, shared by request sizing and unknown-model probes. */
 export const GOOGLE_THINKING_BUDGETS: Readonly<Record<StandardEffort, number>> = {
@@ -35,6 +36,13 @@ export function getSupportedEfforts<TApi extends Api>(model: ApiModel<TApi>): re
 		return [];
 	}
 	return model.thinking?.efforts ?? [];
+}
+
+/** CUELO's single-submission mode is restricted to official Codex requests. */
+export function supportsCodexPersistent(model: Model): boolean {
+	return model.provider === "openai-codex" && model.api === "openai-codex-responses" &&
+		isOfficialCodexApiUrl(model.baseUrl) && model.supportsPersistentThinking !== false &&
+		getSupportedEfforts(model).includes(Effort.Persistent);
 }
 
 function isDepth(effort: Effort): effort is StandardEffort {

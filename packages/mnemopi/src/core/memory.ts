@@ -365,6 +365,8 @@ function toRecallOptions(options: RecallFacadeOptions): BeamRecallFacadeOptions 
 	// FTS-only, `number[]` = caller-supplied) so callers can opt out of `recall()`'s
 	// auto-embed without being forced into it.
 	if ("queryEmbedding" in options) beamOptions.queryEmbedding = options.queryEmbedding;
+	// HANSE: recall without counting
+	if ((options as { updateRecallCounts?: boolean }).updateRecallCounts === false) (beamOptions as { updateRecallCounts?: boolean }).updateRecallCounts = false;
 	return beamOptions;
 }
 
@@ -505,6 +507,18 @@ export class Mnemopi {
 				useCache: options.useCache,
 				includeFacts: options.includeFacts,
 			}),
+		);
+	}
+
+	/** Unranked candidates near any of `views`, for a caller that picks the relevant ones itself. */
+	recallPool(
+		query: string,
+		views: readonly (readonly number[])[],
+		perView: number,
+		options: RecallFacadeOptions = {},
+	): RecallResult[] {
+		return this.#withRuntimeOptions("mnemopi.recall", () =>
+			this.beam.recallPool(query, views, perView, toRecallOptions(options)),
 		);
 	}
 

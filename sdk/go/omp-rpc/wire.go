@@ -2226,10 +2226,11 @@ func (v *SubagentStatus) UnmarshalJSON(data []byte) error {
 }
 
 type TodoItem struct {
-	Content string     `json:"content"`
-	Status  TodoStatus `json:"status"`
-	Details *string    `json:"details,omitempty"`
-	Notes   []string   `json:"notes,omitempty"`
+	Content   string     `json:"content"`
+	Status    TodoStatus `json:"status"`
+	Details   *string    `json:"details,omitempty"`
+	Notes     []string   `json:"notes,omitempty"`
+	DependsOn []string   `json:"dependsOn,omitempty"`
 }
 
 func (v *TodoItem) UnmarshalJSON(data []byte) error {
@@ -2243,6 +2244,7 @@ func (v *TodoItem) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("status", &out.Status)
 	d.optional("details", &out.Details)
 	d.optional("notes", &out.Notes)
+	d.optional("dependsOn", &out.DependsOn)
 	if d.err != nil {
 		return d.err
 	}
@@ -5112,6 +5114,31 @@ func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
 }
 
+type TodoChangedEvent struct {
+	Phases []TodoPhase `json:"phases"`
+}
+
+func (v *TodoChangedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "TodoChangedEvent", v.decodeFrom)
+}
+
+func (v *TodoChangedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out TodoChangedEvent
+	d := fieldDecoder{raw: raw, owner: "TodoChangedEvent"}
+	d.constant("type", "todo_changed")
+	d.required("phases", &out.Phases)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v TodoChangedEvent) MarshalJSON() ([]byte, error) {
+	type plain TodoChangedEvent
+	return encodeObject(plain(v), `"type":"todo_changed"`, nil)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5300,6 +5327,7 @@ func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
 func (TodoUpdatedEvent) isRpcAgentEvent()            {}
+func (TodoChangedEvent) isRpcAgentEvent()            {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5388,6 +5416,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "todo_changed":
+		value, err = decodeVariant[TodoChangedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7658,6 +7688,7 @@ func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
 func (TodoUpdatedEvent) isRpcNotification()             {}
+func (TodoChangedEvent) isRpcNotification()             {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7787,6 +7818,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "todo_changed":
+		value, err = decodeVariant[TodoChangedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7878,6 +7911,7 @@ func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
 func (TodoUpdatedEvent) isRpcServerFrame()             {}
+func (TodoChangedEvent) isRpcServerFrame()             {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -8017,6 +8051,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "todo_changed":
+		value, err = decodeVariant[TodoChangedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":

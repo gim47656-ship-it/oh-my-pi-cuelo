@@ -465,6 +465,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	readonly unlockSealedCredentials?: CredentialRowStore["unlockSealedCredentials"];
 	readonly hasSealedCredentials?: CredentialRowStore["hasSealedCredentials"];
 	readonly listDisabledCredentials?: CredentialRowStore["listDisabledCredentials"];
+	readonly listOAuthSeatHolderIds?: CredentialRowStore["listOAuthSeatHolderIds"];
 	readonly tryUpdateAuthCredentialIfMatches?: CredentialRowStore["tryUpdateAuthCredentialIfMatches"];
 	readonly deleteCachePrefix?: CredentialCacheStore["deleteCachePrefix"];
 	readonly listCacheKeys?: CredentialCacheStore["listCacheKeys"];
@@ -517,6 +518,9 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		}
 		if (has(base, "listDisabledCredentials")) {
 			this.listDisabledCredentials = (...args) => base.listDisabledCredentials(...args);
+		}
+		if (has(base, "listOAuthSeatHolderIds")) {
+			this.listOAuthSeatHolderIds = provider => base.listOAuthSeatHolderIds(provider);
 		}
 		if (has(base, "deleteCachePrefix")) {
 			this.deleteCachePrefix = (prefix, except) => base.deleteCachePrefix(prefix, except);

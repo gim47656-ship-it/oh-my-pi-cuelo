@@ -8,8 +8,10 @@ import type { TSchema } from "@oh-my-pi/pi-ai";
 import type { MCPToolDetails } from "../../tools/details/mcp";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
 import type {
+	MCPDeferredServer,
 	MCPManagerApi,
 	MCPMountOptions,
+	MCPPublicServerConfig,
 	MCPServerDetail,
 	MCPServerSummary,
 	MCPToolGrant,
@@ -51,6 +53,10 @@ export type McpManagerProtocol = {
 	onToolsChanged: RpcMethod<[listener: () => void], () => void>;
 	onNotification: RpcMethod<[listener: McpNotificationListener], () => void>;
 	connectedServers: RpcMethod<[], string[]>;
+	connectionStatus: RpcMethod<[name: string], "connected" | "connecting" | "disconnected">;
+	deferredServers: RpcMethod<[], MCPDeferredServer[]>;
+	serverConfig: RpcMethod<[name: string], MCPPublicServerConfig | undefined>;
+	waitForConnection: RpcMethod<[name: string], void>;
 	serverResources: RpcMethod<
 		[name: string],
 		{ resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined
@@ -81,6 +87,10 @@ export class RemoteMCPManager
 		trackToolCall: "callSync",
 		addToolsChangedListener: ["callSync", "onToolsChanged"],
 		addNotificationListener: ["callSync", "onNotification"],
+		getConnectionStatus: ["callSync", "connectionStatus"],
+		getDeferredServers: ["call", "deferredServers"],
+		waitForConnection: "call",
+		getServerConfig: ["callSync", "serverConfig"],
 		getConnectedServers: ["callSync", "connectedServers"],
 		getServerResources: ["callSync", "serverResources"],
 		ensureServerResources: "call",

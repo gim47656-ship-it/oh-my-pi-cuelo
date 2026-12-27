@@ -7,8 +7,10 @@ import type { TSchema } from "@oh-my-pi/pi-ai";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { MCPToolDetails } from "../tools/details/mcp";
 import type {
+	MCPDeferredServer,
 	MCPManagerApi,
 	MCPMountOptions,
+	MCPPublicServerConfig,
 	MCPServerDetail,
 	MCPServerSummary,
 	MCPToolGrant,
@@ -21,6 +23,21 @@ import type {
 	MCPResourceTemplate,
 	MCPServerConfig,
 } from "./types";
+
+/** Scoped callers and workers may see the transport but never a server's credentials. */
+export function publicServerConfig(manager: MCPManagerApi, name: string): MCPPublicServerConfig | undefined {
+	const config = manager.getServerConfig(name);
+	return config ? { type: config.type ?? "stdio" } : undefined;
+}
+
+/** Neither the connection object nor raw transport errors are safe to share. */
+export async function waitForServerReady(manager: MCPManagerApi, name: string): Promise<void> {
+	try {
+		await manager.waitForConnection(name);
+	} catch {
+		throw new Error(`MCP server "${name}" is not connected`);
+	}
+}
 
 /**
  * Servers a child may use: its own declaration narrowed by its spawner's.
@@ -104,6 +121,23 @@ class ServerScopedMCPManager implements MCPManagerApi {
 		return this.base.addNotificationListener((serverName, method, params) => {
 			if (this.#has(serverName)) listener(serverName, method, params);
 		});
+	}
+
+	getConnectionStatus(name: string): "connected" | "connecting" | "disconnected" {
+		return this.#has(name) ? this.base.getConnectionStatus(name) : "disconnected";
+	}
+
+	async getDeferredServers(): Promise<MCPDeferredServer[]> {
+		return (await this.base.getDeferredServers()).filter(server => this.#has(server.name));
+	}
+
+	async waitForConnection(name: string): Promise<void> {
+		if (!this.#has(name)) throw outOfScope(name);
+		return waitForServerReady(this.base, name);
+	}
+
+	getServerConfig(name: string): MCPPublicServerConfig | undefined {
+		return this.#has(name) ? publicServerConfig(this.base, name) : undefined;
 	}
 
 	getConnectedServers(): string[] {

@@ -74,7 +74,7 @@ const USAGE_RANKING_METRIC_EPSILON = 1e-9;
  * is demoted behind cooler siblings during ranking: a nearly exhausted short
  * window means an imminent mid-session block, so drain urgency defers to it.
  */
-const PRIMARY_WINDOW_HOT_FRACTION = 0.85;
+export const PRIMARY_WINDOW_HOT_FRACTION = 0.85;
 
 /** Rank accounts by model-plan eligibility when a plan gate applies. */
 export function planPriority(gate: PlanGate | undefined, report: UsageReport | null): number {

@@ -110,6 +110,8 @@ export class RpcSubagentRegistry {
 	#subagents = new Map<string, RpcSubagentSnapshot>();
 	#transcriptSessionFilesBySubagentId = new Map<string, string>();
 	#staleSubagentIds = new Set<string>();
+	// Retain only card identity, bounded by the existing transcript references.
+	#retainedAssignments = new Map<string, Pick<RpcSubagentSnapshot, "sessionFile" | "task" | "assignment" | "description">>();
 	#unsubscribers: Array<() => void> = [];
 	#eventUnsubscribe: (() => void) | undefined;
 	#observabilityBus: EventBus | undefined;
@@ -137,6 +139,7 @@ export class RpcSubagentRegistry {
 		this.#observabilityBus = undefined;
 		this.#subagents.clear();
 		this.#transcriptSessionFilesBySubagentId.clear();
+		this.#retainedAssignments.clear();
 		this.#staleSubagentIds.clear();
 	}
 
@@ -149,6 +152,7 @@ export class RpcSubagentRegistry {
 		}
 		this.#subagents.clear();
 		this.#transcriptSessionFilesBySubagentId.clear();
+		this.#retainedAssignments.clear();
 	}
 
 	setSubscriptionLevel(level: RpcSubagentSubscriptionLevel): void {
@@ -180,6 +184,7 @@ export class RpcSubagentRegistry {
 			const oldest = this.#transcriptSessionFilesBySubagentId.keys().next();
 			if (oldest.done) break;
 			this.#transcriptSessionFilesBySubagentId.delete(oldest.value);
+			this.#retainedAssignments.delete(oldest.value);
 		}
 	}
 
@@ -201,15 +206,17 @@ export class RpcSubagentRegistry {
 			this.#staleSubagentIds.delete(payload.id);
 		}
 		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
+		const retained = this.#retainedAssignments.get(payload.id);
+		const identity = existing ?? (sessionFile && retained?.sessionFile === sessionFile ? retained : undefined);
 		const snapshot: RpcSubagentSnapshot = {
 			id: payload.id,
 			index: payload.index,
 			agent: payload.agent,
 			agentSource: payload.agentSource,
-			description: payload.description ?? existing?.description,
+			description: identity?.description ?? payload.description,
 			status: statusFromLifecycle(payload.status),
-			task: existing?.task,
-			assignment: existing?.assignment,
+			task: identity?.task,
+			assignment: identity?.assignment,
 			sessionFile,
 			parentToolCallId: payload.parentToolCallId ?? existing?.parentToolCallId,
 			lastUpdate: Date.now(),
@@ -217,6 +224,14 @@ export class RpcSubagentRegistry {
 		};
 		this.#rememberTranscriptSession(payload.id, sessionFile);
 		if (isTerminalLifecycleStatus(payload.status)) {
+			if (sessionFile) {
+				this.#retainedAssignments.set(payload.id, {
+					sessionFile,
+					task: snapshot.task,
+					assignment: snapshot.assignment,
+					description: snapshot.description,
+				});
+			}
 			this.#subagents.delete(payload.id);
 		} else {
 			this.#subagents.set(payload.id, snapshot);
@@ -239,10 +254,14 @@ export class RpcSubagentRegistry {
 			index: payload.index,
 			agent: payload.agent,
 			agentSource: payload.agentSource,
-			description: progress.description ?? existing?.description,
+			// Keep the initial description as stable card identity while
+			// progress.description continues to describe the current follow-up turn.
+			description: existing.description ?? progress.description,
 			status: progress.status,
-			task: payload.task,
-			assignment: payload.assignment,
+			// Keep the initial task and assignment as stable card identity while
+			// progress itself continues to describe the current follow-up turn.
+			task: existing.task ?? payload.task,
+			assignment: existing.assignment ?? payload.assignment,
 			sessionFile,
 			lastUpdate: Date.now(),
 			parentToolCallId: payload.parentToolCallId ?? existing?.parentToolCallId,

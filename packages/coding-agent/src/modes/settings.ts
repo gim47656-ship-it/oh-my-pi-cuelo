@@ -1281,6 +1281,7 @@ export const cfgSteeringTarget = register({
 	id: "steeringTarget",
 	type: "enum",
 	values: ["steer", "aside"] as const,
+	// CUELO: a message sent mid-run steers the agent unless the user opts into asides.
 	default: "steer",
 	ui: {
 		tab: "interaction",

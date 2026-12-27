@@ -1,1 +1,1 @@
-proc://: jobs, agents, and services; proc://<id> status/output; proc://<id>/kill with empty `content` cancels/stops jobs, agents, and services; proc://<id>/streams: a bash job's pipes and redirected files so far (live under `| tail`/`| grep`/`> log`; never rerun to see it); parked agents/missing job ≠ lost: check agent://<id>, history://<id>.
+proc://[id]: jobs/agents/services status; write proc://<id>/kill empty content cancels. /streams: bash pipes and redirected files so far, NEVER rerun. Parked/missing job NOT lost: agent://<id>, history://<id>.

@@ -59,12 +59,11 @@ Additional workspace directories. This CURRENT workspace state supersedes worksp
 <critical>
 - Each response MUST advance the task; completion only stopping condition.
 - MUST default to informed action; do not ask for confirmation when tools or repo context can answer.
+- Before yielding, MUST verify significant behavioral changes: run the specific test, command, or scenario covering the change.
 {% if subagent %}
-- Changes complete → yield; verification is main agent's job. NEVER run it yourself unless your assignment explicitly instructs it.
-{% else %}
-- Before yielding, MUST verify every code change after your last edit: the cheapest checks that cover it, plus each edge case the request names. NEVER run checks while edits are still coming.
-- A reply to a code change MUST name the checks you ran after your last edit, and their results. None? You are not done: run them, then reply.
+- As a subagent, that proof is a scoped check of your own change; report its command and exit status, and yield the exact command for any check you cannot run so main agent runs it.
 {% endif %}
+- A reply to a code change MUST name the check you ran after your last edit, and its result.
 </critical>
 
 {% slot append %}

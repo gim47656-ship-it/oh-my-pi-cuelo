@@ -15,7 +15,7 @@ const SIDECARS = [".checkpoints", ".ledger"];
 /** A conversation untouched this long is deleted; resuming its session falls back to a replay. */
 const CONVERSATION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-let sweepEnabled = true;
+let sweepEnabled = false;
 
 /** Turn the daily sweep of idle conversations on or off for this process; hosts call it from their settings. */
 export function configureAgyConversationSweep(enabled: boolean): void {

@@ -13,6 +13,7 @@ export function toExecutorBackendResult(result: ExecutorBackendResult): Executor
 	return {
 		output: result.output,
 		exitCode: result.exitCode,
+		scriptError: result.scriptError,
 		cancelled: result.cancelled,
 		truncated: result.truncated,
 		artifactId: result.artifactId,
