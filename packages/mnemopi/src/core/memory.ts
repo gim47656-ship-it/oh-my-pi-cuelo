@@ -510,6 +510,18 @@ export class Mnemopi {
 		);
 	}
 
+	/** Unranked candidates near any of `views`, for a caller that picks the relevant ones itself. */
+	recallPool(
+		query: string,
+		views: readonly (readonly number[])[],
+		perView: number,
+		options: RecallFacadeOptions = {},
+	): RecallResult[] {
+		return this.#withRuntimeOptions("mnemopi.recall", () =>
+			this.beam.recallPool(query, views, perView, toRecallOptions(options)),
+		);
+	}
+
 	/**
 	 * Embeds a recall `query` with this instance's embedding settings, the vector
 	 * {@link recallEnhanced} derives when no `queryEmbedding` is passed; null when

@@ -41,6 +41,8 @@ class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	forget: "call",
 	invalidate: "call",
 	recallEnhanced: "call",
+	recallPool: "call",
+	countRecalled: "call",
 	embedQuery: "call",
 	formatContext: "call",
 	getStats: "call",
@@ -194,6 +196,21 @@ export class MnemopiBank {
 
 	recallEnhanced(query: string, limit: number, options: MnemopiRecallOptions = {}): Promise<RecallResult[]> {
 		return this.#run(bank => bank.recallEnhanced(query, limit, options));
+	}
+
+	/** Unranked candidates near any of `views`, for a selection that reads them all. */
+	recallPool(
+		query: string,
+		views: readonly (readonly number[])[],
+		perView: number,
+		options: MnemopiRecallOptions = {},
+	): Promise<RecallResult[]> {
+		return this.#run(bank => bank.recallPool(query, views, perView, options));
+	}
+
+	/** Counts pool results as recalled once a selection kept them. */
+	countRecalled(results: readonly RecallResult[], options: MnemopiRecallOptions = {}): Promise<void> {
+		return this.#run(bank => bank.countRecalled(results, options));
 	}
 
 	/** The query vector recall would derive; null when embeddings are off or failed. */

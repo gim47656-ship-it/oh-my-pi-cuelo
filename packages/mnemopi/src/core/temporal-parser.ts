@@ -22,6 +22,92 @@ export function normalizeKoreanRelativeTime(text: string): string {
 	});
 }
 
+// HANSE: Korean calendar phrases name a period a memory was stored in
+/** Inclusive UTC days, `YYYY-MM-DD`. */
+export interface DateWindow {
+	from: string;
+	to: string;
+}
+
+const MONTH_PART_DAYS: Readonly<Record<string, readonly [number, number]>> = {
+	초: [1, 12],
+	초순: [1, 12],
+	상순: [1, 12],
+	중순: [9, 22],
+	중반: [9, 22],
+	하순: [19, 31],
+	말: [19, 31],
+	후반: [16, 31],
+};
+
+/**
+ * The period a request names ("12월 3일", "11월 말", "2026-12-03", "어제", "3일 전", "지난주", "last week"), or
+ * null. A month without a year is the latest one not after `now`. Single days widen by one day each way: memories are stamped
+ * in UTC and people name local days.
+ */
+export function namedDateWindow(text: string, now: Date = new Date()): DateWindow | null {
+	const around = (day: Date, before: number, after: number): DateWindow => ({
+		from: isoDate(addDays(day, -before)),
+		to: isoDate(addDays(day, after)),
+	});
+	const iso = /(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)/.exec(text);
+	const isoDay = iso && dateUtc(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+	if (isoDay) return around(isoDay, 1, 1);
+
+	const month =
+		/(?:(\d{4})년\s*)?(?<!\d)(1[0-2]|[1-9])월(?:\s*(\d{1,2})일|\s*(초순|초|상순|중순|중반|하순|말|후반)(?=$|[^\p{L}]|에|쯤|경|부터|까지|의))?/u.exec(
+			text,
+		);
+	if (month) {
+		const monthNumber = Number(month[2]);
+		const year = month[1]
+			? Number(month[1])
+			: now.getUTCFullYear() - (monthNumber > now.getUTCMonth() + 1 ? 1 : 0);
+		if (month[3]) {
+			const day = dateUtc(year, monthNumber, Number(month[3]));
+			return day ? around(day, 1, 1) : null;
+		}
+		const [first, last] = MONTH_PART_DAYS[month[4] ?? ""] ?? [1, 31];
+		const monthEnd = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+		return {
+			from: isoDate(new Date(Date.UTC(year, monthNumber - 1, first))),
+			to: isoDate(new Date(Date.UTC(year, monthNumber - 1, Math.min(last, monthEnd)))),
+		};
+	}
+
+	// After 주, only a break, a particle or a part of the week: "이번 주제" and "지난 주문" name no period.
+	const relative =
+		/(?<![\p{L}\p{N}])(?:(어제|그저께|그제|(?:이번|지난)\s*주(?=$|[^\p{L}]|에|엔|(?:의|이|가|도|간|쯤)(?!\p{L})|은|는|부터|부턴|까지|까진|동안|내내|초|중|말)|지난\s*달|day before yesterday|yesterday|this week|last week|last month)|(\d{1,3})\s*(?:(일|days?)|(주|weeks?)|(?:달|개월|months?))\s*(?:전|ago))/iu.exec(
+			text,
+		);
+	if (!relative) return null;
+	const monday = addDays(now, -((now.getUTCDay() + 6) % 7));
+	switch (relative[1]?.toLowerCase().replace(/\s/g, "")) {
+		case "어제":
+		case "yesterday":
+			return around(addDays(now, -1), 1, 1);
+		case "그제":
+		case "그저께":
+		case "daybeforeyesterday":
+			return around(addDays(now, -2), 1, 1);
+		case "이번주":
+		case "thisweek":
+			return around(monday, 1, 7);
+		case "지난주":
+		case "lastweek":
+			return around(addDays(monday, -7), 1, 7);
+		case "지난달":
+		case "lastmonth":
+			return {
+				from: isoDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1))),
+				to: isoDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0))),
+			};
+	}
+	const count = Number(relative[2]);
+	if (relative[3]) return around(addDays(now, -count), 1, 1);
+	return relative[4] ? around(addDays(now, -7 * count), 4, 4) : around(addDays(now, -30 * count), 16, 16);
+}
+
 const MS_PER_DAY = 86_400_000;
 
 // Day name -> weekday number (Monday=0, Sunday=6), matching Python datetime.weekday().
