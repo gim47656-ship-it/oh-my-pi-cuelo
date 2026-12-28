@@ -13,6 +13,7 @@ import type {
 	MnemopiOptions,
 	RecallEnhancedOptions,
 	RecallFacadeOptions,
+	RecallPoolEntry,
 	RecallResult,
 	RememberFacadeOptions,
 	RememberInput,
@@ -76,12 +77,21 @@ export type MnemopiBankProtocol = {
 	forget: RpcMethod<[id: string], boolean>;
 	invalidate: RpcMethod<[id: string, replacementId: string | null], boolean>;
 	recallEnhanced: RpcMethod<[query: string, limit: number, options: MnemopiRecallOptions], RecallResult[]>;
-	/** Unranked candidates near any of `views`; {@link countRecalled} counts the ones a selection kept. */
+	/** Unranked candidates near any of `views`; {@link recallPicked} completes the ones a selection kept. */
 	recallPool: RpcMethod<
 		[query: string, views: readonly (readonly number[])[], perView: number, options: MnemopiRecallOptions],
+		RecallPoolEntry[]
+	>;
+	recallPicked: RpcMethod<
+		[query: string, picked: readonly RecallPoolEntry[], options: MnemopiRecallOptions],
 		RecallResult[]
 	>;
-	countRecalled: RpcMethod<[results: readonly RecallResult[], options: MnemopiRecallOptions], void>;
+	countRecalled: RpcMethod<
+		[results: readonly Pick<RecallResult, "id" | "tier_label">[], options: MnemopiRecallOptions],
+		void
+	>;
+	/** Reads the bank's vectors into memory ahead of a recall. */
+	warmVectors: RpcMethod<[], void>;
 	embedQuery: RpcMethod<[query: string], number[] | null>;
 	formatContext: RpcMethod<[results: readonly RecallResult[], format: "bullet" | "json"], string>;
 	getStats: RpcMethod<[], MemoryFacadeStats>;

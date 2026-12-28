@@ -14,6 +14,7 @@ export async function requestSelection(
 	session: AgentSession,
 	{ step, systemPrompt, prompt, maxTokens }: Parameters<SelectionRequest>[0],
 	signal: AbortSignal,
+	onText?: (text: string) => void,
 ): Promise<string> {
 	const { settings } = session;
 	// The candidate list repeats stored memories, so only the usage is journaled.
@@ -42,6 +43,7 @@ export async function requestSelection(
 				temperature: 0,
 				routingSessionId: `${session.sessionId}-memory-select`,
 				oneshotKind: "memory_select",
+				onText,
 			},
 			signal,
 		),

@@ -39,7 +39,7 @@ import { MnemopiBank } from "./bank";
 import { type MnemopiBackendConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
 import { requireMnemopi, requireMnemopiCore } from "./module";
 import { filterRelevantMemories } from "./relevance";
-import { fusePools, guessMemories, pickMemories, POOL_SIZE, type SelectionRequest } from "./select";
+import { fusePools, guessMemories, pickMemories, POOL_SIZE, requestView, type SelectionRequest } from "./select";
 import { requestSelection } from "./select-request";
 import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRelevance } from "./settings";
 import type { MnemopiRetentionCursorRow, MnemopiStoredMemoryRow } from "./store-protocol";
@@ -661,23 +661,45 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const deadline = AbortSignal.timeout(this.#selectionTimeoutMs);
 		const bound = signal ? AbortSignal.any([signal, deadline]) : deadline;
 		const select = async (): Promise<RecallResult[] | undefined> => {
-			const [request, guesses] = await Promise.all([
-				embedQueryUntil(embedder, query, bound),
-				guessMemories(query, this.#selectionRequest, bound),
-			]);
-			if (!request) return undefined;
-			const guessed = await Promise.all(guesses.map(guess => embedQueryUntil(embedder, guess, bound)));
-			const views = [request, ...guessed].filter(view => view !== null);
-			// A guess that could not be embedded was never searched, so an empty pick would prove nothing.
+			// The local encoder takes texts one at a time, so each guess starts as soon as the model has written it.
+			const embedded = new Map<string, Promise<number[] | null>>();
+			const embed = (text: string): Promise<number[] | null> => {
+				let vector = embedded.get(text);
+				if (!vector) {
+					vector = embedQueryUntil(embedder, text, bound);
+					// A guess the final reply leaves out is never awaited.
+					vector.catch(() => {});
+					embedded.set(text, vector);
+				}
+				return vector;
+			};
+			const requestVector = embed(requestView(query));
+			// The pool reads the vectors anyway and reports a bank that cannot; this only starts it early.
+			for (const target of targets) target.memory.warmVectors().catch(() => {});
+			const guesses = await guessMemories(query, this.#selectionRequest, bound, guess => void embed(guess));
+			const views = (await Promise.all([requestVector, ...guesses.map(embed)])).filter(view => view !== null);
+			// A view that could not be embedded was never searched, so an empty pick would prove nothing.
 			if (views.length <= guesses.length) return undefined;
 			const pools = await Promise.all(
 				targets.map(async target => {
-					const recallScope = scoped.global ? (target.bank === scoped.global.bank ? "global" : "project") : undefined;
 					const pool = await target.memory.recallPool(query, views, POOL_SIZE, { channelId: target.bank });
-					return pool.map((result): RecallResult => ({ ...result, recallScope, recallBank: target.bank }));
+					return pool.map(entry => ({ ...entry, target }));
 				}),
 			);
-			return await pickMemories(query, fusePools(pools.flat()), this.#selectionRequest, bound);
+			const picked = await pickMemories(query, fusePools(pools.flat()), this.#selectionRequest, bound);
+			const results = new Map<string, RecallResult>();
+			await Promise.all(
+				targets.map(async target => {
+					const own = picked.filter(entry => entry.target === target).map(({ target: _, ...entry }) => entry);
+					if (own.length === 0) return;
+					const recallScope = scoped.global ? (target.bank === scoped.global.bank ? "global" : "project") : undefined;
+					const completed = await target.memory.recallPicked(query, own, { channelId: target.bank });
+					for (const result of completed) results.set(result.id, { ...result, recallScope, recallBank: target.bank });
+				}),
+			);
+			// Every pick left its bank meanwhile: that is no "nothing relevant".
+			if (picked.length > 0 && results.size === 0) return undefined;
+			return picked.map(entry => results.get(entry.id)).filter(result => result !== undefined);
 		};
 		try {
 			// The bound holds even for a request that ignores its signal.
@@ -688,7 +710,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				const own = picked.filter(result => result.recallBank === target.bank);
 				if (own.length === 0) continue;
 				attachBankOrigins(target.memory, own);
-				await untilAborted(bound, target.memory.countRecalled(own, { channelId: target.bank }));
+				// The turn does not wait for the bookkeeping write; the worker still runs it before a later close.
+				target.memory.countRecalled(own, { channelId: target.bank }).catch(error => {
+					logger.debug("Mnemopi: could not count recalled memories", { bank: target.bank, error: toError(error).message });
+				});
 			}
 			markGoneCitations(picked);
 			return picked;

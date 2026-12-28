@@ -1,7 +1,7 @@
 // HANSE: recall compares the query with the whole bank, and a named period is a bounded boost.
 import { describe, expect, it } from "bun:test";
 import { type BeamMemoryState, initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
-import { countRecalled, recall, recallPool } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { countRecalled, recall, recallPicked, recallPool, warmVectors } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { namedDateWindow } from "@oh-my-pi/pi-mnemopi/core/temporal-parser";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
@@ -74,6 +74,40 @@ describe("recall over the whole bank", () => {
 		expect((await top())?.dense_score ?? 0).toBe(0);
 	});
 
+	it("sees vectors another connection writes, also right after its own recall count", async () => {
+		using dir = TempDir.createSync("full-bank-");
+		const path = dir.join("bank.db");
+		const beam = { ...bank(path), dbPath: path };
+		const other = { ...bank(path), dbPath: path };
+		const nearest = (from: BeamMemoryState) => recallPool(from, "질의", [[1, 0]], 1)[0]?.id;
+		remember(beam, "a", "first note", [0.9, 0.43]);
+		warmVectors(beam);
+		expect(nearest(beam)).toBe("a");
+		expect(nearest(other)).toBe("a");
+		remember(other, "b", "second note", [1, 0]);
+		countRecalled(beam, [{ id: "a", tier_label: "working" }]);
+		expect(nearest(beam)).toBe("b");
+		countRecalled(beam, [{ id: "b", tier_label: "working" }]);
+		expect(nearest(beam)).toBe("b");
+		embed(beam, "b", [0, 1]);
+		expect(nearest(beam)).toBe("a");
+		expect(nearest(other)).toBe("a");
+	});
+
+	it("reads the vectors again when a recall count sets off a trigger that rewrites one", () => {
+		using dir = TempDir.createSync("full-bank-");
+		const path = dir.join("bank.db");
+		const beam = { ...bank(path), dbPath: path };
+		remember(beam, "a", "first note", [1, 0]);
+		remember(beam, "b", "second note", [0.9, 0.43]);
+		beam.db.run(`CREATE TRIGGER rewrite AFTER UPDATE OF recall_count ON working_memory BEGIN
+			UPDATE memory_embeddings SET embedding_json = '[0,1]' WHERE memory_id = 'a';
+		END`);
+		warmVectors(beam);
+		countRecalled(beam, [{ id: "a", tier_label: "working" }]);
+		expect(recallPool(beam, "질의", [[1, 0]], 1).map(row => row.id)).toEqual(["b"]);
+	});
+
 	it.each(["오늘도 잘 부탁해요. 그 작업 이어서 해 줘", "Good to see you today! Now let's continue."])(
 		"keeps the closest memory first after the greeting %s",
 		async greeting => {
@@ -125,6 +159,47 @@ describe("recallPool", () => {
 			{ id: "z", n: 0 },
 		]);
 		expect(recallPool(beam, "질의", [[1, 0, 0]], 5, { includeWorking: false })).toEqual([]);
+	});
+
+	it("completes the picked entries in their order and leaves out one that is gone", () => {
+		const beam = bank();
+		for (const [id, vector] of [
+			["x", [1, 0]],
+			["y", [0.9, 0.43]],
+			["z", [0.8, 0.6]],
+		] as const)
+			remember(beam, id, `${id} note`, vector);
+		const pool = recallPool(beam, "질의", [[1, 0]], 3);
+		const entry = (id: string) => pool.find(row => row.id === id)!;
+		beam.db.run("DELETE FROM working_memory WHERE id = 'y'");
+		const results = recallPicked(beam, "질의", [entry("z"), entry("y"), entry("x")]);
+		expect(results.map(result => [result.id, result.content, result.dense_score])).toEqual([
+			["z", "z note", 0.8],
+			["x", "x note", 1],
+		]);
+	});
+
+	it("leaves out a picked memory whose text changed after the caller read it", () => {
+		const beam = bank();
+		remember(beam, "x", "deploy instructions", [1, 0]);
+		const pool = recallPool(beam, "질의", [[1, 0]], 1);
+		beam.db.run("UPDATE working_memory SET content = 'unrelated replacement' WHERE id = 'x'");
+		expect(recallPicked(beam, "질의", pool)).toEqual([]);
+	});
+
+	it("takes exactly the nearest ones of a large bank, inside and outside the named period", () => {
+		const beam = bank();
+		const inside = new Date("2026-03-10T03:00:00Z");
+		const angle = (index: number) => ((index * 7919) % 1000) / 1000;
+		beam.db.transaction(() => {
+			for (let index = 0; index < 1000; index++)
+				remember(beam, `m${index}`, `note ${index}`, [Math.cos(angle(index)), Math.sin(angle(index))], index % 10 ? undefined : inside);
+		})();
+		const nearest = (indexes: number[]) => indexes.sort((a, b) => angle(a) - angle(b)).slice(0, 20);
+		const all = Array.from({ length: 1000 }, (_, index) => index);
+		const expected = new Set([...nearest([...all]), ...nearest(all.filter(index => index % 10 === 0))]);
+		const pool = recallPool(beam, "2026-03-10 기록", [[1, 0]], 20);
+		expect(new Set(pool.map(row => row.id))).toEqual(new Set([...expected].map(index => `m${index}`)));
 	});
 });
 

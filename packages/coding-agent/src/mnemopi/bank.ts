@@ -12,6 +12,7 @@
 import type {
 	MemoryFacadeStats,
 	MnemopiOptions,
+	RecallPoolEntry,
 	RecallResult,
 	RememberFacadeOptions,
 	RememberInput,
@@ -42,7 +43,9 @@ class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	invalidate: "call",
 	recallEnhanced: "call",
 	recallPool: "call",
+	recallPicked: "call",
 	countRecalled: "call",
+	warmVectors: "call",
 	embedQuery: "call",
 	formatContext: "call",
 	getStats: "call",
@@ -204,13 +207,30 @@ export class MnemopiBank {
 		views: readonly (readonly number[])[],
 		perView: number,
 		options: MnemopiRecallOptions = {},
-	): Promise<RecallResult[]> {
+	): Promise<RecallPoolEntry[]> {
 		return this.#run(bank => bank.recallPool(query, views, perView, options));
 	}
 
-	/** Counts pool results as recalled once a selection kept them. */
-	countRecalled(results: readonly RecallResult[], options: MnemopiRecallOptions = {}): Promise<void> {
+	/** Full results for the pool entries a selection kept, in their order. */
+	recallPicked(
+		query: string,
+		picked: readonly RecallPoolEntry[],
+		options: MnemopiRecallOptions = {},
+	): Promise<RecallResult[]> {
+		return this.#run(bank => bank.recallPicked(query, picked, options));
+	}
+
+	/** Counts pool entries as recalled once a selection kept them. */
+	countRecalled(
+		results: readonly Pick<RecallResult, "id" | "tier_label">[],
+		options: MnemopiRecallOptions = {},
+	): Promise<void> {
 		return this.#run(bank => bank.countRecalled(results, options));
+	}
+
+	/** Reads the bank's vectors into the worker's memory ahead of a recall. */
+	warmVectors(): Promise<void> {
+		return this.#run(bank => bank.warmVectors());
 	}
 
 	/** The query vector recall would derive; null when embeddings are off or failed. */

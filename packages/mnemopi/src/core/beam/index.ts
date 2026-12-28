@@ -20,7 +20,17 @@ import {
 	sleep,
 	sleepAllSessions,
 } from "./consolidate";
-import { countRecalled, factRecall, formatContext, recall, recallEnhanced, recallPool } from "./recall";
+import {
+	countRecalled,
+	factRecall,
+	formatContext,
+	recall,
+	recallEnhanced,
+	recallPicked,
+	recallPool,
+	type RecallPoolEntry,
+	warmVectors,
+} from "./recall";
 import { initBeam } from "./schema";
 import {
 	exportToDict,
@@ -58,7 +68,7 @@ import type {
 	SleepResult,
 } from "./types";
 
-export { clipRecallContent } from "./recall";
+export { clipRecallContent, type RecallPoolEntry } from "./recall";
 export { initBeam } from "./schema";
 export type * from "./types";
 
@@ -300,11 +310,19 @@ export class BeamMemory implements BeamMemoryState {
 		views: readonly (readonly number[])[],
 		perView: number,
 		options: RecallOptions = {},
-	): RecallResult[] {
+	): RecallPoolEntry[] {
 		return recallPool(this, query, views, perView, options);
 	}
 
-	countRecalled(results: readonly RecallResult[], options: RecallOptions = {}): void {
+	recallPicked(query: string, picked: readonly RecallPoolEntry[], options: RecallOptions = {}): RecallResult[] {
+		return recallPicked(this, query, picked, options);
+	}
+
+	warmVectors(): void {
+		warmVectors(this);
+	}
+
+	countRecalled(results: readonly Pick<RecallResult, "id" | "tier_label">[], options: RecallOptions = {}): void {
 		countRecalled(this, results, options);
 	}
 

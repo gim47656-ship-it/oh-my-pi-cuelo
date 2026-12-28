@@ -8,7 +8,7 @@ import { afterEach, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
-import type { SelectionRequest } from "@oh-my-pi/pi-coding-agent/mnemopi/select";
+import { guessMemories, type SelectionRequest } from "@oh-my-pi/pi-coding-agent/mnemopi/select";
 import { MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -38,10 +38,12 @@ function embedding(text: string): number[] {
 async function openState(selectionRequest: SelectionRequest) {
 	const dir = TempDir.createSync("mnemopi-select-");
 	cleanups.push(() => dir.remove());
+	const embedded: string[] = [];
 	const server = Bun.serve({
 		port: 0,
 		async fetch(request) {
 			const { input } = (await request.json()) as { input: string | string[] };
+			embedded.push(...[input].flat());
 			if ([input].flat().some(text => text.includes(UNEMBEDDABLE))) return new Response("rejected", { status: 400 });
 			return Response.json({ data: [input].flat().map(text => ({ embedding: embedding(text) })) });
 		},
@@ -78,7 +80,8 @@ async function openState(selectionRequest: SelectionRequest) {
 	await state.memory.remember(DEPLOY);
 	await state.memory.remember(SERIAL);
 	await state.memory.flushExtractions();
-	return { state, sessionManager };
+	embedded.length = 0;
+	return { state, sessionManager, embedded };
 }
 
 /** Answers the pick with the number the list gives the memory that contains `text`. */
@@ -94,6 +97,64 @@ it("injects only the memories the model picks", async () => {
 	const context = (await state.beforeAgentStartPrompt("where is the deploy runbook?"))?.context;
 	expect(context).toContain(SERIAL);
 	expect(context).not.toContain(DEPLOY);
+});
+
+it("searches for a guess while the model still writes the next one", async () => {
+	let embedded: string[] = [];
+	const request: SelectionRequest = async ({ step, prompt }, signal, onText) => {
+		if (step === "pick") return await picking("handshake")({ step, prompt, systemPrompt: "", maxTokens: 1 }, signal);
+		onText?.("serial port guess\nhalf a li");
+		// The reply ends only once the first guess was embedded; otherwise the selection times out.
+		while (!embedded.some(text => text.includes("serial port guess"))) {
+			signal.throwIfAborted();
+			await Bun.sleep(1);
+		}
+		expect(embedded.join()).not.toContain("half a li");
+		return "serial port guess\nhalf a line, then the rest";
+	};
+	const opened = await openState(request);
+	embedded = opened.embedded;
+	const context = (await opened.state.beforeAgentStartPrompt("where is the deploy runbook?"))?.context;
+	expect(context).toContain(SERIAL);
+	expect(context).not.toContain(DEPLOY);
+	expect(embedded.filter(text => text.includes("serial port guess"))).toHaveLength(1);
+});
+
+it("reports the guesses of a model that takes over after another one failed", async () => {
+	const reported: string[] = [];
+	let before: string[] = [];
+	const guesses = await guessMemories(
+		"query",
+		async (_request, _signal, onText) => {
+			onText?.("first model guess\n");
+			onText?.("fallback model guess\n");
+			before = [...reported];
+			return "fallback model guess\nlast model guess";
+		},
+		new AbortController().signal,
+		guess => reported.push(guess),
+	);
+	expect(before).toEqual(["first model guess", "fallback model guess"]);
+	expect(guesses).toEqual(["fallback model guess", "last model guess"]);
+});
+
+it("embeds only the head and tail of a long request", async () => {
+	const { state, embedded } = await openState(picking("handshake"));
+	await state.collectScopedRecallResults(`HEAD ${"pasted log line ".repeat(300)} TAIL`);
+	const view = embedded.find(text => text.includes("HEAD"));
+	expect(view).toContain("TAIL");
+	expect(Math.max(...embedded.map(text => text.length))).toBeLessThan(400);
+});
+
+it("counts the picked memories without holding up the turn", async () => {
+	const { state } = await openState(picking("handshake"));
+	await state.beforeAgentStartPrompt("where is the deploy runbook?");
+	await state.memory.getStats();
+	using db = new Database(state.memory.dbPath!, { readonly: true });
+	expect(db.query("SELECT content, recall_count AS n FROM working_memory ORDER BY n").all()).toEqual([
+		{ content: DEPLOY, n: 0 },
+		{ content: SERIAL, n: 1 },
+	]);
 });
 
 it("injects nothing and records why when the model finds no relevant memory", async () => {

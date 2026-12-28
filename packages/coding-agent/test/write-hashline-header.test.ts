@@ -61,6 +61,64 @@ describe("write tool hashline header", () => {
 		expect(await Bun.file(filePath).text()).toBe("export const value = 43;\nexport const flag = true;\n");
 	});
 
+	const numbered = (count: number) => Array.from({ length: count }, (_, index) => `line ${index + 1}\n`).join("");
+	const edit = async (input: string) => await new EditTool(session, "hashline").execute("edit", { input });
+	const headerOf = (result: { content: { type: string; text?: string }[] }) =>
+		resultText(result)
+			.split("\n")
+			.find(line => HASHLINE_HEADER_LINE.test(line)) ?? "";
+
+	it.each([
+		["a path", "long.txt", "long.txt"],
+		["a local:// URL", "local://long.txt", "artifacts/local/long.txt"],
+	])("keeps every line of a file written to %s editable after an edit that shifts them", async (_case, target, file) => {
+		const [headerLine = ""] = (await write(target, numbered(60))).split("\n");
+		const first = await edit(`${headerLine}\nPUT 1-1:\n+one\n+and a half\n`);
+		await edit(`${headerOf(first)}\nPUT 56-56:\n+changed\n`);
+		const lines = (await Bun.file(path.join(tmpDir, file)).text()).split("\n");
+		expect(lines.slice(54, 57)).toEqual(["line 54", "changed", "line 56"]);
+	});
+
+	it.each([
+		["a partial read", Array.from({ length: 10 }, (_, index) => index + 1)],
+		["output that showed no whole line but the first", [0, 1]],
+	])("still refuses unread lines after an edit that followed %s", async (_case, seen) => {
+		const filePath = path.join(tmpDir, "partial.txt");
+		await Bun.write(filePath, numbered(60));
+		const tag = getEditStore(session).recordSnapshot(filePath, numbered(60), seen);
+		const first = await edit(`[partial.txt#${tag}]\nPUT 1-1:\n+one\n+and a half\n`);
+		expect(first.isError).not.toBe(true);
+		const second = await edit(`${headerOf(first)}\nPUT 56-56:\n+changed\n`);
+		expect(resultText(second)).toContain("line 55");
+		expect(await Bun.file(filePath).text()).not.toContain("changed");
+	});
+
+	it("refuses an edit against output that showed no whole line", async () => {
+		const filePath = path.join(tmpDir, "hidden.txt");
+		await Bun.write(filePath, numbered(60));
+		const tag = getEditStore(session).recordSnapshot(filePath, numbered(60), [0]);
+		await edit(`[hidden.txt#${tag}]\nPUT 56-56:\n+changed\n`);
+		expect(await Bun.file(filePath).text()).toBe(numbered(60));
+	});
+
+	it("carries each file's own snapshot when one edit names several URLs", async () => {
+		const [headerA = ""] = (await write("local://a.txt", numbered(60))).split("\n");
+		await write("local://b.txt", numbered(60));
+		const fileB = path.join(tmpDir, "artifacts", "local", "b.txt");
+		// b.txt still has the old write snapshot under a.txt's tag; line 30 changed since and was never shown.
+		const changed = numbered(60).replace("line 30", "line thirty");
+		await Bun.write(fileB, changed);
+		const tagB = getEditStore(session).recordSnapshot(fileB, changed, [1]);
+		const both = await edit(`${headerA}\nPUT 1-1:\n+one\n[local://b.txt#${tagB}]\nPUT 1-1:\n+one\n`);
+		const headerB = resultText(both)
+			.split("\n")
+			.findLast(line => HASHLINE_HEADER_LINE.test(line));
+		expect(headerB).toStartWith("[local://b.txt#");
+		expect(await Bun.file(fileB).text()).toStartWith("one\n");
+		await edit(`${headerB}\nPUT 30-30:\n+changed\n`);
+		expect(await Bun.file(fileB).text()).not.toContain("changed");
+	});
+
 	it("names a local:// write by its URL, and the header round-trips through edit and write", async () => {
 		const backingPath = path.join(tmpDir, "artifacts", "local", "notes.ts");
 		const content = "export const enabled = false;\n";

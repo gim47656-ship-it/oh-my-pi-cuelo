@@ -8,9 +8,11 @@ import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type AssistantMessage,
+	type Context,
 	type Model,
 	providerHasInFlightLimit,
 	type SimpleStreamOptions,
+	streamSimple,
 	type Tool,
 	type ToolChoice,
 	type UserMessage,
@@ -71,6 +73,8 @@ export interface SideRequest {
 	 * the transcript never takes a rationed slot the session's own next request could be waiting for.
 	 */
 	avoidCappedProviders?: boolean;
+	/** Receives the reply's text so far, each time the model adds to it. A retry on the next model starts over. */
+	onText?: (text: string) => void;
 }
 
 /**
@@ -138,11 +142,16 @@ export async function completeSideRequest(
 			toolChoice: request.toolChoice,
 			temperature: request.temperature,
 		};
+		const { onText } = request;
 		const response = await instrumentedCompleteSimple(
 			model,
 			context,
 			options.prepareStreamOptions?.(streamOptions, model.provider) ?? streamOptions,
-			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
+			{
+				telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
+				oneshotKind: request.oneshotKind,
+				completeImpl: onText && ((model, context, options) => completeWithText(model, context, options, onText)),
+			},
 		);
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response, request.prompt);
@@ -154,4 +163,20 @@ export async function completeSideRequest(
 	}
 	if (failure) throw new Error(failure.errorMessage ?? `${request.oneshotKind} request failed`);
 	return undefined;
+}
+
+async function completeWithText(
+	model: Model,
+	context: Context,
+	options: SimpleStreamOptions,
+	onText: (text: string) => void,
+): Promise<AssistantMessage> {
+	const response = streamSimple(model, context, options);
+	let text = "";
+	for await (const event of response) {
+		if (event.type !== "text_delta") continue;
+		text += event.delta;
+		onText(text);
+	}
+	return await response.result();
 }

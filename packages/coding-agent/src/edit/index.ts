@@ -967,8 +967,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const store = getEditStore(this.session);
 			const pathKey = (value: string) => (process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value));
 			const baseTags = new Map<string, string>();
+			const router = InternalUrlRouter.instance();
 			for (const match of editInput.matchAll(/^\[([^\]\n#]+)#([0-9A-Fa-f]{4})\]/gm)) {
-				baseTags.set(pathKey(path.resolve(this.session.cwd, match[1].trim())), match[2].toUpperCase());
+				const target = router.normalize(match[1].trim());
+				// A URL header (`local://notes.md`) stands for its backing file. One without a file has no snapshot to carry.
+				const file = router.canHandle(target)
+					? await router.locate(target, current.resolveContext).catch(() => null)
+					: path.resolve(this.session.cwd, target);
+				if (file) baseTags.set(pathKey(file), match[2].toUpperCase());
 			}
 			for (const file of outcome.files) {
 				if (file.op !== "update" || file.moveTo) continue;
@@ -978,7 +984,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				const seen = store.seenLines(file.path, baseTag);
 				const baseText = store.byHashText(file.path, baseTag);
 				const newText = store.headText(file.path);
-				if (!seen || seen.length === 0 || baseText === null || newText === null) continue;
+				if (!seen || baseText === null || newText === null) continue;
+				if (seen.length === 0) {
+					// A `write` tag is unrestricted: the model authored every line, so the edited file has no unseen line.
+					const lines = newText.split("\n").length;
+					store.recordSeenLines(file.path, newTag, Array.from({ length: lines }, (_, index) => index + 1));
+					continue;
+				}
 				const seenSet = new Set(seen);
 				const carried: number[] = [];
 				let oldLine = 1;

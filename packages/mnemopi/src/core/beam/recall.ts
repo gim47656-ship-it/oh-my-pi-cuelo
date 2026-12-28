@@ -21,7 +21,7 @@ import { isQueryCacheEnabled, QueryCache } from "../query-cache";
 import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { type DateWindow, namedDateWindow } from "../temporal-parser";
-import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
+import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult, RecallTierLabel } from "./types";
 
 type DbValue = string | number | null | Uint8Array;
 type Row = Record<string, unknown>;
@@ -710,7 +710,10 @@ interface StoredVector {
 /** One bank's vectors under the active model, unit length, reused between recalls. */
 interface BankVectors {
 	model: string;
+	/** Every `vector` is a view into one buffer, so a search reads memory in order. */
 	rows: Map<string, StoredVector>;
+	/** {@link databaseWriteToken} of each connection at the last moment `rows` matched the table. */
+	tokens: WeakMap<BeamMemoryState["db"], string>;
 }
 
 /** Banks whose vectors stay in memory; beyond it the least recently searched bank is dropped. */
@@ -744,34 +747,85 @@ function unitVector(values: readonly unknown[]): Float32Array | null {
 }
 
 /**
- * The bank's vectors under the active model. Every row is read and hashed, but only new or rewritten ones are
- * parsed: parsing thousands of JSON vectors on every recall would cost more than the search itself.
+ * The bank's vectors under the active model. Nothing is read while no connection has written since the last call.
+ * After a write every row is read and hashed, but only new or rewritten ones are parsed.
  */
 function loadBankVectors(beam: BeamMemoryState): BankVectors["rows"] {
 	if (!tableExists(beam, "memory_embeddings")) return new Map();
 	// Only vectors stamped with the active embedding model are comparable to the
 	// query embedding; stale-model rows stay on disk for the rebuild but must not score.
 	const model = currentEmbeddingModel();
-	const path = beam.dbPath && beam.dbPath !== ":memory:" ? beam.dbPath : null;
-	const cached = path === null ? undefined : bankVectors.get(path);
-	const known = cached?.model === model ? cached.rows : new Map<string, StoredVector>();
-	const rows: BankVectors["rows"] = new Map();
-	for (const row of queryAll(beam, "SELECT memory_id, embedding_json FROM memory_embeddings WHERE model IS ?", [model])) {
-		const id = asString(row.memory_id);
-		if (id.length === 0) continue;
-		const hash = Bun.hash(asString(row.embedding_json));
-		const hit = known.get(id);
-		rows.set(id, hit?.hash === hash ? hit : { hash, vector: parseUnitVector(row.embedding_json) });
+	const path = vectorCachePath(beam);
+	const entry = path === null ? undefined : bankVectors.get(path);
+	const cached = entry?.model === model ? entry : undefined;
+	// Read before the rows: a commit that lands in between leaves a stale token, never a stale vector.
+	const token = path === null ? "" : databaseWriteToken(beam);
+	let current = cached;
+	if (cached?.tokens.get(beam.db) !== token) {
+		const rows: BankVectors["rows"] = new Map();
+		let reused = 0;
+		for (const row of queryAll(beam, "SELECT memory_id, embedding_json FROM memory_embeddings WHERE model IS ?", [model])) {
+			const id = asString(row.memory_id);
+			if (id.length === 0) continue;
+			const hash = Bun.hash(asString(row.embedding_json));
+			const hit = cached?.rows.get(id);
+			if (hit?.hash === hash) reused += 1;
+			rows.set(id, hit?.hash === hash ? hit : { hash, vector: parseUnitVector(row.embedding_json) });
+		}
+		// An unchanged table keeps the entry, and with it the tokens of the bank's other connections.
+		if (!cached || reused !== rows.size || reused !== cached.rows.size) {
+			current = { model, rows: packVectors(rows), tokens: new WeakMap() };
+		}
 	}
+	if (!current) return new Map();
 	if (path !== null) {
+		current.tokens.set(beam.db, token);
 		bankVectors.delete(path);
-		bankVectors.set(path, { model, rows });
+		bankVectors.set(path, current);
 		for (const oldest of bankVectors.keys()) {
 			if (bankVectors.size <= MAX_CACHED_BANKS) break;
 			bankVectors.delete(oldest);
 		}
 	}
-	return rows;
+	return current.rows;
+}
+
+function packVectors(rows: BankVectors["rows"]): BankVectors["rows"] {
+	let length = 0;
+	for (const { vector } of rows.values()) length += vector?.length ?? 0;
+	const packed = new Float32Array(length);
+	const out: BankVectors["rows"] = new Map();
+	let offset = 0;
+	for (const [id, { hash, vector }] of rows) {
+		if (vector) packed.set(vector, offset);
+		out.set(id, { hash, vector: vector && packed.subarray(offset, offset + vector.length) });
+		offset += vector?.length ?? 0;
+	}
+	return out;
+}
+
+/** Reads the bank's vectors ahead of a recall, so the recall itself does not wait for them. */
+export function warmVectors(beam: BeamMemoryState): void {
+	loadBankVectors(beam);
+}
+
+/** Only a bank with a file keeps its vectors between recalls. */
+function vectorCachePath(beam: BeamMemoryState): string | null {
+	return beam.dbPath && beam.dbPath !== ":memory:" ? beam.dbPath : null;
+}
+
+/** Runs a write that leaves every stored vector alone, without making the next recall read them all again. */
+function writeKeepingVectors(beam: BeamMemoryState, write: () => void): void {
+	const path = vectorCachePath(beam);
+	const entry = path === null ? undefined : bankVectors.get(path);
+	const before = entry && databaseWriteToken(beam);
+	write();
+	if (!entry || !before || entry.tokens.get(beam.db) !== before) return;
+	// A trigger could rewrite vectors on the back of `write`.
+	if (queryGet(beam, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%memory_embeddings%'")) return;
+	const after = databaseWriteToken(beam);
+	// The same `data_version` means no other connection committed meanwhile.
+	if (after.split(":")[0] === before.split(":")[0]) entry.tokens.set(beam.db, after);
 }
 
 function vectorSimilarities(
@@ -1066,20 +1120,22 @@ function rerankRecallResults(results: readonly RecallResult[], lambdaParam: numb
 
 function updateRecallCounts(
 	beam: BeamMemoryState,
-	results: readonly RecallResult[],
+	results: readonly Pick<RecallResult, "id" | "tier_label">[],
 	options: RecallOptionsInternal,
 ): void {
 	const timestamp = nowIso();
-	for (const tierLabel of ["working", "episodic"] as const) {
-		const ids = results.filter(r => r.tier_label === tierLabel).map(r => r.id);
-		if (ids.length === 0) continue;
-		const table = tierLabel === "working" ? "working_memory" : "episodic_memory";
-		const { where, params } = buildWhere(beam, "", options);
-		beam.db.run(
-			`UPDATE ${table} SET recall_count = COALESCE(recall_count, 0) + 1, last_recalled = ? WHERE id IN (${placeholders(ids.length)}) AND ${where}`,
-			[timestamp, ...ids, ...params],
-		);
-	}
+	writeKeepingVectors(beam, () => {
+		for (const tierLabel of ["working", "episodic"] as const) {
+			const ids = results.filter(r => r.tier_label === tierLabel).map(r => r.id);
+			if (ids.length === 0) continue;
+			const table = tierLabel === "working" ? "working_memory" : "episodic_memory";
+			const { where, params } = buildWhere(beam, "", options);
+			beam.db.run(
+				`UPDATE ${table} SET recall_count = COALESCE(recall_count, 0) + 1, last_recalled = ? WHERE id IN (${placeholders(ids.length)}) AND ${where}`,
+				[timestamp, ...ids, ...params],
+			);
+		}
+	});
 }
 
 function collectMemoryCandidates(
@@ -1148,20 +1204,22 @@ function collectMemoryCandidates(
 
 // HANSE: skip sleep episodes whose sources are live
 function dropCoveredSleepEpisodes(beam: BeamMemoryState, candidates: readonly MemoryCandidate[]): MemoryCandidate[] {
-	return candidates.filter(candidate => {
-		if (candidate.tierLabel !== "episodic" || asString(candidate.row.source) !== "sleep_consolidation") return true;
-		const ids = asString(candidate.row.summary_of)
-			.split(",")
-			.map(id => id.trim())
-			.filter(id => id.length > 0);
-		if (ids.length === 0) return true;
-		const live = queryGet(
-			beam,
-			`SELECT COUNT(*) AS n FROM working_memory WHERE id IN (${placeholders(ids.length)}) AND superseded_by IS NULL`,
-			ids,
-		);
-		return asNumber(live?.n) !== ids.length;
-	});
+	return candidates.filter(candidate => candidate.tierLabel !== "episodic" || !isCoveredSleepEpisode(beam, candidate.row));
+}
+
+function isCoveredSleepEpisode(beam: BeamMemoryState, row: Row): boolean {
+	if (asString(row.source) !== "sleep_consolidation") return false;
+	const ids = asString(row.summary_of)
+		.split(",")
+		.map(id => id.trim())
+		.filter(id => id.length > 0);
+	if (ids.length === 0) return false;
+	const live = queryGet(
+		beam,
+		`SELECT COUNT(*) AS n FROM working_memory WHERE id IN (${placeholders(ids.length)}) AND superseded_by IS NULL`,
+		ids,
+	);
+	return asNumber(live?.n) === ids.length;
 }
 
 // HANSE: recall pool for a listwise selection
@@ -1172,11 +1230,25 @@ const NAMED_PERIOD_BOOST = 1.03;
 /** Share of the lexical and importance score in a working memory that also has a similarity. */
 const WORKING_LEXICAL_SHARE = 0.1;
 
+/** One memory a selection may pick; {@link recallPicked} turns the picked ones into full results. */
+export type RecallPoolEntry = {
+	id: string;
+	tier_label: RecallTierLabel;
+	timestamp: string | null;
+	/** The memory's opening on one line. */
+	headline: string;
+	/** Equal for equal contents: the same memory can sit in two banks. */
+	content_hash: string;
+	/** Similarity to every view, in the order the views were given. */
+	view_scores: number[];
+	/** Stored in the period the query names. */
+	in_window: boolean;
+};
+
 /**
  * The memories nearest to any of `views` (embeddings of the query and of guesses at what a useful memory would
  * say), at most `perView` from each, plus as many from the period the query names. They are not ranked: the
- * caller merges banks and reads them. Each result carries `view_scores` (its similarity to every view),
- * `in_window` (stored in the named period) and `headline` (its opening on one line).
+ * caller merges banks and reads them.
  */
 export function recallPool(
 	beam: BeamMemoryState,
@@ -1184,20 +1256,16 @@ export function recallPool(
 	views: readonly (readonly number[])[],
 	perView: number,
 	options: RecallOptions = {},
-): RecallResult[] {
+): RecallPoolEntry[] {
 	const usable = views.filter(view => view.length > 0);
 	if (usable.length === 0 || perView <= 0) return [];
 	return withLoopPhase("mnemopi.recall", () => {
 		const vectors = loadBankVectors(beam);
 		const window = namedDateWindow(query);
-		const groups = expandedTokenGroups(query);
-		const tokens = expandedTokens(query);
-		const trust = resolveTrustWeights();
-		const weights = normalizedRecallWeights(beam.config.vecWeight, beam.config.ftsWeight, beam.config.importanceWeight);
-		const results: RecallResult[] = [];
-		for (const [tierLabel, table] of [
-			["working", "working_memory"],
-			["episodic", "episodic_memory"],
+		const entries: RecallPoolEntry[] = [];
+		for (const [tierLabel, table, columns] of [
+			["working", "working_memory", "id, content, timestamp"],
+			["episodic", "episodic_memory", "id, content, timestamp, source, summary_of"],
 		] as const) {
 			if (tierLabel === "working" && options.includeWorking === false) continue;
 			const ids = allVisibleIds(beam, table, options);
@@ -1207,37 +1275,116 @@ export function recallPool(
 			);
 			const nearest = new Set<string>();
 			for (const byId of scores) {
-				const ranked = [...byId].sort((a, b) => b[1] - a[1]);
-				for (const [id] of ranked.slice(0, perView)) nearest.add(id);
+				for (const id of highestScored(byId, perView)) nearest.add(id);
 				if (inWindow.size === 0) continue;
-				for (const [id] of ranked.filter(([id]) => inWindow.has(id)).slice(0, perView)) nearest.add(id);
+				for (const id of highestScored(byId, perView, inWindow)) nearest.add(id);
 			}
 			if (nearest.size === 0) continue;
-			const keys =
-				tierLabel === "working"
-					? [...nearest]
-					: queryAll(
-							beam,
-							`SELECT rowid FROM episodic_memory WHERE id IN (${placeholders(nearest.size)})`,
-							[...nearest],
-						).map(row => asNumber(row.rowid));
-			const candidates = fetchCandidates(beam, tierLabel, keys, new Map(), scores[0] ?? new Map(), options);
-			for (const candidate of dropCoveredSleepEpisodes(beam, candidates)) {
-				// Floor 0 keeps every candidate: nearness to a view already chose it.
-				const result = scoreCandidate(candidate, tokens, groups, weights, trust, options, 0);
-				if (result === null) continue;
-				result.view_scores = scores.map(byId => round4(byId.get(result.id) ?? 0));
-				result.in_window = inWindow.has(result.id);
-				result.headline = asString(candidate.row.content).slice(0, POOL_HEADLINE_CHARS).replace(/\s+/g, " ").trim();
-				results.push(result);
+			const rows = queryAll(
+				beam,
+				`SELECT ${columns} FROM ${table} WHERE id IN (${placeholders(nearest.size)})`,
+				[...nearest],
+			);
+			for (const row of rows) {
+				if (tierLabel === "episodic" && isCoveredSleepEpisode(beam, row)) continue;
+				const id = asString(row.id);
+				const content = asString(row.content);
+				entries.push({
+					id,
+					tier_label: tierLabel,
+					timestamp: asNullableString(row.timestamp),
+					headline: content.slice(0, POOL_HEADLINE_CHARS).replace(/\s+/g, " ").trim(),
+					content_hash: Bun.hash(content).toString(36),
+					view_scores: scores.map(byId => round4(byId.get(id) ?? 0)),
+					in_window: inWindow.has(id),
+				});
 			}
 		}
-		return results;
+		return entries;
+	});
+}
+
+/** Ids of the `count` highest scores, in no order; ties keep the earlier id. Only ids in `within`, when given. */
+function highestScored(scores: ReadonlyMap<string, number>, count: number, within?: ReadonlySet<string>): string[] {
+	// A heap with the entry to give up next on top: the lowest score, and among equals the latest.
+	const heap: { id: string; score: number; at: number }[] = [];
+	const givesUpFirst = (a: (typeof heap)[number], b: (typeof heap)[number]) =>
+		a.score < b.score || (a.score === b.score && a.at > b.at);
+	let at = 0;
+	for (const [id, score] of scores) {
+		if (within && !within.has(id)) continue;
+		const entry = { id, score, at: at++ };
+		let index = heap.length;
+		if (index < count) {
+			heap.push(entry);
+			while (index > 0) {
+				const parent = (index - 1) >> 1;
+				if (!givesUpFirst(entry, heap[parent]!)) break;
+				heap[index] = heap[parent]!;
+				index = parent;
+			}
+		} else {
+			if (score <= heap[0]!.score) continue;
+			index = 0;
+			for (;;) {
+				let child = index * 2 + 1;
+				if (child >= count) break;
+				if (child + 1 < count && givesUpFirst(heap[child + 1]!, heap[child]!)) child += 1;
+				if (!givesUpFirst(heap[child]!, entry)) break;
+				heap[index] = heap[child]!;
+				index = child;
+			}
+		}
+		heap[index] = entry;
+	}
+	return heap.map(({ id }) => id);
+}
+
+/**
+ * Full results for the entries a caller chose from {@link recallPool}, in their order. One that is gone, or says
+ * something else by now, is left out: the caller chose the text it read.
+ */
+export function recallPicked(
+	beam: BeamMemoryState,
+	query: string,
+	picked: readonly RecallPoolEntry[],
+	options: RecallOptions = {},
+): RecallResult[] {
+	if (picked.length === 0) return [];
+	return withLoopPhase("mnemopi.recall", () => {
+		const groups = expandedTokenGroups(query);
+		const tokens = expandedTokens(query);
+		const trust = resolveTrustWeights();
+		const weights = normalizedRecallWeights(beam.config.vecWeight, beam.config.ftsWeight, beam.config.importanceWeight);
+		const dense = new Map(picked.map(entry => [entry.id, entry.view_scores[0] ?? 0]));
+		const chosen = new Map(picked.map(entry => [entry.id, entry.content_hash]));
+		const results = new Map<string, RecallResult>();
+		for (const tierLabel of ["working", "episodic"] as const) {
+			const ids = picked.filter(entry => entry.tier_label === tierLabel).map(entry => entry.id);
+			if (ids.length === 0) continue;
+			const keys =
+				tierLabel === "working"
+					? ids
+					: queryAll(beam, `SELECT rowid FROM episodic_memory WHERE id IN (${placeholders(ids.length)})`, ids).map(row =>
+							asNumber(row.rowid),
+						);
+			for (const candidate of fetchCandidates(beam, tierLabel, keys, new Map(), dense, options)) {
+				if (chosen.get(asString(candidate.row.id)) !== Bun.hash(asString(candidate.row.content)).toString(36)) continue;
+				// Floor 0 keeps every candidate: the caller already chose it.
+				const result = scoreCandidate(candidate, tokens, groups, weights, trust, options, 0);
+				if (result) results.set(result.id, result);
+			}
+		}
+		return picked.map(entry => results.get(entry.id)).filter(result => result !== undefined);
 	});
 }
 
 /** Counts `results` as recalled, for a caller that chose them from {@link recallPool}. */
-export function countRecalled(beam: BeamMemoryState, results: readonly RecallResult[], options: RecallOptions = {}): void {
+export function countRecalled(
+	beam: BeamMemoryState,
+	results: readonly Pick<RecallResult, "id" | "tier_label">[],
+	options: RecallOptions = {},
+): void {
 	updateRecallCounts(beam, results, options);
 }
 

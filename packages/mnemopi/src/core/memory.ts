@@ -8,6 +8,7 @@ import type { MemoryInput, Metadata } from "../types";
 import { BankManager } from "./banks";
 import { BeamMemory, buildBeamAnnotations, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
+import type { RecallPoolEntry } from "./beam/recall";
 import type { RecallEnhancedOptions, RecallOptions, RecallResult, SleepResult } from "./beam/types";
 import { EpisodicGraph } from "./episodic-graph";
 import { embedQuery, type Vector } from "./embeddings";
@@ -516,10 +517,22 @@ export class Mnemopi {
 		views: readonly (readonly number[])[],
 		perView: number,
 		options: RecallFacadeOptions = {},
-	): RecallResult[] {
+	): RecallPoolEntry[] {
 		return this.#withRuntimeOptions("mnemopi.recall", () =>
 			this.beam.recallPool(query, views, perView, toRecallOptions(options)),
 		);
+	}
+
+	/** Full results for the entries a caller picked from {@link recallPool}, in their order. */
+	recallPicked(query: string, picked: readonly RecallPoolEntry[], options: RecallFacadeOptions = {}): RecallResult[] {
+		return this.#withRuntimeOptions("mnemopi.recall", () =>
+			this.beam.recallPicked(query, picked, toRecallOptions(options)),
+		);
+	}
+
+	/** Reads the bank's vectors into memory ahead of a recall. */
+	warmVectors(): void {
+		this.#withRuntimeOptions("mnemopi.recall", () => this.beam.warmVectors());
 	}
 
 	/**
